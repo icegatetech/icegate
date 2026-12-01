@@ -3,6 +3,7 @@
 //! Every class and data attribute a rule in `assets/app.css` selects on is either Basecoat's or
 //! htmx's own, or a gap listed in [`DOCUMENTED_GAPS`] with the reason Basecoat cannot cover it.
 //! A new hook therefore cannot land without being added here, where a reviewer sees the reason.
+//! A selector may not escape a character, which would spell a hook this test cannot read.
 
 use std::collections::BTreeSet;
 
@@ -131,14 +132,29 @@ fn collect_hooks(selector: &str) -> BTreeSet<String> {
     hooks
 }
 
+/// The selectors of `selectors` that hold a backslash: a CSS escape, which [`collect_hooks`]
+/// does not decode, so the hook it spells would go unchecked. Refused rather than decoded: a
+/// class written plainly reads the same to the browser and to this test.
+fn find_escaped_selectors(selectors: &[String]) -> Vec<&str> {
+    selectors
+        .iter()
+        .map(String::as_str)
+        .filter(|selector| selector.contains('\\'))
+        .collect()
+}
+
 #[test]
 fn stylesheet_selects_only_basecoat_htmx_and_documented_gap_hooks() {
     let allowed: BTreeSet<&str> = DOCUMENTED_GAPS.iter().map(|(hook, _)| *hook).chain(FOREIGN_HOOKS).collect();
+    let selectors = collect_selectors(STYLESHEET);
 
-    let used: BTreeSet<String> = collect_selectors(STYLESHEET)
-        .iter()
-        .flat_map(|selector| collect_hooks(selector))
-        .collect();
+    let escaped = find_escaped_selectors(&selectors);
+    let used: BTreeSet<String> = selectors.iter().flat_map(|selector| collect_hooks(selector)).collect();
+
+    assert!(
+        escaped.is_empty(),
+        "assets/app.css escapes a character in {escaped:?}: write each class and attribute plainly, so the hooks below can be read"
+    );
 
     let undocumented: Vec<&String> = used.iter().filter(|hook| !allowed.contains(hook.as_str())).collect();
     assert!(
@@ -181,6 +197,17 @@ fn hooks_are_read_from_selectors_only() {
         .into_iter()
         .collect()
     );
+}
+
+#[test]
+fn escaped_selector_is_refused() {
+    // `\5f custom` is an escaped `_custom`: the hook reader does not decode escapes, so a class
+    // written so would slip past the documented-gap check unless the escape itself is refused.
+    let css = ".\\5f custom > .plain {} .other {}";
+
+    let selectors = collect_selectors(css);
+
+    assert_eq!(find_escaped_selectors(&selectors), [".\\5f custom > .plain"]);
 }
 
 #[test]
