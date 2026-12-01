@@ -600,7 +600,7 @@ async fn run_services(
 
     // Initialize shifter (WAL -> Iceberg)
     tracing::info!("Initializing shifter");
-    let jobs_storage = config.shift.jobsmanager.storage.to_s3_config()?;
+    let jobs_storage = config.shift.jobsmanager.to_s3_config()?;
     let shift_config = Arc::new(config.shift.clone());
     let queue_reader_store: Arc<dyn ObjectStore> = metrics_runtime.as_ref().map_or_else(
         || Arc::clone(&store),

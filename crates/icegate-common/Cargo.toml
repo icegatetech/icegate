@@ -24,6 +24,10 @@ test-harness = []
 # `icegate-query`/`icegate-ingest` (which already depend on tonic) opt in; keeps
 # `icegate-maintain`/jobmanager off tonic.
 grpc = ["dep:tonic", "dep:tokio-stream"]
+# `JobsStorageConfig::to_s3_config`, the conversion to jobmanager's S3 config. Opt-in so
+# a crate that only reads the config (or none of it) never compiles jobmanager;
+# `icegate-ingest` and `icegate-maintain`, which run job pools, enable it.
+jobs = ["dep:jobmanager"]
 
 [dependencies]
 # Iceberg
@@ -79,6 +83,9 @@ tonic = { workspace = true, optional = true }
 # stream over a plaintext socket.
 tokio-stream = { workspace = true, optional = true, features = ["net"] }
 
+# Job-state storage conversion (feature `jobs`).
+jobmanager = { workspace = true, optional = true }
+
 # TLS
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
@@ -99,7 +106,7 @@ aws-sdk-s3 = { workspace = true, optional = true }
 # Self-reference with `testing` enabled so integration tests under `tests/`
 # can reach `icegate_common::testing` (object-storage container + S3 bucket helpers).
 # Cargo unifies this with the library build for test targets only.
-icegate-common = { path = ".", features = ["testing", "grpc"] }
+icegate-common = { path = ".", features = ["testing", "grpc", "jobs"] }
 # Parquet-compaction manifest-scan integration test: seed data files via the
 # owned S3 catalog + Iceberg writer, then enumerate them with bounds.
 icegate-catalog-s3 = { workspace = true }

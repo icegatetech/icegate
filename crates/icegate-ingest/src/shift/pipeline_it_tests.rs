@@ -33,6 +33,7 @@ use icegate_common::{
     ICEGATE_NAMESPACE, LOGS_TABLE, LOGS_TOPIC, METRICS_TABLE, METRICS_TOPIC, OPERATIONS_TABLE, OPERATIONS_TOPIC,
     SPANS_TABLE, SPANS_TOPIC,
     catalog::{CatalogBackend, CatalogBuilder, CatalogConfig, IoHandle},
+    jobs_storage::JobsStorageConfig,
     list_data_files_with_stats,
     parquet_encoding::{
         LOGS_BLOOM_COLUMNS, LOGS_COLUMN_ENCODINGS, METRICS_BLOOM_COLUMNS, METRICS_COLUMN_ENCODINGS,
@@ -68,7 +69,6 @@ use uuid::Uuid;
 
 use super::{
     CURRENT_PLANNER_PARTITION_SPEC, IcebergStorage, ShiftConfig, ShiftJobSpec, Shifter,
-    config::JobsStorageConfig,
     iceberg_storage::WriteTarget,
     test_utils::{expected_row_bodies, log_sort_key_cmp, read_parquet_output_rows, two_tenant_ingest_batches},
 };
@@ -242,7 +242,7 @@ pub(super) fn shift_config(storage: &ObjectStorage, jobs_prefix: &str) -> ShiftC
         prefix: jobs_prefix.to_string(),
         access_key_id: Some(storage.access_key.clone()),
         secret_access_key: Some(storage.secret_key.clone()),
-        ..JobsStorageConfig::default()
+        ..JobsStorageConfig::with_default_prefix(jobs_prefix)
     };
     config
 }
@@ -333,7 +333,7 @@ async fn the_production_shifter_commits_every_tenant_of_the_wal_in_sort_key_orde
     let (catalog, ident) = create_logs_table(&storage, &format!("catalog-{run_id}")).await;
 
     let config = shift_config(&storage, &format!("jobs-{run_id}"));
-    let jobs_storage = config.jobsmanager.storage.to_s3_config().expect("job state storage");
+    let jobs_storage = config.jobsmanager.to_s3_config().expect("job state storage");
     let jobs = &[ShiftJobSpec {
         job_name: "shift_logs",
         topic: LOGS_TOPIC,
@@ -604,7 +604,7 @@ async fn run_operations_shifter(
     run_id: &str,
 ) -> u64 {
     let config = shift_config(storage, &format!("jobs-{run_id}"));
-    let jobs_storage = config.jobsmanager.storage.to_s3_config().expect("job state storage");
+    let jobs_storage = config.jobsmanager.to_s3_config().expect("job state storage");
     let jobs = &[ShiftJobSpec {
         job_name: "shift_operations",
         topic: OPERATIONS_TOPIC,

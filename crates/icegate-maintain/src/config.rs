@@ -226,6 +226,7 @@ mod tests {
     use std::path::PathBuf;
 
     use icegate_common::TlsConfig;
+    use icegate_common::jobs_storage::JobStateCodec;
 
     use super::MaintainConfig;
 
@@ -698,5 +699,55 @@ pricing:
             config.pricing.billing_region_for("anthropic"),
             crate::pricing::config::GLOBAL_REGION
         );
+    }
+
+    /// The shipped Docker Compose config is the reference a deployment is derived
+    /// from; each service's job-state storage must keep loading to the same values.
+    #[test]
+    fn existing_docker_configs_load_unchanged() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/docker/maintain.yaml");
+        let config: MaintainConfig = icegate_common::load_config_file(&path).expect("load config/docker/maintain.yaml");
+
+        let services = [
+            ("compaction", &config.compaction.jobsmanager.storage, "compactor"),
+            ("gc", &config.gc.jobsmanager.storage, "gc"),
+            ("wal_cleanup", &config.wal_cleanup.jobsmanager.storage, "wal_cleanup"),
+            ("pricing", &config.pricing.jobsmanager.storage, "pricing"),
+        ];
+        for (service, storage, prefix) in services {
+            assert_eq!(
+                storage.endpoint.as_deref(),
+                Some("http://s3:9000"),
+                "{service} endpoint"
+            );
+            assert_eq!(storage.bucket, "jobs", "{service} bucket");
+            assert_eq!(storage.prefix, prefix, "{service} prefix");
+            assert_eq!(storage.region, "us-east-1", "{service} region");
+            assert_eq!(storage.job_state_codec, JobStateCodec::Json, "{service} codec");
+            assert_eq!(storage.request_timeout_secs, 5, "{service} request timeout");
+        }
+    }
+
+    /// Each service's default config keeps job state under its own prefix, so two
+    /// services sharing a bucket never share state.
+    #[test]
+    fn default_configs_keep_job_state_under_their_own_prefix() {
+        let config = MaintainConfig::default();
+
+        assert_eq!(config.compaction.jobsmanager.storage.prefix, "compactor");
+        assert_eq!(config.gc.jobsmanager.storage.prefix, "gc");
+        assert_eq!(config.wal_cleanup.jobsmanager.storage.prefix, "wal_cleanup");
+        assert_eq!(config.pricing.jobsmanager.storage.prefix, "pricing");
+    }
+
+    /// A compaction storage block that omits `prefix` keeps compaction's prefix.
+    #[test]
+    fn storage_block_without_prefix_keeps_the_service_default() {
+        let compaction: crate::compact::config::CompactionConfig =
+            serde_yaml::from_str("jobsmanager:\n  storage:\n    bucket: jobs\n")
+                .expect("parse a storage block without a prefix");
+
+        assert_eq!(compaction.jobsmanager.storage.prefix, "compactor");
+        assert_eq!(compaction.jobsmanager.storage.bucket, "jobs");
     }
 }

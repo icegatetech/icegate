@@ -1,0 +1,395 @@
+//! Job-state storage settings: where a service's jobmanager pool keeps its job state.
+//!
+//! Ingest's shift and each maintain service run their own pool against one S3 bucket and
+//! keep their state under their own `prefix`. The settings are read by the services that
+//! run a pool and by the console that reads that state, so they live here once.
+
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::storage::REDACTED;
+
+/// Job state serialization format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobStateCodec {
+    /// JSON-encoded job state.
+    #[default]
+    Json,
+    /// CBOR-encoded job state.
+    Cbor,
+}
+
+#[cfg(feature = "jobs")]
+impl From<JobStateCodec> for jobmanager::JobStateCodecKind {
+    fn from(codec: JobStateCodec) -> Self {
+        match codec {
+            JobStateCodec::Json => Self::Json,
+            JobStateCodec::Cbor => Self::Cbor,
+        }
+    }
+}
+
+/// A job-state storage setting that is not usable.
+///
+/// The message is prefixed with the config path the caller passed to
+/// [`JobsStorageConfig::validate`], so an operator is told which block to fix.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{block}.{field} {requirement}")]
+pub struct JobsStorageError {
+    block: String,
+    field: &'static str,
+    requirement: &'static str,
+}
+
+/// Job-state storage (S3) of one service.
+///
+/// Every service points its own `prefix` at the same bucket, so one service's job state
+/// never collides with another's. There is deliberately no [`Default`]: the prefix default
+/// belongs to the service, so a value is built with [`Self::with_default_prefix`] and a
+/// config block is read with [`Self::deserialize_with_default_prefix`].
+///
+/// `Debug` redacts `secret_access_key`.
+#[derive(Clone, Serialize)]
+pub struct JobsStorageConfig {
+    /// S3 endpoint URL, for an S3-compatible store or an AWS endpoint the SDK would not pick on
+    /// its own. Its scheme selects TLS: `https://` connects over TLS, `http://` does not.
+    /// Absent (or blank) means the SDK resolves the regional AWS endpoint.
+    pub endpoint: Option<String>,
+    /// Bucket name for job state.
+    pub bucket: String,
+    /// Prefix for job state objects.
+    pub prefix: String,
+    /// AWS region name.
+    pub region: String,
+    /// Job state serialization codec.
+    pub job_state_codec: JobStateCodec,
+    /// Request timeout for S3 operations, in seconds.
+    pub request_timeout_secs: u64,
+    /// Static access key ID for S3. Set together with `secret_access_key`, or leave both unset to
+    /// sign with the AWS SDK's default credential chain. Blank counts as unset.
+    pub access_key_id: Option<String>,
+    /// Static secret access key for S3. Set together with `access_key_id`; see there.
+    pub secret_access_key: Option<String>,
+}
+
+// Manual `Debug` so an accidental log of a config holding the storage can never leak the
+// secret key; the access key id is an identifier, not a secret.
+impl fmt::Debug for JobsStorageConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("JobsStorageConfig")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("region", &self.region)
+            .field("job_state_codec", &self.job_state_codec)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &self.secret_access_key.as_ref().map(|_| REDACTED))
+            .finish()
+    }
+}
+
+/// The fields of a config block as written: any of them may be absent.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct JobsStorageFields {
+    endpoint: Option<String>,
+    bucket: Option<String>,
+    prefix: Option<String>,
+    region: Option<String>,
+    job_state_codec: Option<JobStateCodec>,
+    request_timeout_secs: Option<u64>,
+    access_key_id: Option<String>,
+    secret_access_key: Option<String>,
+}
+
+impl JobsStorageConfig {
+    /// A storage with every setting at its default, keeping job state under `prefix`.
+    ///
+    /// The bucket is empty, so [`Self::validate`] rejects the value until one is set.
+    #[must_use]
+    pub fn with_default_prefix(prefix: &str) -> Self {
+        Self {
+            endpoint: None,
+            bucket: String::new(),
+            prefix: prefix.to_string(),
+            region: "us-east-1".to_string(),
+            job_state_codec: JobStateCodec::default(),
+            request_timeout_secs: 5,
+            access_key_id: None,
+            secret_access_key: None,
+        }
+    }
+
+    /// Read a config block, taking every setting the block omits from
+    /// [`Self::with_default_prefix`] with `default_prefix`.
+    ///
+    /// Meant for a `#[serde(deserialize_with = ...)]` wrapper of the service that owns the
+    /// block, so a block that leaves `prefix` out keeps that service's prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns the deserializer's error when the block is not a map of the settings.
+    pub fn deserialize_with_default_prefix<'de, D>(default_prefix: &str, deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let fields = JobsStorageFields::deserialize(deserializer)?;
+        let defaults = Self::with_default_prefix(default_prefix);
+        Ok(Self {
+            endpoint: fields.endpoint,
+            bucket: fields.bucket.unwrap_or(defaults.bucket),
+            prefix: fields.prefix.unwrap_or(defaults.prefix),
+            region: fields.region.unwrap_or(defaults.region),
+            job_state_codec: fields.job_state_codec.unwrap_or(defaults.job_state_codec),
+            request_timeout_secs: fields.request_timeout_secs.unwrap_or(defaults.request_timeout_secs),
+            access_key_id: fields.access_key_id,
+            secret_access_key: fields.secret_access_key,
+        })
+    }
+
+    /// Validate the values.
+    ///
+    /// `block` is the config path of this storage (`"gc.jobsmanager.storage"`), and prefixes
+    /// the error so the operator is told which block to fix.
+    ///
+    /// An absent endpoint and absent keys are valid: they select the AWS regional endpoint and
+    /// the default credential chain. Half a key pair is rejected by [`Self::to_s3_config`],
+    /// where the keys are read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobsStorageError`] when the bucket, prefix or region is blank or the request
+    /// timeout is zero.
+    pub fn validate(&self, block: &str) -> Result<(), JobsStorageError> {
+        let invalid = |field, requirement| JobsStorageError {
+            block: block.to_string(),
+            field,
+            requirement,
+        };
+        if self.bucket.trim().is_empty() {
+            return Err(invalid("bucket", "cannot be empty"));
+        }
+        if self.prefix.trim().is_empty() {
+            return Err(invalid("prefix", "cannot be empty"));
+        }
+        if self.region.trim().is_empty() {
+            return Err(invalid("region", "cannot be empty"));
+        }
+        if self.request_timeout_secs == 0 {
+            return Err(invalid("request_timeout_secs", "must be greater than zero"));
+        }
+        Ok(())
+    }
+
+    /// Convert to jobmanager's S3 storage configuration.
+    ///
+    /// Static keys, when configured, sign every request; otherwise the AWS SDK's default
+    /// credential chain does. No environment variable is read here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::storage::StaticCredentialsError`] when only one of the two keys is
+    /// set; the caller prefixes its own config path.
+    #[cfg(feature = "jobs")]
+    pub fn to_s3_config(&self) -> Result<jobmanager::S3Config, crate::storage::StaticCredentialsError> {
+        let credentials = crate::storage::StaticCredentials::from_parts(
+            self.access_key_id.clone(),
+            self.secret_access_key.clone(),
+            None,
+        )?;
+
+        let mut s3_config = jobmanager::S3Config::new(self.bucket.as_str(), self.region.as_str());
+        if let Some(endpoint) = self.resolve_endpoint() {
+            s3_config = s3_config.with_endpoint(endpoint);
+        }
+        if let Some(credentials) = credentials {
+            s3_config = s3_config.with_static_credentials(
+                credentials.access_key_id,
+                credentials.secret_access_key,
+                credentials.session_token,
+            );
+        }
+
+        Ok(s3_config
+            .with_state_prefix(self.prefix.as_str())
+            .with_job_state_codec(self.job_state_codec.into())
+            .with_request_timeout(std::time::Duration::from_secs(self.request_timeout_secs)))
+    }
+
+    /// The endpoint to connect to, or `None` when the SDK should resolve the regional AWS one.
+    ///
+    /// A blank value counts as absent: a deployment that renders `endpoint: ""` for "no endpoint"
+    /// must not hand the SDK an endpoint named by the empty string.
+    #[cfg(any(feature = "jobs", test))]
+    fn resolve_endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref().filter(|endpoint| !endpoint.trim().is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+
+    use super::{JobStateCodec, JobsStorageConfig};
+
+    /// A service config holding the storage the way the services do.
+    #[derive(Deserialize)]
+    struct Holder {
+        #[serde(deserialize_with = "read_gc_storage")]
+        storage: JobsStorageConfig,
+    }
+
+    fn read_gc_storage<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<JobsStorageConfig, D::Error> {
+        JobsStorageConfig::deserialize_with_default_prefix("gc", deserializer)
+    }
+
+    fn read(yaml: &str) -> JobsStorageConfig {
+        serde_yaml::from_str::<Holder>(yaml).expect("parse storage block").storage
+    }
+
+    fn valid_storage() -> JobsStorageConfig {
+        JobsStorageConfig {
+            bucket: "jobs".to_string(),
+            ..JobsStorageConfig::with_default_prefix("gc")
+        }
+    }
+
+    #[test]
+    fn a_block_without_a_prefix_keeps_the_default_prefix_and_other_defaults() {
+        let storage = read("storage:\n  bucket: jobs\n");
+
+        assert_eq!(storage.prefix, "gc");
+        assert_eq!(storage.bucket, "jobs");
+        assert_eq!(storage.region, "us-east-1");
+        assert_eq!(storage.request_timeout_secs, 5);
+        assert_eq!(storage.job_state_codec, JobStateCodec::Json);
+        assert_eq!(storage.endpoint, None);
+    }
+
+    #[test]
+    fn a_block_reads_every_value_it_sets() {
+        let storage = read(
+            "storage:\n  endpoint: http://s3:9000\n  bucket: jobs\n  prefix: own\n  region: eu-west-1\n  \
+             job_state_codec: cbor\n  request_timeout_secs: 9\n  access_key_id: key\n  secret_access_key: secret\n",
+        );
+
+        assert_eq!(storage.endpoint.as_deref(), Some("http://s3:9000"));
+        assert_eq!(storage.prefix, "own");
+        assert_eq!(storage.region, "eu-west-1");
+        assert_eq!(storage.job_state_codec, JobStateCodec::Cbor);
+        assert_eq!(storage.request_timeout_secs, 9);
+        assert_eq!(storage.access_key_id.as_deref(), Some("key"));
+        assert_eq!(storage.secret_access_key.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn validate_names_the_block_and_the_field() {
+        let cases = [
+            (
+                JobsStorageConfig {
+                    bucket: " ".to_string(),
+                    ..valid_storage()
+                },
+                "gc.jobsmanager.storage.bucket cannot be empty",
+            ),
+            (
+                JobsStorageConfig {
+                    prefix: String::new(),
+                    ..valid_storage()
+                },
+                "gc.jobsmanager.storage.prefix cannot be empty",
+            ),
+            (
+                JobsStorageConfig {
+                    region: String::new(),
+                    ..valid_storage()
+                },
+                "gc.jobsmanager.storage.region cannot be empty",
+            ),
+            (
+                JobsStorageConfig {
+                    request_timeout_secs: 0,
+                    ..valid_storage()
+                },
+                "gc.jobsmanager.storage.request_timeout_secs must be greater than zero",
+            ),
+        ];
+
+        for (storage, message) in cases {
+            let error = storage.validate("gc.jobsmanager.storage").expect_err("must be rejected");
+            assert_eq!(error.to_string(), message);
+        }
+        valid_storage().validate("gc.jobsmanager.storage").expect("valid storage");
+    }
+
+    #[test]
+    fn a_blank_endpoint_counts_as_absent() {
+        let cases = [
+            (None, None),
+            (Some(""), None),
+            (Some("  "), None),
+            (Some("http://localhost:9000"), Some("http://localhost:9000")),
+        ];
+
+        for (configured, resolved) in cases {
+            let storage = JobsStorageConfig {
+                endpoint: configured.map(str::to_string),
+                ..valid_storage()
+            };
+
+            assert_eq!(storage.resolve_endpoint(), resolved, "endpoint {configured:?}");
+        }
+    }
+
+    /// The secret reaches logs through any `{:?}` of a config that holds the storage.
+    #[test]
+    fn debug_output_does_not_contain_the_secret_access_key() {
+        let storage = JobsStorageConfig {
+            access_key_id: Some("access-key".to_string()),
+            secret_access_key: Some("secret-key-must-not-leak".to_string()),
+            ..valid_storage()
+        };
+
+        let formatted = format!("{storage:?}");
+
+        assert!(!formatted.contains("secret-key-must-not-leak"), "got {formatted}");
+        assert!(
+            formatted.contains("access-key"),
+            "the key id is an identifier, got {formatted}"
+        );
+    }
+
+    #[test]
+    fn to_s3_config_accepts_no_keys_and_a_full_pair_and_rejects_half_a_pair() {
+        assert!(valid_storage().to_s3_config().is_ok());
+        let pair = JobsStorageConfig {
+            access_key_id: Some("access-key".to_string()),
+            secret_access_key: Some("secret-key".to_string()),
+            ..valid_storage()
+        };
+        assert!(pair.to_s3_config().is_ok());
+        let blank = JobsStorageConfig {
+            access_key_id: Some(String::new()),
+            secret_access_key: Some("  ".to_string()),
+            ..valid_storage()
+        };
+        assert!(blank.to_s3_config().is_ok(), "blank keys are absent keys");
+
+        let halves = [(Some("access-key"), None), (None, Some("secret-key"))];
+        for (access_key_id, secret_access_key) in halves {
+            let half = JobsStorageConfig {
+                access_key_id: access_key_id.map(str::to_string),
+                secret_access_key: secret_access_key.map(str::to_string),
+                ..valid_storage()
+            };
+            assert!(
+                half.to_s3_config().is_err(),
+                "half a key pair ({access_key_id:?}, {secret_access_key:?})"
+            );
+        }
+    }
+}

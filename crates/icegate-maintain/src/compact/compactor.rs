@@ -200,7 +200,7 @@ impl Compactor {
         // The pool records nothing: compaction's own instruments are `CompactMetrics`, and the
         // jobmanager's job/task/storage measurements are not collected for this component.
         let mut builder = JobsManager::builder()
-            .s3(config.jobsmanager.storage.to_s3_storage_config(COMPACTION_CONFIG_BLOCK)?)
+            .s3(config.jobsmanager.to_s3_config(COMPACTION_CONFIG_BLOCK)?)
             .workers(config.jobsmanager.worker_count)
             .poll_interval(Duration::from_millis(config.jobsmanager.poll_interval_ms));
 

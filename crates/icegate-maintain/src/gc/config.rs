@@ -1,9 +1,10 @@
 //! Configuration for the orphan-file garbage collector.
 
+use icegate_common::jobs_storage::JobsStorageConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::error::MaintainError;
-use crate::jobs::{JobsManagerConfig, JobsStorageConfig};
+use crate::jobs::JobsManagerConfig;
 
 /// Config block the sweep's tunables are read from, used in validation
 /// messages.
@@ -130,10 +131,7 @@ impl Default for GcConfig {
             orphans: GcOrphansConfig::default(),
             jobsmanager: JobsManagerConfig {
                 scan_interval_secs: 86_400,
-                storage: JobsStorageConfig {
-                    prefix: "gc".to_string(),
-                    ..JobsStorageConfig::default()
-                },
+                storage: JobsStorageConfig::with_default_prefix("gc"),
                 ..JobsManagerConfig::default()
             },
         }

@@ -138,6 +138,8 @@ pub mod config;
 pub mod error;
 /// Shared Iceberg Parquet write pipeline (Arrow batches → data files).
 pub mod iceberg_write;
+/// Job-state storage settings shared by every service that runs a jobmanager pool.
+pub mod jobs_storage;
 /// Server-side listener plumbing: the listener every server binds, plaintext or TLS with a
 /// reloadable certificate.
 pub mod listener;

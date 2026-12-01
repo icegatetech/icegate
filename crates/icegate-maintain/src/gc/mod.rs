@@ -229,7 +229,7 @@ impl GcRunner {
         // not this job-execution machinery. Binds to the global meter installed by
         // `MetricsRuntime`; inert when metrics are disabled (no provider set).
         let mut builder = JobsManager::builder()
-            .s3(config.jobsmanager.storage.to_s3_storage_config(GC_CONFIG_BLOCK)?)
+            .s3(config.jobsmanager.to_s3_config(GC_CONFIG_BLOCK)?)
             .workers(config.jobsmanager.worker_count)
             .poll_interval(Duration::from_millis(config.jobsmanager.poll_interval_ms))
             .metrics(Arc::new(OtelMetrics::new(&opentelemetry::global::meter(

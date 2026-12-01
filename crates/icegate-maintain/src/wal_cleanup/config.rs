@@ -1,9 +1,10 @@
 //! Configuration for WAL segment cleanup.
 
+use icegate_common::jobs_storage::JobsStorageConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::error::MaintainError;
-use crate::jobs::{JobsManagerConfig, JobsStorageConfig};
+use crate::jobs::JobsManagerConfig;
 
 /// Config block the cleanup tunables are read from, used in validation
 /// messages. It is the `wal_cleanup` field name of `MaintainConfig`, which is
@@ -94,10 +95,7 @@ impl Default for WalCleanupConfig {
             cleanup_timeout_secs: 600,
             jobsmanager: JobsManagerConfig {
                 scan_interval_secs: 600,
-                storage: JobsStorageConfig {
-                    prefix: "wal_cleanup".to_string(),
-                    ..JobsStorageConfig::default()
-                },
+                storage: JobsStorageConfig::with_default_prefix("wal_cleanup"),
                 ..JobsManagerConfig::default()
             },
         }

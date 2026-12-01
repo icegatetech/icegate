@@ -5229,6 +5229,7 @@ dependencies = [
  "iceberg-catalog-s3tables",
  "icegate-catalog-s3",
  "icegate-common",
+ "jobmanager",
  "object_store",
  "object_store_opendal",
  "opendal 0.57.0",

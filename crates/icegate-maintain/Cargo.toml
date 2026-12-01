@@ -19,7 +19,7 @@ name = "maintain"
 path = "src/main.rs"
 
 [dependencies]
-icegate-common = { workspace = true }
+icegate-common = { workspace = true, features = ["jobs"] }
 # WAL cleanup deletes queue segments, and the segment key format has exactly one
 # owner: this crate drives `icegate_queue::QueueCleaner` rather than rebuilding
 # keys of its own, so a change to the layout cannot leave cleanup behind.
