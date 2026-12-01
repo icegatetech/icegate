@@ -46,6 +46,7 @@ use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
 use icegate_catalog_s3::S3Catalog;
 use icegate_common::WAL_OFFSET_PROPERTY;
 use icegate_common::iceberg_write::WriteConfig;
+use icegate_common::job_baggage::TaskIdentity;
 use icegate_common::job_payload::RewriteInput;
 use icegate_common::manifest_scan::{DataFileStats, list_data_files_with_stats};
 use icegate_common::merge::sort_key::SortColumnsDescriptor;
@@ -74,6 +75,11 @@ const DAY_MICROS: i64 = 1_749_600_000_000_000;
 const TARGET_FILE_SIZE_BYTES: u64 = 128 * 1024 * 1024;
 /// Optional column a test adds to the table after the first append.
 const ENVIRONMENT_COLUMN: &str = "environment";
+
+/// The task the executor is driven as, with no job running, which the replace snapshot names.
+fn executor_writer() -> TaskIdentity {
+    TaskIdentity::new("compact_logs", 1, "0193a5b4-7c1e-7d2a-9f3e-5b6c7d8e9f02")
+}
 
 /// Create the namespace and `logs` table, returning the table identifier.
 async fn create_logs_table(catalog: &S3Catalog) -> TableIdent {
@@ -364,26 +370,36 @@ async fn rewrite_executor_compacts_partition_preserving_rows_and_order() {
     };
 
     let cancel = CancellationToken::new();
-    let outcome = executor.execute(&rewrite_input, &cancel).await.expect("execute rewrite");
+    let outcome = executor
+        .execute(&rewrite_input, &executor_writer(), &cancel)
+        .await
+        .expect("execute rewrite");
 
-    // 1. The rewrite committed: many inputs -> at least one (here one) output.
+    // 1. The rewrite committed: many inputs -> at least one (here one) output,
+    //    in the snapshot that is now current.
+    let after = catalog.load_table(&ident).await.unwrap();
     match outcome {
         RewriteOutcome::Committed {
             input_files,
             output_files,
             rows,
+            snapshot_id,
             ..
         } => {
             assert_eq!(input_files, files_rows.len(), "all inputs removed");
             assert!(output_files >= 1, "at least one output file written");
             assert!(output_files < input_files, "rewrite must reduce the file count");
             assert_eq!(rows as u64, seeded_rows_total, "output rows == input rows");
+            assert_eq!(
+                Some(snapshot_id),
+                after.metadata().current_snapshot_id(),
+                "the reported snapshot is the one the rewrite committed"
+            );
         }
         RewriteOutcome::Aborted => panic!("rewrite must commit, not abort"),
     }
 
     // 2. After reload the partition has STRICTLY FEWER data files.
-    let after = catalog.load_table(&ident).await.unwrap();
     let files_after = data_file_count(&after, descriptor).await;
     assert!(
         files_after < files_before,
@@ -516,7 +532,7 @@ async fn rewrite_merges_a_file_written_before_a_column_was_added_with_one_writte
     let executor = CompactFilesExecutor::new(dyn_catalog, write_cfg, descriptor, CompactMetrics::new());
 
     let outcome = executor
-        .execute(&rewrite_input, &CancellationToken::new())
+        .execute(&rewrite_input, &executor_writer(), &CancellationToken::new())
         .await
         .expect("execute rewrite");
 
@@ -626,7 +642,10 @@ async fn rewrite_carries_wal_offset_property_forward() {
         trace_context: None,
     };
     let cancel = CancellationToken::new();
-    let outcome = executor.execute(&rewrite_input, &cancel).await.expect("execute rewrite");
+    let outcome = executor
+        .execute(&rewrite_input, &executor_writer(), &cancel)
+        .await
+        .expect("execute rewrite");
     assert!(
         matches!(outcome, RewriteOutcome::Committed { .. }),
         "rewrite must commit, not abort",

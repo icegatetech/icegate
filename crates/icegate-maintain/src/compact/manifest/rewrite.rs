@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::{Catalog, ErrorKind};
+use icegate_common::job_baggage::TaskIdentity;
 use icegate_common::job_payload::ManifestCompactInput;
 use icegate_common::manifest_scan::list_manifest_entries;
 use icegate_common::{WAL_OFFSET_PROPERTY, icegate_table_ident};
@@ -13,6 +14,7 @@ use tracing::{Instrument, info, info_span, warn};
 
 use crate::compact::manifest::planner::{ManifestCompactPlan, estimate_output_manifests, plan_manifest_compaction};
 use crate::compact::metrics::CompactMetrics;
+use crate::compact::read_committed_snapshot_id;
 use crate::error::{MaintainError, Result};
 
 /// Snapshot-summary property key marking a snapshot as a manifest rewrite.
@@ -36,6 +38,8 @@ pub enum ManifestCompactOutcome {
         input_manifests: usize,
         /// Number of output manifests the repack packed them into.
         output_manifests: usize,
+        /// Id of the `replace` snapshot the repack committed.
+        snapshot_id: i64,
     },
     /// No transaction was opened: the table has no snapshot, no group had two or
     /// more candidates, or the chosen group would not pack into fewer manifests.
@@ -83,9 +87,22 @@ impl ManifestCompactExecutor {
     }
 
     /// Execute one manifest-compaction run end-to-end.
+    ///
+    /// The replace snapshot's summary names `writer` beside the
+    /// [`MANIFEST_REWRITE_MARKER_KEY`] marker, and its WAL offset is the one
+    /// property inherited from the snapshot it supersedes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the table cannot be loaded or its manifests listed, if
+    /// `cancel` fired before the commit, or if the repack cannot be built or
+    /// committed; a commit that finds no reduction is a skip, not an error. It
+    /// also fails after a commit that landed when the table the commit returned
+    /// has no current snapshot to report.
     pub async fn execute(
         &self,
         input: &ManifestCompactInput,
+        writer: &TaskIdentity,
         cancel: &CancellationToken,
     ) -> Result<ManifestCompactOutcome> {
         let table_ident = icegate_table_ident(&input.table);
@@ -182,6 +199,7 @@ impl ManifestCompactExecutor {
             MANIFEST_REWRITE_MARKER_KEY.to_string(),
             MANIFEST_REWRITE_MARKER_VALUE.to_string(),
         );
+        writer.write_summary_properties(&mut snapshot_properties);
 
         let transaction = Transaction::new(&table);
         let pending = transaction
@@ -197,8 +215,9 @@ impl ManifestCompactExecutor {
         // future rather than entering a guard, which would be held across the
         // `.await` and make the future `!Send`.
         let commit_span = info_span!("compact_manifest_commit", table = input.table.as_str());
-        if let Err(error) = pending.commit(self.catalog.as_ref()).instrument(commit_span).await {
-            if error.kind() == ErrorKind::NoReduction {
+        let committed_table = match pending.commit(self.catalog.as_ref()).instrument(commit_span).await {
+            Ok(committed_table) => committed_table,
+            Err(error) if error.kind() == ErrorKind::NoReduction => {
                 self.metrics.record_manifest_skipped(&input.table);
                 info!(
                     "compact manifest: table '{}' selected {input_manifests} manifest(s) but the rewrite \
@@ -207,8 +226,8 @@ impl ManifestCompactExecutor {
                 );
                 return Ok(ManifestCompactOutcome::Skipped);
             }
-            return Err(error.into());
-        }
+            Err(error) => return Err(error.into()),
+        };
 
         // Record the ACTUAL output count, re-derived from the committed manifest
         // list, because the packer's per-schema split can diverge from the
@@ -235,6 +254,7 @@ impl ManifestCompactExecutor {
         Ok(ManifestCompactOutcome::Committed {
             input_manifests,
             output_manifests,
+            snapshot_id: read_committed_snapshot_id(&committed_table)?,
         })
     }
 

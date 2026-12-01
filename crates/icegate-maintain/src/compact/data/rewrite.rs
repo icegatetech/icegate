@@ -34,6 +34,7 @@ use iceberg::spec::DataFile;
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use icegate_common::iceberg_write::{WriteConfig, write_record_batches_to_parquet};
+use icegate_common::job_baggage::TaskIdentity;
 use icegate_common::job_payload::RewriteInput;
 use icegate_common::manifest_scan::{DataFileStats, list_data_files_in_partition};
 use icegate_common::merge::sort_key::SortColumnsDescriptor;
@@ -47,6 +48,7 @@ use tracing::{Instrument, info_span};
 use crate::compact::data::envelope::verify_content_invariants;
 use crate::compact::data::merge_source::IcebergMergeSource;
 use crate::compact::metrics::CompactMetrics;
+use crate::compact::read_committed_snapshot_id;
 use crate::error::{MaintainError, Result};
 
 /// Upper bound on how many data files the merger opens concurrently while
@@ -72,6 +74,8 @@ pub enum RewriteOutcome {
         input_bytes: u64,
         /// Total compressed bytes across the output data files.
         output_bytes: u64,
+        /// Id of the `replace` snapshot the rewrite committed.
+        snapshot_id: i64,
     },
     /// The rewrite was abandoned because at least one input file had vanished
     /// from the partition (a sibling compactor took it); nothing was committed.
@@ -142,6 +146,9 @@ impl CompactFilesExecutor {
     /// commit conflict — the optimistic-concurrency retry happens inside the
     /// transaction, never re-running the merge.
     ///
+    /// The replace snapshot's summary names `writer`, and its WAL offset is the
+    /// one property inherited from the snapshot it supersedes.
+    ///
     /// # Errors
     ///
     /// Returns an error if the table cannot be loaded or enumerated, if the
@@ -149,7 +156,14 @@ impl CompactFilesExecutor {
     /// sort-key envelope changed — the rewrite is rejected and NOT committed),
     /// or if the replace commit fails (including a removed input that is no
     /// longer live, which the transaction surfaces as a `DataInvalid` error).
-    pub async fn execute(&self, input: &RewriteInput, cancel: &CancellationToken) -> Result<RewriteOutcome> {
+    /// It also fails after a commit that landed when the table the commit
+    /// returned has no current snapshot to report.
+    pub async fn execute(
+        &self,
+        input: &RewriteInput,
+        writer: &TaskIdentity,
+        cancel: &CancellationToken,
+    ) -> Result<RewriteOutcome> {
         let table_ident = icegate_table_ident(&input.table);
 
         // Step 1: load the table FRESH. The transaction commit reloads it again
@@ -260,17 +274,24 @@ impl CompactFilesExecutor {
         // time from the snapshot this rewrite actually supersedes, so the
         // commit's internal optimistic retry uses the FRESH base after any racing
         // shift commit — never a value frozen here before that race.
+        //
+        // The offset is the ONLY inherited property: the summary names `writer`,
+        // the task committing this replace, never the writer of the snapshot it
+        // supersedes.
         let input_files = removed.len();
         // The output files are already written to object storage. If the replace
         // is rejected (apply) or fails to commit, they leak as orphans unless we
         // delete them, so capture their paths before `add_data_files` consumes
         // `added`.
         let output_paths: Vec<String> = added.iter().map(|file| file.file_path().to_string()).collect();
+        let mut snapshot_properties = HashMap::new();
+        writer.write_summary_properties(&mut snapshot_properties);
         let tx = Transaction::new(&table);
         let pending = tx
             .rewrite_files()
             .add_data_files(added)
             .delete_files(removed)
+            .set_snapshot_properties(snapshot_properties)
             .inherit_summary_property(WAL_OFFSET_PROPERTY)
             .apply(tx);
         let tx = match pending {
@@ -288,17 +309,22 @@ impl CompactFilesExecutor {
             table = input.table.as_str(),
             partition = input.partition_key.as_str()
         );
-        if let Err(error) = tx.commit(self.catalog.as_ref()).instrument(commit_span).await {
-            // A commit failure is AMBIGUOUS: the catalog may have applied the
-            // replace remotely before the error surfaced, so the outputs cannot be
-            // deleted blindly (that could remove files the new snapshot
-            // references). Reload and delete only the outputs the table does NOT
-            // reference.
-            self.cleanup_orphans_after_failed_commit(&input.table, &input.partition_key, &output_paths)
-                .await;
-            return Err(MaintainError::from(error));
-        }
+        let committed_table = match tx.commit(self.catalog.as_ref()).instrument(commit_span).await {
+            Ok(committed_table) => committed_table,
+            Err(error) => {
+                // A commit failure is AMBIGUOUS: the catalog may have applied the
+                // replace remotely before the error surfaced, so the outputs cannot be
+                // deleted blindly (that could remove files the new snapshot
+                // references). Reload and delete only the outputs the table does NOT
+                // reference.
+                self.cleanup_orphans_after_failed_commit(&input.table, &input.partition_key, &output_paths)
+                    .await;
+                return Err(MaintainError::from(error));
+            }
+        };
 
+        // The replace has landed whatever the returned table says: it is counted,
+        // and its outputs are kept, even when no snapshot id can be read below.
         self.metrics.record_rewrite_committed(
             &input.table,
             input_files as u64,
@@ -313,6 +339,7 @@ impl CompactFilesExecutor {
             rows,
             input_bytes,
             output_bytes,
+            snapshot_id: read_committed_snapshot_id(&committed_table)?,
         })
     }
 
