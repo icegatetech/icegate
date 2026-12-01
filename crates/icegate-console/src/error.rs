@@ -32,6 +32,10 @@ pub enum ConsoleError {
     #[error("object store error: {0}")]
     ObjectStore(#[from] object_store::Error),
 
+    /// A service's job state could not be reached, listed, read or decoded.
+    #[error("job state error: {0}")]
+    JobState(#[from] jobmanager::Error),
+
     /// The configuration is invalid.
     ///
     /// Every sub-config failure lands here, never in a read-failure variant: a bad config
@@ -66,6 +70,7 @@ impl ConsoleError {
             | Self::Parquet(_)
             | Self::Common(_)
             | Self::ObjectStore(_)
+            | Self::JobState(_)
             | Self::Io(_) => StatusCode::BAD_GATEWAY,
             Self::TimedOut { .. } => StatusCode::GATEWAY_TIMEOUT,
         }
@@ -85,6 +90,7 @@ mod tests {
         };
         let config = ConsoleError::Config("bad".to_string());
         let read = ConsoleError::Io(std::io::Error::other("disk"));
+        let job_state = ConsoleError::JobState(jobmanager::Error::Other("bucket denied".to_string()));
         let timed_out = ConsoleError::TimedOut {
             after: std::time::Duration::from_secs(60),
         };
@@ -92,6 +98,7 @@ mod tests {
         assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
         assert_eq!(config.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(read.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(job_state.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(timed_out.status(), StatusCode::GATEWAY_TIMEOUT);
     }
 }

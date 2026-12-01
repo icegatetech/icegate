@@ -1,0 +1,385 @@
+//! Reading the services' job state: one store per configured service, its job listings and runs.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt;
+use futures::future::join_all;
+use jobmanager::{IterationListing, JobCode, JobListing, JobRun, JobStateReader, RetrierConfig, S3Config};
+use tokio::sync::OnceCell;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{JobServiceConfig, JobsConfig};
+use crate::error::ConsoleError;
+
+/// Requests one job-state call makes before its failure is shown, the first included.
+///
+/// A page answers a person, so a store that keeps refusing must reach the page as an error within
+/// a few of the service's request timeouts, each attempt being bounded by one.
+const STORE_REQUEST_ATTEMPTS: usize = 3;
+
+/// Pause before each repeated request: long enough for a throttled store to recover, short
+/// enough that the page does not wait on it.
+const STORE_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+/// Random spread added to each pause, so the reads of one page do not repeat in lockstep.
+const STORE_RETRY_JITTER: Duration = Duration::from_millis(50);
+
+/// How many newest runs [`JobsReader::read_overview`] reads at once, across every service: enough
+/// to overlap the store's latency, few enough that a prefix holding many jobs does not open a
+/// request per job at once. A run's state object holds every task's payload, so this also bounds
+/// what one overview holds in flight.
+const RUN_READ_CONCURRENCY: usize = 8;
+
+/// The retry policy every store the console reads is given; see [`STORE_REQUEST_ATTEMPTS`].
+fn build_store_retrier_config() -> RetrierConfig {
+    RetrierConfig {
+        max_attempts: STORE_REQUEST_ATTEMPTS,
+        rand_delay: STORE_RETRY_JITTER,
+        // One delay per attempt, so every repetition pauses alike whichever attempt it follows.
+        delays: vec![STORE_RETRY_DELAY; STORE_REQUEST_ATTEMPTS],
+    }
+}
+
+/// The configuration of `service`'s store, with the console's retry policy.
+///
+/// # Errors
+///
+/// [`ConsoleError::Config`] when the storage names only one half of a key pair.
+fn build_s3_config(service: &JobServiceConfig) -> Result<S3Config, ConsoleError> {
+    let s3_config = service
+        .storage
+        .to_s3_config()
+        .map_err(|error| ConsoleError::Config(format!("jobs service {:?} storage: {error}", service.label)))?;
+    Ok(s3_config.with_retrier_config(build_store_retrier_config()))
+}
+
+/// One service on the overview.
+#[derive(Debug, Clone)]
+pub struct ServiceJobs {
+    /// Name the configuration gives the service.
+    pub label: String,
+    /// Every job the service's store holds state of, in the order of their codes; the error, as
+    /// the page shows it, when the store could not be reached or listed.
+    pub jobs: Result<Vec<JobSummary>, String>,
+}
+
+/// One job on the overview: what the listing named, and its newest run.
+#[derive(Debug, Clone)]
+pub struct JobSummary {
+    /// The job's code and every iteration the listing named, newest first.
+    pub listing: JobListing,
+    /// The newest iteration as read: `Ok(None)` when it was deleted between the listing and the
+    /// read; the error, as the page shows it, when it could not be read or decoded.
+    pub newest: Result<Option<JobRun>, String>,
+}
+
+/// One job's page: the iterations its store keeps, and the newest of them read.
+#[derive(Debug, Clone)]
+pub struct JobHistory {
+    /// Code of the job.
+    pub code: JobCode,
+    /// Every iteration the store keeps, newest first, as one listing named them; never empty.
+    pub iterations: Vec<IterationListing>,
+    /// The newest iteration as read; `None` when it was deleted between the listing and the read.
+    pub newest: Option<JobRun>,
+}
+
+/// One run's page.
+#[derive(Debug, Clone)]
+pub enum RunDetail {
+    /// The run as its state object holds it.
+    Kept(JobRun),
+    /// The store keeps the job but no longer this run: cleanup deleted it.
+    NoLongerKept {
+        /// Number of the newest run the store keeps, for the page to point to instead.
+        newest_iter: u64,
+    },
+}
+
+/// The iterations of one job a listing found, with the store it found them in.
+struct KeptIterations<'a> {
+    store: &'a JobStateReader,
+    /// The first of `iterations`, the one workers run on.
+    newest: IterationListing,
+    /// Newest first; never empty.
+    iterations: Vec<IterationListing>,
+}
+
+/// One configured service and, once reached, the reader of its store.
+#[derive(Debug)]
+struct ServiceReader {
+    config: JobServiceConfig,
+    /// Set by the first connection that succeeds. Empty while the store has not been reached, so
+    /// the service's next read tries again.
+    store: OnceCell<JobStateReader>,
+}
+
+impl ServiceReader {
+    /// The reader of the store `s3_config` names, connecting unless a connection already
+    /// succeeded.
+    async fn connect_store(&self, s3_config: S3Config) -> Result<&JobStateReader, ConsoleError> {
+        Ok(self.store.get_or_try_init(|| JobStateReader::s3(s3_config)).await?)
+    }
+
+    /// The reader of the service's store, connecting first while no connection has succeeded.
+    async fn load_store(&self) -> Result<&JobStateReader, ConsoleError> {
+        match self.store.get() {
+            Some(store) => Ok(store),
+            None => self.connect_store(build_s3_config(&self.config)?).await,
+        }
+    }
+
+    /// Every job the store holds state of, with the store it was listed in.
+    async fn list_jobs(&self, cancel: &CancellationToken) -> Result<(&JobStateReader, Vec<JobListing>), ConsoleError> {
+        let store = self.load_store().await?;
+        Ok((store, store.list_jobs(cancel).await?))
+    }
+
+    /// The iterations of `code` the store keeps.
+    ///
+    /// # Errors
+    ///
+    /// [`ConsoleError::NotFound`] when the store keeps none: a job is known only by its state.
+    async fn list_kept_iterations(
+        &self,
+        code: &JobCode,
+        cancel: &CancellationToken,
+    ) -> Result<KeptIterations<'_>, ConsoleError> {
+        let store = self.load_store().await?;
+        let iterations = store.list_iterations(code, cancel).await?;
+        let newest = *iterations.first().ok_or_else(|| ConsoleError::NotFound {
+            what: format!("job {code} of {}", self.config.label),
+        })?;
+        Ok(KeptIterations {
+            store,
+            newest,
+            iterations,
+        })
+    }
+}
+
+/// Reads the job state of every service the configuration names, from each service's own store.
+///
+/// Read-only: it lists and reads state objects, and never writes under a job prefix. A service
+/// whose store cannot be reached or listed costs only that service's rows; the others are read as
+/// usual, and that service's next read tries to reach its store again. Nothing is cached beyond
+/// the connections: every call reads the stores again.
+///
+/// `Clone` copies a pointer: every clone shares the services and their connections.
+#[derive(Debug, Clone)]
+pub struct JobsReader {
+    /// In the order the configuration lists them, which is the order the overview shows them in.
+    services: Arc<[ServiceReader]>,
+}
+
+impl JobsReader {
+    /// A reader over every service `config` names, each store reached here where it can be.
+    ///
+    /// A store that cannot be reached does not fail the call: the failure is logged, and that
+    /// service's reads try to reach it again, so a store that comes up after the console is read
+    /// without a restart.
+    ///
+    /// # Errors
+    ///
+    /// [`ConsoleError::Config`] when a service's storage names only one half of a key pair.
+    pub async fn connect(config: &JobsConfig) -> Result<Self, ConsoleError> {
+        let s3_configs = config.services.iter().map(build_s3_config).collect::<Result<Vec<_>, _>>()?;
+        let services: Arc<[ServiceReader]> = config
+            .services
+            .iter()
+            .map(|service| ServiceReader {
+                config: service.clone(),
+                store: OnceCell::new(),
+            })
+            .collect();
+
+        let connections = join_all(
+            services
+                .iter()
+                .zip(s3_configs)
+                .map(|(service, s3_config)| service.connect_store(s3_config)),
+        )
+        .await;
+        for (service, connection) in services.iter().zip(connections) {
+            if let Err(error) = connection {
+                tracing::warn!(
+                    service = %service.config.label,
+                    %error,
+                    "Job state store not reached; the service's next read tries again"
+                );
+            }
+        }
+
+        Ok(Self { services })
+    }
+
+    /// Every service with every job its store holds state of, and each job's newest run.
+    ///
+    /// One listing per service and one read per job, all concurrent, the reads a bounded number
+    /// at a time. Never fails as a whole: a service whose store cannot be reached or listed is
+    /// that service's error, and a newest run that cannot be read is that job's.
+    pub async fn read_overview(&self, cancel: &CancellationToken) -> Vec<ServiceJobs> {
+        let listed_services = join_all(self.services.iter().map(|service| service.list_jobs(cancel))).await;
+
+        let mut jobs_by_service: Vec<Result<Vec<JobSummary>, String>> = Vec::with_capacity(listed_services.len());
+        // Built up front for the reason `catalog::read::load_manifests` gives.
+        let mut newest_reads = Vec::new();
+        for (service_index, listed) in listed_services.into_iter().enumerate() {
+            match listed {
+                Ok((store, job_listings)) => {
+                    jobs_by_service.push(Ok(Vec::with_capacity(job_listings.len())));
+                    newest_reads.extend(
+                        job_listings
+                            .into_iter()
+                            .map(|listing| summarize_job(service_index, store, listing, cancel)),
+                    );
+                }
+                Err(error) => jobs_by_service.push(Err(error.to_string())),
+            }
+        }
+
+        let summaries: Vec<(usize, JobSummary)> = futures::stream::iter(newest_reads)
+            .buffered(RUN_READ_CONCURRENCY)
+            .collect()
+            .await;
+        // `buffered` keeps the order the reads were built in, so each service's jobs stay in the
+        // order of their codes.
+        for (service_index, summary) in summaries {
+            if let Some(Ok(jobs)) = jobs_by_service.get_mut(service_index) {
+                jobs.push(summary);
+            }
+        }
+
+        self.services
+            .iter()
+            .zip(jobs_by_service)
+            .map(|(service, jobs)| ServiceJobs {
+                label: service.config.label.clone(),
+                jobs,
+            })
+            .collect()
+    }
+
+    /// The job `code` of the service labelled `service`: every iteration its store keeps, and the
+    /// newest of them read.
+    ///
+    /// One listing of the job and one read.
+    ///
+    /// # Errors
+    ///
+    /// [`ConsoleError::NotFound`] when no service has that label, or its store keeps no state of
+    /// the job; [`ConsoleError::JobState`] when the store cannot be reached, listed or read, or
+    /// the newest run does not decode.
+    pub async fn read_job(
+        &self,
+        service: &str,
+        code: &JobCode,
+        cancel: &CancellationToken,
+    ) -> Result<JobHistory, ConsoleError> {
+        let kept = self.find_service(service)?.list_kept_iterations(code, cancel).await?;
+        let newest = kept.store.read_iteration(code, &kept.newest, cancel).await?;
+        Ok(JobHistory {
+            code: code.clone(),
+            iterations: kept.iterations,
+            newest,
+        })
+    }
+
+    /// Run `iter_num` of the job `code` of the service labelled `service`.
+    ///
+    /// One listing of the job, and one read when the listing names the run. A run the store no
+    /// longer keeps, including one deleted between the listing and the read, is
+    /// [`RunDetail::NoLongerKept`].
+    ///
+    /// # Errors
+    ///
+    /// [`ConsoleError::NotFound`] when no service has that label, its store keeps no state of the
+    /// job, or `iter_num` is newer than the newest run it keeps - a run that was never written
+    /// cannot have been cleaned up; [`ConsoleError::JobState`] when the store cannot be reached,
+    /// listed or read, or the run does not decode.
+    pub async fn read_run(
+        &self,
+        service: &str,
+        code: &JobCode,
+        iter_num: u64,
+        cancel: &CancellationToken,
+    ) -> Result<RunDetail, ConsoleError> {
+        let kept = self.find_service(service)?.list_kept_iterations(code, cancel).await?;
+        let newest_iter = kept.newest.iter_num();
+        let Some(iteration) = kept.iterations.iter().find(|iteration| iteration.iter_num() == iter_num) else {
+            if iter_num > newest_iter {
+                return Err(ConsoleError::NotFound {
+                    what: format!("run #{iter_num} of job {code}"),
+                });
+            }
+            return Ok(RunDetail::NoLongerKept { newest_iter });
+        };
+        Ok(kept
+            .store
+            .read_iteration(code, iteration, cancel)
+            .await?
+            .map_or(RunDetail::NoLongerKept { newest_iter }, RunDetail::Kept))
+    }
+
+    /// The service the configuration labels `label`.
+    ///
+    /// # Errors
+    ///
+    /// [`ConsoleError::NotFound`] when no service has that label.
+    fn find_service(&self, label: &str) -> Result<&ServiceReader, ConsoleError> {
+        self.services
+            .iter()
+            .find(|service| service.config.label == label)
+            .ok_or_else(|| ConsoleError::NotFound {
+                what: format!("job service {label}"),
+            })
+    }
+}
+
+/// The overview's summary of the job `listing` names, tagged with its service's place in the
+/// configuration: the listing and the newest iteration, read from `store`.
+async fn summarize_job(
+    service_index: usize,
+    store: &JobStateReader,
+    listing: JobListing,
+    cancel: &CancellationToken,
+) -> (usize, JobSummary) {
+    let newest = store
+        .read_iteration(listing.code(), listing.newest(), cancel)
+        .await
+        .map_err(|error| ConsoleError::from(error).to_string());
+    (service_index, JobSummary { listing, newest })
+}
+
+#[cfg(test)]
+mod tests {
+    use icegate_common::jobs_storage::JobsStorageConfig;
+
+    use super::JobsReader;
+    use crate::config::{JobServiceConfig, JobsConfig};
+    use crate::error::ConsoleError;
+
+    #[tokio::test]
+    async fn connect_refuses_half_a_key_pair_as_a_config_error() {
+        // The configuration check leaves the key pair to the conversion, so `connect` is where a
+        // half-set pair surfaces; it must stop startup as a bad config, not pass as an outage.
+        let mut storage = JobsStorageConfig::with_default_prefix("jobs/shift");
+        storage.bucket = "job-state".to_string();
+        storage.access_key_id = Some("access-key".to_string());
+        let config = JobsConfig {
+            services: vec![JobServiceConfig {
+                label: "shift".to_string(),
+                storage,
+            }],
+            trace_link_template: None,
+        };
+
+        let connected = JobsReader::connect(&config).await;
+
+        assert!(
+            matches!(connected, Err(ConsoleError::Config(_))),
+            "expected a config error, got {connected:?}"
+        );
+    }
+}

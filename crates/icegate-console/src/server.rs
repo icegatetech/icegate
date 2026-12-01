@@ -20,6 +20,7 @@ use crate::catalog::web::{
 };
 use crate::config::HttpConfig;
 use crate::error::ConsoleError;
+use crate::jobs::JobsReader;
 use crate::pipeline::PipelineReader;
 use crate::pipeline::web::show_pipeline;
 use crate::queue::WalReader;
@@ -51,6 +52,8 @@ pub struct AppState {
     pub pipeline: PipelineReader,
     /// Reads tables, snapshots, manifests, and data files.
     pub catalog: CatalogReader,
+    /// Reads the services' job state; `None` when the configuration has no `jobs` block.
+    pub jobs: Option<JobsReader>,
     /// How long a screen's reads may take; [`REQUEST_TIMEOUT`] outside tests.
     pub request_timeout: Duration,
 }
