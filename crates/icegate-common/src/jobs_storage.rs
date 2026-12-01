@@ -4,10 +4,9 @@
 //! keep their state under their own `prefix`. The settings are read by the services that
 //! run a pool and by the console that reads that state, so they live here once.
 
-use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::de::{Error as _, IgnoredAny};
+use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::storage::REDACTED;
@@ -94,36 +93,50 @@ impl fmt::Debug for JobsStorageConfig {
     }
 }
 
-/// The fields of a config block as written: any of them may be absent.
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct JobsStorageFields {
-    endpoint: Option<String>,
-    bucket: Option<String>,
-    prefix: Option<String>,
-    region: Option<String>,
-    job_state_codec: Option<JobStateCodec>,
-    request_timeout_secs: Option<u64>,
-    access_key_id: Option<String>,
-    secret_access_key: Option<String>,
+/// Declares the settings of a config block as written, each of them optional, as two structs
+/// that read a key naming no setting differently, and the conversion between them.
+///
+/// The list of settings is written once, below, for both. What a struct does with an unknown key
+/// is fixed when serde derives its reader, so the lenient and the strict read need a struct each.
+/// One struct with a `#[serde(flatten)]` catch-all map could tell the unknown keys apart instead;
+/// read that way, a block fails the strict read's number-like-text and error-place tests below.
+macro_rules! declare_jobs_storage_fields {
+    ($($setting:ident: $value:ty),+ $(,)?) => {
+        /// The settings of a config block as written: any of them may be absent, and a key that
+        /// names no setting is skipped.
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct JobsStorageFields {
+            $($setting: Option<$value>,)+
+        }
+
+        /// [`JobsStorageFields`], refusing a key that names no setting.
+        #[derive(Default, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        struct StrictJobsStorageFields {
+            $($setting: Option<$value>,)+
+        }
+
+        impl From<StrictJobsStorageFields> for JobsStorageFields {
+            fn from(fields: StrictJobsStorageFields) -> Self {
+                Self {
+                    $($setting: fields.$setting,)+
+                }
+            }
+        }
+    };
 }
 
-/// The fields of a config block as written, with every key the block holds that names no field.
-///
-/// `deny_unknown_fields` cannot do this: [`JobsStorageFields`] is also read leniently, and serde
-/// does not combine that attribute with `flatten`.
-#[derive(Deserialize)]
-struct JobsStorageFieldsWithUnknown {
-    #[serde(flatten)]
-    fields: JobsStorageFields,
-    // A flattened map takes the keys the flattened struct above did not.
-    #[serde(flatten)]
-    #[allow(
-        clippy::zero_sized_map_values,
-        reason = "only the keys are wanted, and a flattened field must be a map: a set reads no map"
-    )]
-    unknown_keys: BTreeMap<String, IgnoredAny>,
-}
+declare_jobs_storage_fields!(
+    endpoint: String,
+    bucket: String,
+    prefix: String,
+    region: String,
+    job_state_codec: JobStateCodec,
+    request_timeout_secs: u64,
+    access_key_id: String,
+    secret_access_key: String,
+);
 
 impl JobsStorageConfig {
     /// A storage with every setting at its default, keeping job state under `prefix`.
@@ -176,11 +189,7 @@ impl JobsStorageConfig {
     where
         D: Deserializer<'de>,
     {
-        let JobsStorageFieldsWithUnknown { fields, unknown_keys } =
-            JobsStorageFieldsWithUnknown::deserialize(deserializer)?;
-        if let Some(unknown_key) = unknown_keys.keys().next() {
-            return Err(D::Error::custom(format_args!("unknown field `{unknown_key}`")));
-        }
+        let fields = JobsStorageFields::from(StrictJobsStorageFields::deserialize(deserializer)?);
         let prefix = fields.prefix.clone().ok_or_else(|| D::Error::missing_field("prefix"))?;
         Ok(Self::from_fields(fields, &prefix))
     }
@@ -351,14 +360,63 @@ mod tests {
         }
 
         let error =
-            serde_yaml::from_str::<Reader>("storage:\n  endpont: http://s3:9000\n  bucket: jobs\n  prefix: own\n")
+            serde_yaml::from_str::<Reader>("storage:\n  bucket: jobs\n  endpont: http://s3:9000\n  prefix: own\n")
                 .expect_err("an unknown key is rejected");
 
         assert!(error.to_string().contains("endpont"), "got {error}");
+        assert_eq!(
+            error.location().map(|location| (location.line(), location.column())),
+            Some((3, 3)),
+            "the error points at the unknown key: {error}"
+        );
     }
 
-    /// The strict read buffers the block to find unknown keys; every value must still read as
-    /// its type, an enum and a number included.
+    /// A value the strict read refuses is pointed at where the file holds it.
+    #[test]
+    fn a_block_read_requiring_a_prefix_points_at_a_value_it_refuses() {
+        #[derive(Debug, Deserialize)]
+        struct Reader {
+            #[serde(deserialize_with = "JobsStorageConfig::deserialize_requiring_prefix")]
+            #[allow(dead_code, reason = "only the outcome of reading the block is asserted")]
+            storage: JobsStorageConfig,
+        }
+
+        let error =
+            serde_yaml::from_str::<Reader>("storage:\n  bucket: jobs\n  prefix: own\n  request_timeout_secs: soon\n")
+                .expect_err("a timeout that is not a number is rejected");
+
+        assert_eq!(
+            error.location().map(|location| (location.line(), location.column())),
+            Some((4, 25)),
+            "the error points at the refused value: {error}"
+        );
+    }
+
+    /// An unquoted `2024` is text to a setting that is text: the strict read takes it as the
+    /// lenient read does.
+    #[test]
+    fn a_block_read_requiring_a_prefix_reads_a_number_like_text_as_the_lenient_read_does() {
+        #[derive(Deserialize)]
+        struct Reader {
+            #[serde(deserialize_with = "JobsStorageConfig::deserialize_requiring_prefix")]
+            storage: JobsStorageConfig,
+        }
+        let block = "storage:\n  bucket: 2024\n  prefix: 2024\n  region: 1\n";
+
+        let strict_storage = serde_yaml::from_str::<Reader>(block).expect("number-like text is read").storage;
+        let lenient_storage = read(block);
+
+        assert_eq!(strict_storage.bucket, "2024");
+        assert_eq!(strict_storage.prefix, "2024");
+        assert_eq!(strict_storage.region, "1");
+        assert_eq!(
+            serde_yaml::to_value(&strict_storage).expect("the strict read's config serializes"),
+            serde_yaml::to_value(&lenient_storage).expect("the lenient read's config serializes"),
+            "both reads give the same config"
+        );
+    }
+
+    /// The strict read reads every setting as its type, an enum and a number included.
     #[test]
     fn a_block_read_requiring_a_prefix_reads_every_value_it_sets() {
         #[derive(Deserialize)]
