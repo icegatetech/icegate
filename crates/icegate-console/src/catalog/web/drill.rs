@@ -77,7 +77,7 @@ pub async fn show_snapshot(
             snapshot_url: &snapshot_url,
         };
         Ok::<_, ConsoleError>(html! {
-            (render_snapshot_summary(&snapshot, table.metadata(), &table_url, wal.as_ref()))
+            (render_snapshot_summary(&snapshot, table.metadata(), &table_url, wal.as_ref(), state.jobs.is_some()))
             h2 class=(SECTION_HEADING_CLASS) { "Manifests" }
             (render_manifest_list(manifest_list.entries(), &table, &table_url, &snapshot_url))
             (render_extracted_data_files(&data_file_page, &data_files))
@@ -338,13 +338,15 @@ fn build_manifest_url(snapshot_url: &str, manifest_index: usize) -> String {
 /// (`wal`), a shift commit shows the run of segments it moved, and the recorded queue offset
 /// links to its segment while the WAL holds it and names its topic. A snapshot that names the job
 /// task that wrote it links that task's row on its run's page, through a resolver so this page
-/// reads no job store. A standard count or size is
+/// reads no job store; with no jobs section (`has_jobs_section` false) there is no run page to
+/// reach, so the task is named as text. A standard count or size is
 /// written as every screen writes one, and any other property is shown as recorded.
 fn render_snapshot_summary(
     snapshot: &SnapshotRef,
     metadata: &TableMetadata,
     table_url: &str,
     wal: Option<&SnapshotWal>,
+    has_jobs_section: bool,
 ) -> Markup {
     let mut properties: Vec<_> = snapshot.summary().additional_properties.iter().collect();
     properties.sort();
@@ -383,7 +385,11 @@ fn render_snapshot_summary(
             @if let Ok(Some(writer)) = TaskIdentity::read_summary_properties(&snapshot.summary().additional_properties) {
                 dt { "Written by" }
                 dd class="break-all" {
-                    a href=(build_run_resolver_url(writer.job_code(), writer.iter_num(), writer.task_id())) {
+                    @if has_jobs_section {
+                        a href=(build_run_resolver_url(writer.job_code(), writer.iter_num(), writer.task_id())) {
+                            (writer.job_code()) " run " (format_run_number(writer.iter_num()))
+                        }
+                    } @else {
                         (writer.job_code()) " run " (format_run_number(writer.iter_num()))
                     }
                     ", task " span class="font-mono" { (writer.task_id()) }

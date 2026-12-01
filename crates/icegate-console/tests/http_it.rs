@@ -953,7 +953,7 @@ async fn commit_logs_with_properties(world: &World, properties: &[(&str, &str)])
 }
 
 #[tokio::test]
-async fn snapshot_page_links_the_task_that_wrote_it() {
+async fn snapshot_page_names_the_writer_as_text_without_a_jobs_section() {
     let world = World::start().await;
     let task = "0192f3a4-7b1c-7d2e-9a10-5c3b8e4f6a21";
     let snapshot_url = commit_logs_with_properties(
@@ -969,13 +969,13 @@ async fn snapshot_page_links_the_task_that_wrote_it() {
     let (status, body) = world.get(&snapshot_url, false).await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("<dt>Written by</dt>"), "{body}");
     assert!(
         body.contains(&format!(
-            r#"href="/jobs/run?job=shift_logs&amp;iteration=12&amp;task={task}""#
+            r#"<dt>Written by</dt><dd class="break-all">shift_logs run #12, task <span class="font-mono">{task}</span></dd>"#
         )),
         "{body}"
     );
+    assert!(!body.contains("/jobs/run"), "{body}");
 }
 
 #[tokio::test]

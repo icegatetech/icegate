@@ -1291,6 +1291,40 @@ async fn run_resolver_redirects_to_the_service_that_keeps_the_job() {
 }
 
 #[tokio::test]
+async fn snapshot_page_links_the_task_that_wrote_it() {
+    let store = JobStore::start().await;
+    let console = Console::start(Some(
+        connect_section(vec![("shift", store.storage("shift-state"))], None).await,
+    ))
+    .await;
+    let task = "0192f3a4-7b1c-7d2e-9a10-5c3b8e4f6a21";
+    let properties = [
+        ("icegate.job.code", "shift_logs"),
+        ("icegate.job.iteration", "12"),
+        ("icegate.job.task", task),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .collect();
+    let committed = support::append_logs_rows(&console.catalog.catalog, &[("tenant-a", 1)], properties)
+        .await
+        .expect("commit");
+
+    let (status, body) = console
+        .get(&format!("/catalog/icegate/logs/snapshots/{}", committed.snapshot_id))
+        .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("<dt>Written by</dt>"), "{body}");
+    assert!(
+        body.contains(&format!(
+            r#"href="/jobs/run?job=shift_logs&amp;iteration=12&amp;task={task}""#
+        )),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn run_resolver_answers_not_found_for_an_unknown_job() {
     let store = JobStore::start().await;
     let console = Console::start(Some(
