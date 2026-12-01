@@ -254,6 +254,33 @@ pub async fn delete_table_metadata(
     Ok(())
 }
 
+/// Deletes the object of the data file entry `entry_index` of manifest `manifest_index` of the
+/// `logs` snapshot `snapshot_id` names, leaving the manifest's record of it in place; returns
+/// the deleted path.
+///
+/// # Errors
+///
+/// Returns an error when the table, the manifest or the entry cannot be read, or the object
+/// cannot be deleted.
+pub async fn delete_logs_data_file(
+    catalog: &Arc<dyn Catalog>,
+    snapshot_id: i64,
+    manifest_index: usize,
+    entry_index: usize,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let reader = CatalogReader::new(Arc::clone(catalog));
+    let table = reader.load_table(&icegate_table_ident(LOGS_TABLE)).await?;
+    let (_, manifest) = reader.load_manifest(&table, snapshot_id, manifest_index).await?;
+    let path = manifest
+        .entries()
+        .get(entry_index)
+        .ok_or("the manifest has no such entry")?
+        .file_path()
+        .to_string();
+    table.file_io().delete(&path).await?;
+    Ok(path)
+}
+
 /// Writes one WAL segment of `topic` at `offset` straight into `store`, holding
 /// [`SEGMENT_ROWS`] logs rows.
 ///

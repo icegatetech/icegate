@@ -71,7 +71,9 @@ const fn identify_row(row: &TableRow) -> &TableIdent {
 }
 
 /// A manifest entry with the context needed to read the file it points at.
-#[derive(Debug, Clone)]
+///
+/// Not `Clone`: the footer's outcome holds a [`ConsoleError`], which is not.
+#[derive(Debug)]
 pub struct DataFileDetail {
     /// The manifest entry, as written.
     pub entry: ManifestEntryRef,
@@ -79,8 +81,10 @@ pub struct DataFileDetail {
     pub partition_spec: PartitionSpec,
     /// The table schema at the time the manifest was written.
     pub schema: SchemaRef,
-    /// The file's Parquet footer; `None` when the file is not Parquet.
-    pub footer: Option<FooterView>,
+    /// The file's Parquet footer, read on its own: `Ok(None)` when the file is not Parquet, and
+    /// the read's error when the object is missing or holds no readable footer. The manifest's
+    /// record above stands either way.
+    pub footer: Result<Option<FooterView>, ConsoleError>,
 }
 
 /// A namespace's properties and its tables.
@@ -127,6 +131,22 @@ pub async fn load_manifests(table: &Table, manifest_files: &[ManifestFile]) -> R
         .buffered(MANIFEST_READ_CONCURRENCY)
         .try_collect()
         .await?)
+}
+
+/// The Parquet footer of the data file `entry` points at, read from `table`'s storage; `None`
+/// when the file is not Parquet, the only format whose footer the console can show.
+///
+/// # Errors
+///
+/// The error of opening the object, for example [`ConsoleError::Catalog`] when it is missing,
+/// or [`ConsoleError::Parquet`] when its footer is unreadable.
+async fn read_data_file_footer(table: &Table, entry: &ManifestEntryRef) -> Result<Option<FooterView>, ConsoleError> {
+    if entry.file_format() != DataFileFormat::Parquet {
+        return Ok(None);
+    }
+    let size = entry.file_size_in_bytes();
+    let mut reader = open_arrow_file_reader(table.file_io(), entry.file_path(), size).await?;
+    Ok(Some(FooterView::from_metadata(&read_footer(&mut reader, size).await?)))
 }
 
 /// A table as every page names it: namespace levels and name joined by dots.
@@ -304,11 +324,13 @@ impl CatalogReader {
     /// The entry at `entry_index` of the manifest at `manifest_index`, with the footer of the
     /// data file it points at.
     ///
+    /// A data file that cannot be read fails only [`DataFileDetail::footer`]: the manifest's
+    /// record of it is returned all the same.
+    ///
     /// # Errors
     ///
     /// [`ConsoleError::NotFound`] for an unknown snapshot, manifest or entry,
-    /// [`ConsoleError::Catalog`] when a file cannot be opened, [`ConsoleError::Parquet`] when the
-    /// footer is unreadable.
+    /// [`ConsoleError::Catalog`] when the manifest list or the manifest cannot be read.
     pub async fn load_data_file(
         &self,
         table: &Table,
@@ -325,14 +347,7 @@ impl CatalogReader {
                 what: format!("data file entry {entry_index}"),
             })?;
 
-        // Only Parquet carries a footer the console can show; other formats are listed without one.
-        let footer = if entry.file_format() == DataFileFormat::Parquet {
-            let size = entry.file_size_in_bytes();
-            let mut reader = open_arrow_file_reader(table.file_io(), entry.file_path(), size).await?;
-            Some(FooterView::from_metadata(&read_footer(&mut reader, size).await?))
-        } else {
-            None
-        };
+        let footer = read_data_file_footer(table, &entry).await;
 
         let metadata = manifest.metadata();
         Ok(DataFileDetail {

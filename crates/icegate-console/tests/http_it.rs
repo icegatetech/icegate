@@ -1264,6 +1264,32 @@ async fn drill_down_reaches_the_footer() {
 }
 
 #[tokio::test]
+async fn data_file_page_keeps_the_manifest_record_of_a_file_that_is_gone() {
+    let world = World::start().await;
+    let committed = support::commit_two_tenant_logs(&world.catalog.catalog).await.expect("commit");
+    let deleted_path = support::delete_logs_data_file(&world.catalog.catalog, committed.snapshot_id, 0, 0)
+        .await
+        .expect("delete the data file");
+    let entry_url = format!(
+        "{}/snapshots/{}/manifests/0/entries/0",
+        logs_url(),
+        committed.snapshot_id
+    );
+
+    let (status, body) = world.get(&entry_url, false).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The manifest's record of the file renders as usual.
+    assert!(body.contains(&deleted_path), "{body}");
+    assert_eq!(collect_field_numbers(&body, "Records").len(), 1, "{body}");
+    // In place of the footer, its section says why there is none; no footer field renders.
+    let (_, footer_section) = body.split_once(">Parquet footer</h2>").expect("the footer section stands");
+    assert!(footer_section.contains(r#"role="alert""#), "{footer_section}");
+    assert!(footer_section.contains("footer unavailable"), "{footer_section}");
+    assert!(collect_field_numbers(&body, "Rows").is_empty(), "{body}");
+}
+
+#[tokio::test]
 async fn refresh_of_a_failing_catalog_read_swaps_in_the_error_panel() {
     let world = World::start().await;
 

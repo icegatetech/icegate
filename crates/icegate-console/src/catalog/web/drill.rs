@@ -892,7 +892,7 @@ fn locate_page_entries(entry_counts: impl Iterator<Item = usize>, page: Range<us
 }
 
 /// Answer `GET .../manifests/{manifest_index}/entries/{entry_index}`: the data file as the
-/// manifest records it, then the file's own Parquet footer.
+/// manifest records it, then the file's own Parquet footer, or why it could not be read.
 pub async fn show_data_file(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -930,10 +930,12 @@ pub async fn show_data_file(
         Ok::<_, ConsoleError>(html! {
             (render_iceberg_view(&detail, table.metadata(), &table_url))
             h2 class=(SECTION_HEADING_CLASS) { "Parquet footer" }
-            @if let Some(footer) = &detail.footer {
-                (render_footer(footer))
-            } @else {
-                p class="text-sm text-muted-foreground" { "not a Parquet file: no footer to show" }
+            @match &detail.footer {
+                Ok(Some(footer)) => (render_footer(footer)),
+                Ok(None) => p class="text-sm text-muted-foreground" { "not a Parquet file: no footer to show" },
+                // The file is read apart from the manifest that records it, so the record above
+                // stands when the file is gone or unreadable.
+                Err(error) => (render_alert(&format!("footer unavailable: {error}"))),
             }
         })
     }

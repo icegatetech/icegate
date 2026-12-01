@@ -31,7 +31,7 @@ The console is an operator tool for one deployment.
 | Snapshot | `.../snapshots/{snapshot_id}` | The snapshot's summary (for a shift commit, the run of WAL segments it moved), its manifest list with each manifest's per-partition-field bounds, then every entry of every manifest as one paginated list, marked `extracted`: the console gathers it by reading each manifest, it is not a field of the snapshot. |
 | Metadata log entry | `.../metadata-log/{index}` | What an earlier metadata file of the table, entry `index` of its metadata log, held, compared with the table as it is now. |
 | Manifest | `.../manifests/{manifest_index}` | The manifest's entries, paginated. |
-| Data file | `.../entries/{entry_index}` | One data file as the manifest records it, then its Parquet footer. How the footer shows column statistics, including a bound the file does not record as exact, is documented on `render_statistic` in [`src/parquet_footer/view.rs`](src/parquet_footer/view.rs). |
+| Data file | `.../entries/{entry_index}` | One data file as the manifest records it, then its Parquet footer; when the file is gone or its footer unreadable, the record still shows and the footer's section says why. How the footer shows column statistics, including a bound the file does not record as exact, is documented on `render_statistic` in [`src/parquet_footer/view.rs`](src/parquet_footer/view.rs). |
 
 A snapshot id is shown whole only where the snapshot is the subject: its own page and its own row
 on the Snapshots tab. Everywhere else it is a reference, shortened. A list of files shows each

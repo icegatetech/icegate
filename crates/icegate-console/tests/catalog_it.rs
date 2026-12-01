@@ -194,7 +194,10 @@ async fn data_file_footer_matches_its_entry() {
             .load_data_file(&world.table, world.snapshot_id, 0, entry_index)
             .await
             .expect("load data file");
-        let footer = detail.footer.expect("a Parquet file has a footer");
+        let footer = detail
+            .footer
+            .expect("the data file's footer reads")
+            .expect("a Parquet file has a footer");
         let tenant = detail.entry.data_file().partition().fields().first().cloned().flatten();
         rows_by_tenant.push((tenant, footer.num_rows));
         assert_eq!(detail.schema, *world.table.metadata().current_schema());
