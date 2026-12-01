@@ -96,6 +96,15 @@ pub enum RunDetail {
     },
 }
 
+/// Where the newest run of a job is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunLocation<'a> {
+    /// Label of the service whose store keeps the job.
+    pub service: &'a str,
+    /// Number of the newest run that store keeps.
+    pub iter_num: u64,
+}
+
 /// The iterations of one job a listing found, with the store it found them in.
 struct KeptIterations<'a> {
     store: &'a JobStateReader,
@@ -319,6 +328,46 @@ impl JobsReader {
             .read_iteration(code, iteration, cancel)
             .await?
             .map_or(RunDetail::NoLongerKept { newest_iter }, RunDetail::Kept))
+    }
+
+    /// Where the newest run of the job `code` is: in the first service, in configuration order,
+    /// whose store keeps state of it.
+    ///
+    /// One listing of the job per service, all concurrent. A service whose store cannot be
+    /// reached or listed does not hide the job when another service keeps it.
+    ///
+    /// # Errors
+    ///
+    /// [`ConsoleError::NotFound`] when no store keeps state of the job. When none does but a
+    /// store could not be reached or listed, the first such failure instead, since that store may
+    /// be the one keeping it.
+    pub async fn find_newest_run(
+        &self,
+        code: &JobCode,
+        cancel: &CancellationToken,
+    ) -> Result<RunLocation<'_>, ConsoleError> {
+        let listings = join_all(self.services.iter().map(|service| service.list_kept_iterations(code, cancel))).await;
+        let mut first_failure = None;
+        // `join_all` keeps the input order, so the first service listed is the first configured.
+        for (service, listing) in self.services.iter().zip(listings) {
+            match listing {
+                Ok(kept_iterations) => {
+                    return Ok(RunLocation {
+                        service: &service.config.label,
+                        iter_num: kept_iterations.newest.iter_num(),
+                    });
+                }
+                Err(ConsoleError::NotFound { .. }) => {}
+                Err(error) => {
+                    if first_failure.is_none() {
+                        first_failure = Some(error);
+                    }
+                }
+            }
+        }
+        Err(first_failure.unwrap_or_else(|| ConsoleError::NotFound {
+            what: format!("job {code} in any service"),
+        }))
     }
 
     /// The service the configuration labels `label`.

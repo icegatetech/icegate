@@ -171,7 +171,8 @@ pub fn find_culprit(run: &JobRun, now: DateTime<Utc>) -> Option<&TaskRun> {
 ///
 /// A resolution earlier than the start belongs to an execution before the current one, such as
 /// the refusal a retry follows, so it does not end this one.
-fn measure_execution(task: &TaskRun, now: DateTime<Utc>) -> Option<TimeDelta> {
+#[must_use]
+pub fn measure_execution(task: &TaskRun, now: DateTime<Utc>) -> Option<TimeDelta> {
     let started_at = task.started_at()?;
     let ended_at = task
         .completed_at()
