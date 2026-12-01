@@ -29,7 +29,7 @@ The console is an operator tool for one deployment.
 | Catalog | `/catalog` | Every namespace's tables. A table whose metadata cannot be read shows the reason in its own row, and the other tables still render. A failure to list the namespaces or their tables leaves no complete list, so the whole panel shows that error instead. |
 | Namespace | `/catalog/{namespace}` | The namespace's properties and its tables, listed as the catalog lists them. |
 | Table | `/catalog/{namespace}/{table}` | Tabs: Overview, Schema, Partitioning, Sort order, Properties, Snapshots, Metadata log. Overview leads with the current snapshot, the WAL topic that feeds the table and its last shift commit, and the records, data files and size the current snapshot's summary records; the metadata file's identity follows. Only Snapshots paginates. |
-| Snapshot | `.../snapshots/{snapshot_id}` | The snapshot's summary (for a shift commit, the run of WAL segments it moved), its manifest list with each manifest's per-partition-field bounds, then every entry of every manifest as one paginated list, marked `extracted`: the console gathers it from the manifests, it is not a field of the snapshot. |
+| Snapshot | `.../snapshots/{snapshot_id}` | The snapshot's summary (for a shift commit, the run of WAL segments it moved; for a snapshot a job task wrote, that task under Written by, linked to its row on its run's page through Run task when there is a `jobs` block), its manifest list with each manifest's per-partition-field bounds, then every entry of every manifest as one paginated list, marked `extracted`: the console gathers it from the manifests, it is not a field of the snapshot. |
 | Metadata log entry | `.../metadata-log/{metadata_file}` | What an earlier metadata file of the table held, compared with the table as it is now, with links to the files written just before and after it. The file is addressed by its whole location, encoded as one path segment, so two files of one name in different directories each have their own page; a location the metadata log no longer retains is not found. |
 | Manifest | `.../manifests/{manifest_index}` | The manifest's entries, paginated. |
 | Data file | `.../entries/{entry_index}` | One data file as the manifest records it, then its Parquet footer; when the file is gone or its footer unreadable, the record still shows and the footer's section says why. How the footer shows column statistics, including a bound the file does not record as exact, is documented on `render_statistic` in [`src/parquet_footer/view.rs`](src/parquet_footer/view.rs). |
@@ -193,8 +193,8 @@ Every request reads storage; the costs differ by screen.
 - **Run** lists the job's runs and reads the one asked for. It also lists each WAL topic its
   tasks' baggage names, once, from the lowest offset named, and loads each table named, once,
   only to decide what the baggage links to, bounded like the snapshot page's checks.
-- **Newest run** lists the job in every service's store when the link is followed; the pipeline
-  page itself reads no job state.
+- **Newest run** and **Run task** each list the job in every service's store when the link is
+  followed; the pipeline and snapshot pages themselves read no job state.
 
 ## Assets
 

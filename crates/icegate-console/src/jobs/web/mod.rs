@@ -127,8 +127,8 @@ pub(crate) fn build_newest_run_url(code: &str) -> String {
 }
 
 /// The URL that leads to task `task_id` of run `iter_num` of the job `code`, in whichever service
-/// keeps the job ([`show_run_resolver`]): for a page that names a task by its baggage and so
-/// knows no service, such as a snapshot's.
+/// keeps the job ([`show_run_resolver`]): for a page that knows a task but not its service, such as
+/// a snapshot's, which names the task that wrote it in its summary properties.
 pub(crate) fn build_run_resolver_url(code: &str, iter_num: u64, task_id: &str) -> String {
     format!(
         "{JOBS_PATH}/run?job={}&iteration={iter_num}&task={}",

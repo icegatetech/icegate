@@ -198,11 +198,12 @@ pub struct RunResolverQuery {
 /// Answer `GET /jobs/run?job={code}&iteration={n}&task={id}`: a redirect (303) to the row of task
 /// `id` on the page of run `n` of the job `code`.
 ///
-/// The service is the first configured one whose store keeps the job. For a page that names a task by its baggage and so knows no service, such as a snapshot's,
-/// which links the task that wrote it this way and so reads no job state itself. The service is
-/// the one that keeps the job, and the run is the one asked for, not the newest: the run page
-/// answers a run that is no longer kept. A missing or unparseable parameter answers 400, a job no
-/// store keeps 404, with the failure of a store that could not be read instead when there was one.
+/// The service is the first configured one whose store keeps the job. The resolver serves a page
+/// that knows a task but not its service, so that page reads no job state: a snapshot names the
+/// task that wrote it in its summary properties. The redirect goes to the run asked for, not the
+/// newest, so a run the store no longer keeps is answered by its run page. A missing or
+/// unparseable parameter answers 400, a job no store keeps 404, with the failure of a store that
+/// could not be read instead when there was one.
 pub async fn show_run_resolver(
     State(state): State<AppState>,
     headers: HeaderMap,

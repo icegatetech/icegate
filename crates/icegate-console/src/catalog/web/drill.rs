@@ -339,8 +339,8 @@ fn build_manifest_url(snapshot_url: &str, manifest_index: usize) -> String {
 /// links to its segment while the WAL holds it and names its topic. A snapshot that names the job
 /// task that wrote it links that task's row on its run's page, through a resolver so this page
 /// reads no job store; with no jobs section (`has_jobs_section` false) there is no run page to
-/// reach, so the task is named as text. A standard count or size is
-/// written as every screen writes one, and any other property is shown as recorded.
+/// reach, so the task is named as text. A standard count or size is written as every screen writes
+/// one, and any other property is shown as recorded.
 fn render_snapshot_summary(
     snapshot: &SnapshotRef,
     metadata: &TableMetadata,
