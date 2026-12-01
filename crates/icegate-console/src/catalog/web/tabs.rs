@@ -143,8 +143,8 @@ pub(super) fn render_tab(table: &Table, tab: Tab, context: &TabContext<'_>) -> R
     })
 }
 
-/// Orders `snapshots` newest first: by sequence number, then by commit time, which alone orders
-/// a v1 table's snapshots, all numbered alike.
+/// Orders `snapshots` newest first: by sequence number, and by commit time among snapshots with
+/// the same sequence number.
 fn sort_snapshots_newest_first(snapshots: &mut [&SnapshotRef]) {
     snapshots.sort_by_key(|snapshot| std::cmp::Reverse((snapshot.sequence_number(), snapshot.timestamp_ms())));
 }
@@ -525,7 +525,7 @@ mod tests {
 
     #[test]
     fn snapshots_of_one_sequence_number_list_the_latest_committed_first() {
-        // A v1 table numbers every snapshot 0, so only the commit time orders them.
+        // Snapshots with one sequence number are ordered by commit time alone.
         let build = |snapshot_id: i64, sequence_number: i64, timestamp_ms: i64| {
             std::sync::Arc::new(
                 iceberg::spec::Snapshot::builder()

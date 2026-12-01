@@ -664,8 +664,8 @@ const fn describe_status(status: ManifestStatus) -> &'static str {
     }
 }
 
-/// The label of the snapshot an entry of `status` names: the one that deleted the file for a
-/// deleted entry, as Iceberg records it, and the one that added it otherwise.
+/// The label of the snapshot an entry of `status` names: "Deleted by" for a deleted entry,
+/// "Added by" for an added or existing one.
 const fn describe_entry_snapshot(status: ManifestStatus) -> &'static str {
     match status {
         ManifestStatus::Added | ManifestStatus::Existing => "Added by snapshot",
@@ -812,8 +812,8 @@ struct DataFilePage {
 }
 
 /// Each manifest's entry count as `manifest_files`, a manifest list, records it: its added,
-/// existing and deleted files. `None` when any manifest leaves a count out, which the spec
-/// allows of a v1 manifest list.
+/// existing and deleted files. `None` when any manifest leaves a count out, so the caller falls
+/// back to reading every manifest.
 fn count_listed_entries(manifest_files: &[ManifestFile]) -> Option<Vec<usize>> {
     manifest_files
         .iter()
@@ -1163,8 +1163,8 @@ mod tests {
 
     #[test]
     fn entry_snapshot_is_named_by_what_it_did_to_the_file() {
-        // Iceberg records on a deleted entry the snapshot that deleted the file; on an added or
-        // existing one, the snapshot that added it.
+        // A deleted entry's snapshot is labelled as the one that deleted the file; an added or
+        // existing entry's, as the one that added it.
         let labels =
             [ManifestStatus::Added, ManifestStatus::Existing, ManifestStatus::Deleted].map(describe_entry_snapshot);
 
