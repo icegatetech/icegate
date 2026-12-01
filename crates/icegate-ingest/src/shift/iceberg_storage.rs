@@ -48,8 +48,6 @@ pub type BoxRecordBatchStream = Pin<Box<dyn Stream<Item = Result<RecordBatch>> +
 /// The snapshot a commit wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommittedSnapshot {
-    /// Rows the committed data files hold.
-    pub rows: usize,
     /// Id of the snapshot, as the table the commit returned names its current one.
     pub snapshot_id: i64,
 }
@@ -337,10 +335,7 @@ impl IcebergStorage {
             last_offset
         );
 
-        Ok(CommittedSnapshot {
-            rows: total_rows,
-            snapshot_id,
-        })
+        Ok(CommittedSnapshot { snapshot_id })
     }
 
     async fn retry<F, Fut, T>(&self, cancel_token: &CancellationToken, mut op: F) -> Result<T>

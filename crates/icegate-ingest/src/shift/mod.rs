@@ -183,8 +183,7 @@ impl Shifter {
                 Arc::clone(&storage),
                 shift_config.clone(),
                 timeouts.clone(),
-                spec.topic,
-                spec.planner_partition_spec,
+                spec,
             ));
             let plan_runner = Arc::new(PlanTaskRunnerWithMetrics::new(
                 plan_runner,

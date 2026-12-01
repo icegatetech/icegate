@@ -2,7 +2,6 @@ use std::{collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
 use icegate_common::{
-    WAL_SIGNALS,
     job_baggage::{
         OffsetRange, TABLE_KEY, WAL_OFFSETS_KEY, WAL_SEGMENTS_KEY, WAL_TOPIC_KEY, format_segment_count,
         insert_baggage_entry,
@@ -19,7 +18,7 @@ pub(super) use super::planner::PLAN_FIELD_BOUNDARY_RANGE;
 #[cfg(test)]
 pub(super) use super::planner_partitioning::{PLAN_FIELD_TENANT_ID, PLAN_FIELD_TIMESTAMP_RANGE};
 use super::{
-    SHIFT_TASK_CODE, SegmentToRead, ShiftConfig, ShiftInput,
+    SHIFT_TASK_CODE, SegmentToRead, ShiftConfig, ShiftInput, ShiftJobSpec,
     executor::TaskStatus,
     iceberg_storage::Storage,
     planner::{PlanRowGroup, PlannedChunk, PlannerConfig, plan_row_groups},
@@ -112,9 +111,8 @@ pub struct PlanTaskRunnerImpl<Q, S> {
     shift_config: Arc<ShiftConfig>,
     timeouts: TimeoutEstimator,
     topic: Topic,
-    /// Table the topic shifts into, as its WAL signal names it; `None` for a topic no signal
-    /// shifts.
-    destination_table: Option<&'static str>,
+    /// Table the job commits to, which the commit task's baggage names.
+    table: &'static str,
     partition_spec: &'static PlannerPartitionSpec,
     extract_fields: Box<[icegate_queue::ExtractField]>,
 }
@@ -124,27 +122,23 @@ where
     Q: QueueReader + 'static,
     S: Storage + 'static,
 {
-    /// Create a new plan task runner.
+    /// Create the plan task runner of the job `job_spec`: it plans the job's topic with the job's
+    /// planner partition spec, and names the job's table in the commit task it defines.
     pub fn new(
         queue_reader: Arc<Q>,
         storage: Arc<S>,
         shift_config: Arc<ShiftConfig>,
         timeouts: TimeoutEstimator,
-        topic: impl Into<String>,
-        partition_spec: &'static PlannerPartitionSpec,
+        job_spec: &ShiftJobSpec,
     ) -> Self {
-        let topic = topic.into();
-        let destination_table = WAL_SIGNALS
-            .iter()
-            .find(|signal| signal.topic == topic)
-            .map(|signal| signal.table);
+        let partition_spec = job_spec.planner_partition_spec;
         Self {
             queue_reader,
             storage,
             shift_config,
             timeouts,
-            topic,
-            destination_table,
+            topic: job_spec.topic.to_string(),
+            table: job_spec.table,
             extract_fields: partition_spec.extract_fields().into_boxed_slice(),
             partition_spec,
         }
@@ -306,9 +300,8 @@ where
     /// Describe the commit task of the run `start_offset..=last_offset`, sized for
     /// `shift_tasks_scheduled` shift tasks; the caller attaches them as its dependencies.
     ///
-    /// Its baggage names the topic, the run and the destination table. A run ending before it
-    /// starts, or a topic without a table, leaves that entry out with a warning rather than failing
-    /// the plan.
+    /// Its baggage names the topic, the run and the table the job commits to. A run ending before
+    /// it starts leaves the run out with a warning rather than failing the plan.
     fn define_commit_task(
         &self,
         start_offset: u64,
@@ -330,13 +323,7 @@ where
             Ok(run) => insert_baggage_entry(&mut baggage, WAL_OFFSETS_KEY, &run.format_baggage_value()),
             Err(error) => tracing::warn!(%error, "the commit task goes without its WAL run"),
         }
-        match self.destination_table {
-            Some(table) => insert_baggage_entry(&mut baggage, TABLE_KEY, table),
-            None => tracing::warn!(
-                topic = %self.topic,
-                "no WAL signal shifts the topic; the commit task goes without its table"
-            ),
-        }
+        insert_baggage_entry(&mut baggage, TABLE_KEY, self.table);
 
         // TODO(med): check task max attempts constant (default 5)
         Ok(
@@ -464,8 +451,9 @@ mod tests {
     use crate::{
         error::Result as IngestResult,
         shift::{
-            ShiftConfig,
+            ShiftConfig, ShiftJobSpec,
             iceberg_storage::{BoxRecordBatchStream, CommittedSnapshot, Storage, WrittenDataFiles},
+            test_utils::build_logs_job_spec,
             timeout::TimeoutEstimator,
         },
         wal::serialize_row_group_boundary_range,
@@ -755,8 +743,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(ShiftConfig::default()),
             test_timeouts(),
-            "logs",
-            &crate::shift::CURRENT_PLANNER_PARTITION_SPEC,
+            &build_logs_job_spec(),
         )
     }
 
@@ -829,7 +816,7 @@ mod tests {
     }
 
     /// The commit task names the run it commits - from the offset planning started at to the last
-    /// segment of the plan, both included - and the table the topic shifts into.
+    /// segment of the plan, both included - and the table its job commits to.
     #[test]
     fn commit_task_definition_names_its_run_and_table() {
         let runner = test_runner(FakeQueueReader, FakeStorage);
@@ -862,24 +849,27 @@ mod tests {
         assert_eq!(baggage.get(TABLE_KEY), Some("logs"));
     }
 
-    /// A topic no WAL signal shifts has no table to name, so its commit task names none.
+    /// The commit task names the table its job commits to, which the topic's name does not
+    /// decide: here no WAL signal shifts the topic at all.
     #[test]
-    fn commit_task_definition_of_a_topic_without_a_signal_names_no_table() {
+    fn commit_task_definition_names_the_table_of_its_job() {
+        let job_spec = ShiftJobSpec {
+            topic: "unsignalled",
+            table: "unsignalled_archive",
+            ..build_logs_job_spec()
+        };
         let runner = PlanTaskRunnerImpl::new(
             Arc::new(FakeQueueReader),
             Arc::new(FakeStorage),
             Arc::new(ShiftConfig::default()),
             test_timeouts(),
-            "unsignalled",
-            &crate::shift::CURRENT_PLANNER_PARTITION_SPEC,
+            &job_spec,
         );
 
-        let definition = runner
-            .define_commit_task(7, 120, 1)
-            .expect("a topic without a table must not fail the plan");
+        let definition = runner.define_commit_task(7, 120, 1).expect("a commit task over a planned run");
 
         let baggage = definition.baggage();
-        assert_eq!(baggage.get(TABLE_KEY), None);
+        assert_eq!(baggage.get(TABLE_KEY), Some("unsignalled_archive"));
         assert_eq!(baggage.get(WAL_TOPIC_KEY), Some("unsignalled"));
     }
 
@@ -1205,8 +1195,7 @@ mod tests {
             runner.storage,
             Arc::new(shift_config),
             test_timeouts(),
-            "logs",
-            &crate::shift::CURRENT_PLANNER_PARTITION_SPEC,
+            &build_logs_job_spec(),
         );
 
         let mut entries = Vec::new();

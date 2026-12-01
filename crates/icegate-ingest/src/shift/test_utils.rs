@@ -23,9 +23,10 @@ use iceberg::{
     table::Table,
 };
 use icegate_common::{
-    ICEGATE_NAMESPACE,
+    ICEGATE_NAMESPACE, LOGS_TABLE, LOGS_TOPIC,
     catalog::{CatalogBackend, CatalogBuilder, CatalogConfig, IoHandle},
     job_baggage::TaskIdentity,
+    parquet_encoding::{LOGS_BLOOM_COLUMNS, LOGS_COLUMN_ENCODINGS},
     schema::{
         COL_BODY, COL_INGESTED_TIMESTAMP, COL_LOG_ATTRIBUTES, COL_OBSERVED_TIMESTAMP, COL_RESOURCE_ATTRIBUTES,
         COL_SCOPE_ATTRIBUTES, COL_SERVICE_NAME, COL_SEVERITY_TEXT, COL_SPAN_ID, COL_TENANT_ID, COL_TIMESTAMP,
@@ -45,13 +46,14 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
+    CURRENT_PLANNER_PARTITION_SPEC, ShiftJobSpec,
     iceberg_storage::{
         BoxRecordBatchStream, CachedTable, CommittedSnapshot, IcebergStorage, Storage, WriteTarget, WrittenDataFiles,
     },
     plan_runner::{PLAN_FIELD_BOUNDARY_RANGE, PLAN_FIELD_TENANT_ID, PLAN_FIELD_TIMESTAMP_RANGE},
     timeout::TimeoutEstimator,
 };
-use crate::error::Result;
+use crate::{error::Result, wal::SortColumnsDescriptor};
 
 /// One WAL segment as the queue would hand it out: its offset and the row groups written into it.
 #[derive(Clone)]
@@ -329,7 +331,6 @@ impl Storage for RecordingStorage {
             return Err(crate::error::IngestError::Shift("commit response lost".to_string()));
         }
         Ok(CommittedSnapshot {
-            rows: data_files.len(),
             snapshot_id: i64::try_from(commit_count).expect("a test commits far fewer than i64::MAX times"),
         })
     }
@@ -853,6 +854,19 @@ pub(super) async fn assert_parquet_row_group_bounds_match_sorted_rows(file_io: &
         assert_eq!(max_service, actual_max_service);
     }
     assert_eq!(row_offset, rows.len(), "metadata row counts must cover all rows");
+}
+
+/// The shift job of the `logs` signal: its topic, its table, and their production encodings.
+pub(super) fn build_logs_job_spec() -> ShiftJobSpec {
+    ShiftJobSpec {
+        job_name: "shift_logs",
+        topic: LOGS_TOPIC,
+        table: LOGS_TABLE,
+        descriptor: SortColumnsDescriptor::logs().expect("logs sort descriptor"),
+        planner_partition_spec: &CURRENT_PLANNER_PARTITION_SPEC,
+        bloom_filter_columns: LOGS_BLOOM_COLUMNS,
+        column_encodings: LOGS_COLUMN_ENCODINGS,
+    }
 }
 
 /// Task deadlines wide enough that a worker never declares a fixture task expired, which would
