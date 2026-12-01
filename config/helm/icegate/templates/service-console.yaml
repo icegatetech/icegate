@@ -1,4 +1,4 @@
-{{- if .Values.console.enabled -}}
+{{- if (.Values.console | default dict).enabled -}}
 apiVersion: v1
 kind: Service
 metadata:

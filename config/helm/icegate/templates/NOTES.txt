@@ -53,7 +53,7 @@ scanning every {{ .Values.maintain.compaction.jobsmanager.scanIntervalSecs }}s).
   kubectl logs -n {{ .Release.Namespace }} -l app.kubernetes.io/component=maintain -f
 {{- end }}
 
-{{- if .Values.console.enabled }}
+{{- if (.Values.console | default dict).enabled }}
 
 === Console ===
 

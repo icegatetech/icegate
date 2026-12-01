@@ -1046,6 +1046,32 @@ def check_app_protocol_null_map() -> None:
             ok(f"a null {component}.service.appProtocol sets no field")
 
 
+def check_console_null_block() -> None:
+    """A `null` console block, which the values schema allows, renders the console disabled.
+
+    The block is off by default and an overlay may null it out. A template that reads
+    `console.enabled` straight off a nil block fails the whole render instead, and the
+    NOTES an install prints read the same key.
+    """
+    null_args = ("--set", "console=null")
+    error = capture_render_error(*null_args)
+    if error is not None:
+        fail(f"a null console block must render as the console disabled, the render fails:\n{error}")
+        return
+    documents = load_documents(render_chart(*null_args))
+    rendered = sorted(
+        f"{document['kind']} {document['metadata']['name']}"
+        for document in documents
+        if (document["metadata"].get("labels") or {}).get("app.kubernetes.io/component") == "console"
+    )
+    if rendered:
+        fail(f"a null console block must render no console objects, it renders {rendered}")
+    elif "=== Console ===" in render_notes(*null_args):
+        fail("a null console block must leave the console out of the NOTES")
+    else:
+        ok("a null console block renders the console disabled, in the manifests and the NOTES")
+
+
 def read_pod_spec(component: str, *args: str) -> dict:
     """The pod spec of the Deployment of `component` that a render with `args` produces."""
     deployment = load_documents(render_chart(*args, show_only=f"templates/deployment-{component}.yaml"))[0]
@@ -1687,6 +1713,7 @@ check_helper_image_string_refused()
 check_app_protocol()
 check_app_protocol_disabled_port()
 check_app_protocol_null_map()
+check_console_null_block()
 check_restricted_violations()
 check_restricted_profile()
 check_restricted_guard()
