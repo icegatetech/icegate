@@ -875,6 +875,109 @@ def check_jobs_storage_endpoint() -> None:
             ok(f"{label} wins in {config_file} {section}.jobsmanager.storage")
 
 
+# The services the console lists, as (label, section of the config that service runs on, the
+# values switch that turns its job on). Shift runs with ingest, compaction with maintain, so
+# those two have no switch of their own.
+CONSOLE_JOB_SERVICES = (
+    ("shift", "ingest.yaml", "shift", None),
+    ("compaction", "maintain.yaml", "compaction", None),
+    ("GC", "maintain.yaml", "gc", "maintain.gc.enabled"),
+    ("WAL cleanup", "maintain.yaml", "wal_cleanup", "maintain.walCleanup.enabled"),
+    ("pricing", "maintain.yaml", "pricing", "maintain.pricing.enabled"),
+)
+
+
+def read_console_job_services(*args: str) -> dict[str, dict] | None:
+    """The `jobs.services` of the rendered console config by label, or None without a `jobs` block."""
+    jobs = read_component_config(render_chart("--set", "console.enabled=true", *args), "console.yaml").get("jobs")
+    if jobs is None:
+        return None
+    return {service["label"]: service["storage"] for service in jobs["services"]}
+
+
+def check_console_job_services() -> None:
+    """The console reads a service's job state from the storage that service writes it to.
+
+    A prefix that drifts between the two configs makes the console show an empty view of a
+    healthy service, with nothing failing. So every listed service must carry exactly the
+    storage block the service's own config does, for the default values and for a value an
+    overlay sets, and a service whose component is off must not be listed.
+    """
+    maintain_args = (
+        "--set",
+        "maintain.enabled=true",
+        "--set",
+        "maintain.tracing.otlpEndpoint=http://otel:4317",
+        "--set",
+        "maintain.gc.enabled=true",
+        "--set",
+        "maintain.walCleanup.enabled=true",
+        "--set",
+        "maintain.pricing.enabled=true",
+    )
+    overlay_args = (
+        "--set",
+        "ingest.shift.jobsmanager.storage.prefix=jobs/shifter",
+        "--set",
+        "maintain.gc.jobsmanager.storage.prefix=jobs/gc",
+    )
+    for description, args in (
+        ("default values", maintain_args),
+        ("a prefix an overlay sets", (*maintain_args, *overlay_args)),
+    ):
+        manifests = render_chart(*args)
+        listed = read_console_job_services(*args)
+        if listed is None:
+            fail(f"console with {description} must carry a jobs block, it carries none")
+            continue
+        for label, config_file, section, _ in CONSOLE_JOB_SERVICES:
+            want = read_job_storage(manifests, config_file, section)
+            if listed.get(label) != want:
+                fail(f"console service {label} with {description} must read {want}, it reads {listed.get(label)}")
+            else:
+                ok(f"console service {label} with {description} reads the storage the service writes")
+
+    listed = read_console_job_services()
+    if listed is None or list(listed) != ["shift"]:
+        fail(f"console with maintain off must list only shift, it lists {listed}")
+    else:
+        ok("console lists only shift while maintain is off")
+
+    listed = read_console_job_services("--set", "maintain.enabled=true", "--set", "maintain.tracing.otlpEndpoint=http://otel:4317")
+    if listed is None or list(listed) != ["shift", "compaction"]:
+        fail(f"console with maintain on and its three switches off must list shift and compaction, it lists {listed}")
+    else:
+        ok("console leaves out the maintain jobs whose switch is off")
+
+    listed = read_console_job_services("--set", "ingest.enabled=false")
+    if listed is not None:
+        fail(f"console with no service running must carry no jobs block, it lists {listed}")
+    else:
+        ok("console carries no jobs block while no service runs")
+
+    # An absent prefix is left for the console to refuse; the chart must not make one up.
+    listed = read_console_job_services(*maintain_args, "--set", "maintain.gc.jobsmanager.storage.prefix=null")
+    if listed is None or listed["GC"].get("prefix"):
+        fail(f"console must carry no prefix for a job whose values have none, it carries {listed and listed['GC']}")
+    else:
+        ok("console invents no prefix for a job whose values have none")
+
+
+def check_console_trace_link_template() -> None:
+    """The console's trace link is rendered when the values set one and left out otherwise."""
+    template = "http://grafana/explore?trace={trace_id}"
+    for description, args, want in (
+        ("by default", (), None),
+        ("when set", ("--set", f"console.jobs.traceLinkTemplate={template}"), template),
+    ):
+        manifests = render_chart("--set", "console.enabled=true", *args)
+        got = read_component_config(manifests, "console.yaml").get("jobs", {}).get("trace_link_template")
+        if got != want:
+            fail(f"console trace_link_template {description} must be {want!r}, it is {got!r}")
+        else:
+            ok(f"console trace_link_template {description} is {want!r}")
+
+
 def read_workload_images(*args: str) -> dict[tuple[str, str], str]:
     """The image of every container and init container of a render, by where it runs.
 
@@ -1707,6 +1810,8 @@ check_service_ports()
 check_notes()
 check_pod_extensions()
 check_jobs_storage_endpoint()
+check_console_job_services()
+check_console_trace_link_template()
 check_image_digests()
 check_digest_format_refused()
 check_helper_image_string_refused()

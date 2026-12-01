@@ -155,6 +155,7 @@ an image pinned by digest (`icegate-ingest@sha256:...`) verifies the same way.
 | console.image.pullPolicy | string | `"IfNotPresent"` |  |
 | console.image.repository | string | `"ghcr.io/icegatetech/icegate-console"` |  |
 | console.image.tag | string | `""` |  |
+| console.jobs.traceLinkTemplate | string | `""` |  |
 | console.livenessProbe.failureThreshold | int | `3` |  |
 | console.livenessProbe.httpGet.path | string | `"/health"` |  |
 | console.livenessProbe.httpGet.port | string | `"http"` |  |

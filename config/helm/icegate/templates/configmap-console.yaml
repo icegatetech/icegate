@@ -16,6 +16,9 @@ data:
       common:
         base_path: {{ .Values.queue.common.basePath | quote }}
         max_row_group_size: {{ .Values.queue.common.maxRowGroupSize }}
+    {{- with include "icegate.consoleJobsYaml" . }}
+    {{- . | nindent 4 }}
+    {{- end }}
     http:
       host: 0.0.0.0
       port: {{ .Values.console.http.port }}
