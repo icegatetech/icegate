@@ -47,6 +47,8 @@ thiserror = { workspace = true }
 # CLI and configuration
 clap = { workspace = true }
 serde = { workspace = true }
+# Task payloads are stored as JSON
+serde_json = { workspace = true }
 
 # Async runtime and logging
 futures = { workspace = true }

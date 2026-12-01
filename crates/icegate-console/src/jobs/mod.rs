@@ -2,8 +2,11 @@
 
 /// How healthy a job is, judged from its newest run and the spacing of its runs.
 pub mod health;
+/// What a task worked on, decoded from its stored payloads, and its trace link.
+pub mod payload;
 /// Reads each configured service's job listings and runs from its own store.
 pub mod read;
 
 pub use health::{JobHealth, QUIET_AFTER_GAPS, find_culprit, judge_health, measure_cadence};
+pub use payload::{TaskWork, build_trace_link, describe_task_work};
 pub use read::{JobHistory, JobSummary, JobsReader, RunDetail, ServiceJobs};
