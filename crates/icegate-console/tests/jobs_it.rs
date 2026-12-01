@@ -248,8 +248,11 @@ async fn read_newest_run(storage: &JobsStorageConfig, job: &str) -> Option<JobRu
     let cancel = CancellationToken::new();
     let code = JobCode::new(job);
     let iterations = reader.list_iterations(&code, &cancel).await.expect("iterations list");
-    let newest = iterations.first()?;
-    reader.read_iteration(&code, newest, &cancel).await.expect("the run reads")
+    let newest_iteration = iterations.first()?;
+    reader
+        .read_iteration(&code, newest_iteration, &cancel)
+        .await
+        .expect("the run reads")
 }
 
 /// Waits until the newest run of `job` under `storage` is one `is_ready` accepts, and returns it.
@@ -341,11 +344,11 @@ impl Console {
     /// A console whose WAL listings never answer, giving up after `request_timeout`.
     async fn start_with_stalled_wal_listings(jobs: Option<JobsSection>, request_timeout: Duration) -> Self {
         let wal = Arc::new(InMemory::new());
-        let stalling = Arc::new(support::StallingStore::new(
+        let stalling_store = Arc::new(support::StallingStore::new(
             Arc::clone(&wal) as Arc<dyn ObjectStore>,
             support::StalledCalls::Listings,
         ));
-        Self::start_over(jobs, wal, stalling, request_timeout).await
+        Self::start_over(jobs, wal, stalling_store, request_timeout).await
     }
 
     /// `wal` is the in-memory WAL cases write segments to; `wal_read` is what the console reads,
@@ -1178,7 +1181,7 @@ async fn pipeline_links_a_signal_to_its_shift_job() {
     .await;
 
     let (_, pipeline) = console.get("/").await;
-    let newest = console.request("/jobs/newest-run?job=shift_logs").await;
+    let newest_run = console.request("/jobs/newest-run?job=shift_logs").await;
     let (missing_status, _) = console.get("/jobs/newest-run?job=shift_spans").await;
 
     for signal in icegate_common::WAL_SIGNALS {
@@ -1189,8 +1192,8 @@ async fn pipeline_links_a_signal_to_its_shift_job() {
             signal.topic
         );
     }
-    assert_eq!(newest.status(), StatusCode::SEE_OTHER);
-    assert_eq!(newest.headers()[header::LOCATION], "/jobs/shift/shift_logs/runs/1");
+    assert_eq!(newest_run.status(), StatusCode::SEE_OTHER);
+    assert_eq!(newest_run.headers()[header::LOCATION], "/jobs/shift/shift_logs/runs/1");
     assert_eq!(missing_status, StatusCode::NOT_FOUND);
 }
 
@@ -1359,7 +1362,7 @@ async fn culprit_among_one_trouble_is_the_task_started_first() {
     let storage = store.storage("maintain-state");
     let pool = start_pool(&storage, 1, Arc::new(NoopMetrics), |builder| {
         builder.job("refusals", |job| {
-            let first = job.add_task(
+            let first_refusal = job.add_task(
                 TaskDefinition::new("first", TASK_TIMEOUT).with_max_attempts(1),
                 refuse_every_time(),
             );
@@ -1370,13 +1373,13 @@ async fn culprit_among_one_trouble_is_the_task_started_first() {
                 }),
                 complete_at_once(),
             );
-            job.depends_on(gate, &[first]);
+            job.depends_on(gate, &[first_refusal]);
             for position in 0..LATER_REFUSAL_COUNT {
-                let later = job.add_task(
+                let later_refusal = job.add_task(
                     TaskDefinition::new(format!("later_{position}"), TASK_TIMEOUT).with_max_attempts(1),
                     refuse_every_time(),
                 );
-                job.depends_on(later, &[gate]);
+                job.depends_on(later_refusal, &[gate]);
             }
             job.max_iterations(1);
         })
@@ -1418,7 +1421,7 @@ async fn culprit_refused_for_good_is_named_in_a_run_that_completed() {
     });
     let pool = start_pool(&storage, 1, Arc::new(NoopMetrics), |builder| {
         builder.job("survived", |job| {
-            let refused = job.add_task(
+            let refusal = job.add_task(
                 TaskDefinition::new("refused", TASK_TIMEOUT).with_max_attempts(1),
                 refuse_every_time(),
             );
@@ -1429,7 +1432,7 @@ async fn culprit_refused_for_good_is_named_in_a_run_that_completed() {
                 }),
                 slow_completion,
             );
-            job.depends_on(survivor, &[refused]);
+            job.depends_on(survivor, &[refusal]);
             job.max_iterations(1);
         })
     })
@@ -1446,9 +1449,9 @@ async fn culprit_refused_for_good_is_named_in_a_run_that_completed() {
         find_task(&run, "refused").condition(read_at),
         TaskCondition::FailedForGood
     );
-    let execution = |code| icegate_console::jobs::measure_execution(find_task(&run, code), read_at);
+    let measure_task_execution = |code| icegate_console::jobs::measure_execution(find_task(&run, code), read_at);
     assert!(
-        execution("survivor") > execution("refused"),
+        measure_task_execution("survivor") > measure_task_execution("refused"),
         "the survivor is the slowest task"
     );
     assert_eq!(culprit, Some("refused"));
@@ -1517,7 +1520,7 @@ async fn run_page_orders_a_retried_task_by_its_first_start() {
     let storage = store.storage("maintain-state");
     let attempts = Arc::new(AtomicUsize::new(0));
     let is_first_attempt_done = Arc::new(watch::Sender::new(false));
-    let retried = {
+    let retried_executor = {
         let attempts = Arc::clone(&attempts);
         let is_first_attempt_done = Arc::clone(&is_first_attempt_done);
         task_fn(move |_ctx| {
@@ -1532,7 +1535,7 @@ async fn run_page_orders_a_retried_task_by_its_first_start() {
             }
         })
     };
-    let gate = {
+    let gate_executor = {
         let is_first_attempt_done = Arc::clone(&is_first_attempt_done);
         task_fn(move |_ctx| {
             let mut receiver = is_first_attempt_done.subscribe();
@@ -1544,8 +1547,8 @@ async fn run_page_orders_a_retried_task_by_its_first_start() {
     };
     let pool = start_pool(&storage, 2, Arc::new(NoopMetrics), |builder| {
         builder.job("retrying", |job| {
-            job.add_task(TaskDefinition::new("retried", TASK_TIMEOUT), retried);
-            let gate = job.add_task(TaskDefinition::new("gate", TASK_TIMEOUT), gate);
+            job.add_task(TaskDefinition::new("retried", TASK_TIMEOUT), retried_executor);
+            let gate = job.add_task(TaskDefinition::new("gate", TASK_TIMEOUT), gate_executor);
             let after_gate = job.add_task(TaskDefinition::new("after_gate", TASK_TIMEOUT), complete_at_once());
             job.depends_on(after_gate, &[gate]);
             job.max_iterations(1);
@@ -1566,8 +1569,13 @@ async fn run_page_orders_a_retried_task_by_its_first_start() {
         "the retry started after the later task"
     );
     let codes = collect_task_codes(&body);
-    let position = |code| codes.iter().position(|listed| *listed == code).expect("the task is listed");
-    assert!(position("retried") < position("after_gate"), "{codes:?}");
+    let find_position = |code| {
+        codes
+            .iter()
+            .position(|listed_code| *listed_code == code)
+            .expect("the task is listed")
+    };
+    assert!(find_position("retried") < find_position("after_gate"), "{codes:?}");
 }
 
 /// The request timeout of a case whose WAL link checks fail or stall: longer than such a check

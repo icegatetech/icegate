@@ -114,12 +114,12 @@ pub fn judge_health(
 /// When the job went silent - its newest write - if at `now` that is longer ago than
 /// [`QUIET_AFTER_GAPS`] of its cadence; `None` when it is not, or no cadence can be measured.
 fn find_quiet_since(written: &[DateTime<Utc>], now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let newest = *written.first()?;
+    let newest_write = *written.first()?;
     let cadence = measure_cadence(written)?;
-    let silence = now - newest;
+    let silence = now - newest_write;
     // Compared in milliseconds: `TimeDelta` multiplies only by an `i32`, and the count is a `u32`.
     let quiet_after_ms = cadence.num_milliseconds().saturating_mul(i64::from(QUIET_AFTER_GAPS));
-    (silence.num_milliseconds() > quiet_after_ms).then_some(newest)
+    (silence.num_milliseconds() > quiet_after_ms).then_some(newest_write)
 }
 
 /// The job's cadence: the median gap between consecutive runs, from `written`, when each run
@@ -157,11 +157,11 @@ pub fn measure_cadence(written: &[DateTime<Utc>]) -> Option<TimeDelta> {
 pub fn find_culprit(run: &JobRun, now: DateTime<Utc>) -> Option<&TaskRun> {
     let tasks = run.tasks();
     // `min_by_key` keeps the first of equal keys, which is what settles a tie.
-    let troubled = tasks
+    let task_in_worst_trouble = tasks
         .iter()
         .filter_map(|task| Some((TaskTrouble::from_condition(task.condition(now))?, task)))
         .min_by_key(|(trouble, task)| (*trouble, task.started_at().is_none(), task.started_at()));
-    troubled.map(|(_, task)| task).or_else(|| {
+    task_in_worst_trouble.map(|(_, task)| task).or_else(|| {
         tasks
             .iter()
             .filter_map(|task| Some((measure_execution(task, now)?, task)))

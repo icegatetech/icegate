@@ -386,18 +386,21 @@ mod tests {
 
     #[test]
     fn sidebar_lists_jobs_only_when_the_console_reads_job_state() {
-        let with_jobs = PageSpec {
+        let jobs_page_spec = PageSpec {
             sidebar_areas: Area::list_sidebar_areas(true),
             ..page()
         };
 
-        let without = render_page(&page(), html! { "x" }).into_string();
-        let with = render_page(&with_jobs, html! { "x" }).into_string();
+        let page_without_jobs = render_page(&page(), html! { "x" }).into_string();
+        let page_with_jobs = render_page(&jobs_page_spec, html! { "x" }).into_string();
 
-        assert!(!without.contains(r#"href="/jobs""#), "{without}");
-        assert!(with.contains(r#"<a href="/jobs"><svg"#), "{with}");
+        assert!(!page_without_jobs.contains(r#"href="/jobs""#), "{page_without_jobs}");
+        assert!(page_with_jobs.contains(r#"<a href="/jobs"><svg"#), "{page_with_jobs}");
         // Jobs comes last, after the three sections every console has.
-        assert!(with.find(r#"href="/catalog""#) < with.find(r#"href="/jobs""#), "{with}");
+        assert!(
+            page_with_jobs.find(r#"href="/catalog""#) < page_with_jobs.find(r#"href="/jobs""#),
+            "{page_with_jobs}"
+        );
     }
 
     #[tokio::test]

@@ -383,13 +383,13 @@ mod tests {
         assert_eq!(storage.access_key_id.as_deref(), Some("key"));
         assert_eq!(storage.secret_access_key.as_deref(), Some("secret"));
         // A console config may be TOML too, whose integers are signed.
-        let from_toml = toml::from_str::<Reader>(
+        let toml_storage = toml::from_str::<Reader>(
             "[storage]\nbucket = \"jobs\"\nprefix = \"own\"\njob_state_codec = \"cbor\"\nrequest_timeout_secs = 9\n",
         )
         .expect("a TOML block is read")
         .storage;
-        assert_eq!(from_toml.job_state_codec, JobStateCodec::Cbor);
-        assert_eq!(from_toml.request_timeout_secs, 9);
+        assert_eq!(toml_storage.job_state_codec, JobStateCodec::Cbor);
+        assert_eq!(toml_storage.request_timeout_secs, 9);
     }
 
     /// The services' own blocks stay lenient, so a config they loaded before keeps loading.

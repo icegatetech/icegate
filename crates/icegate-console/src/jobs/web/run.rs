@@ -407,14 +407,14 @@ fn render_file_names(paths: &[String]) -> Markup {
 fn render_offset_runs(offsets: &[u64], links: &WorkLinks) -> Markup {
     // `chunk_by` cuts the slice where two neighbours are not consecutive, so each chunk is one
     // run, never empty; it allocates nothing.
-    let runs = offsets.chunk_by(|lower, upper| lower.checked_add(1) == Some(*upper));
+    let offset_runs = offsets.chunk_by(|lower, upper| lower.checked_add(1) == Some(*upper));
     html! {
-        @for (position, run) in runs.enumerate() {
+        @for (position, offset_run) in offset_runs.enumerate() {
             @if position > 0 { ", " }
-            @if let (Some(first), Some(last)) = (run.first(), run.last()) {
-                (render_offset(*first, links))
-                @if last != first {
-                    "–" (render_offset(*last, links))
+            @if let (Some(first_offset), Some(last_offset)) = (offset_run.first(), offset_run.last()) {
+                (render_offset(*first_offset, links))
+                @if last_offset != first_offset {
+                    "–" (render_offset(*last_offset, links))
                 }
             }
         }
@@ -593,16 +593,16 @@ mod tests {
 
         let rendered = render_work(&work, &links).into_string();
 
-        let linked =
+        let render_linked_offset =
             |offset: u64| format!(r#"<a class="font-mono" href="/queue/logs/segments/{offset}">#{offset}</a>"#);
-        let unlinked = |offset: u64| format!(r#"<span class="font-mono">#{offset}</span>"#);
+        let render_unlinked_offset = |offset: u64| format!(r#"<span class="font-mono">#{offset}</span>"#);
         let runs = format!(
             "{}–{}, {}–{}, {} of ",
-            linked(7),
-            unlinked(9),
-            unlinked(12),
-            linked(14),
-            linked(20)
+            render_linked_offset(7),
+            render_unlinked_offset(9),
+            render_unlinked_offset(12),
+            render_linked_offset(14),
+            render_linked_offset(20)
         );
         assert!(rendered.contains(&runs), "{rendered}");
         assert!(rendered.contains(">7 segments<"), "{rendered}");
@@ -668,19 +668,19 @@ mod tests {
 
     #[test]
     fn payload_reads_as_indented_json_as_marked_raw_text_or_as_empty() {
-        let empty = render_payload(b"").into_string();
+        let empty_markup = render_payload(b"").into_string();
         // Keys in the order a `serde_json::Value` keeps them, so the case pins the indentation only.
-        let json = render_payload(br#"{"files":[1],"table":"logs"}"#).into_string();
-        let raw = render_payload(b"not json \xff").into_string();
+        let json_markup = render_payload(br#"{"files":[1],"table":"logs"}"#).into_string();
+        let raw_markup = render_payload(b"not json \xff").into_string();
 
-        assert_eq!(empty, r#"<p class="text-sm text-muted-foreground">empty</p>"#);
+        assert_eq!(empty_markup, r#"<p class="text-sm text-muted-foreground">empty</p>"#);
         assert_eq!(
-            json,
+            json_markup,
             "<pre class=\"text-xs whitespace-pre-wrap wrap-anywhere\">{\n  &quot;files&quot;: [\n    1\n  ],\n  \
              &quot;table&quot;: &quot;logs&quot;\n}</pre>"
         );
         assert_eq!(
-            raw,
+            raw_markup,
             "<pre class=\"text-xs whitespace-pre-wrap wrap-anywhere\">not json \u{fffd}</pre> \
              <span class=\"badge\" data-variant=\"outline\">raw</span>"
         );

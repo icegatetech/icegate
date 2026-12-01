@@ -139,8 +139,8 @@ fn render_services(services: &[ServiceJobs], trace_link_template: Option<&str>, 
 /// listing and the read is gone, so it is not linked.
 fn render_job_row(service: &str, job: &JobSummary, trace_link_template: Option<&str>, now: DateTime<Utc>) -> Markup {
     let code = job.listing.code();
-    let newest = job.listing.newest();
-    let run_url = build_run_url(service, code, newest.iter_num());
+    let newest_iteration = job.listing.newest();
+    let run_url = build_run_url(service, code, newest_iteration.iter_num());
     html! {
         tr {
             td class="align-top" {
@@ -150,11 +150,11 @@ fn render_job_row(service: &str, job: &JobSummary, trace_link_template: Option<&
             td class="align-top" {
                 (render_cell_label(LATEST_RUN_COLUMN))
                 @if matches!(job.newest, Ok(None)) {
-                    (format_run_number(newest.iter_num()))
+                    (format_run_number(newest_iteration.iter_num()))
                 } @else {
-                    a href=(run_url) { (format_run_number(newest.iter_num())) }
+                    a href=(run_url) { (format_run_number(newest_iteration.iter_num())) }
                 }
-                @if let Some(written) = newest.last_modified() {
+                @if let Some(written) = newest_iteration.last_modified() {
                     div class="text-sm text-muted-foreground" { (format_age(written, now)) " ago" }
                 }
             }

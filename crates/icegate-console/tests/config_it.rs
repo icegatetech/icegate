@@ -253,17 +253,17 @@ fn compose_config_loads_with_its_job_services() {
     // The shift service is the one ingest's shift writes its jobs from.
     assert_eq!(jobs.shift_service.as_deref(), Some("shift"));
     for ((label, file, block), service) in writers.iter().zip(&jobs.services) {
-        let written = &read_compose_config(file)[*block]["jobsmanager"]["storage"];
-        let read = &service.storage;
-        for (key, read_value) in [
-            ("endpoint", read.endpoint.as_deref()),
-            ("bucket", Some(read.bucket.as_str())),
-            ("prefix", Some(read.prefix.as_str())),
-            ("region", Some(read.region.as_str())),
+        let writer_storage = &read_compose_config(file)[*block]["jobsmanager"]["storage"];
+        let console_storage = &service.storage;
+        for (key, console_value) in [
+            ("endpoint", console_storage.endpoint.as_deref()),
+            ("bucket", Some(console_storage.bucket.as_str())),
+            ("prefix", Some(console_storage.prefix.as_str())),
+            ("region", Some(console_storage.region.as_str())),
         ] {
             assert_eq!(
-                written.get(key).and_then(serde_yaml::Value::as_str),
-                read_value,
+                writer_storage.get(key).and_then(serde_yaml::Value::as_str),
+                console_value,
                 "{label}: {file} {block}.jobsmanager.storage.{key}"
             );
         }

@@ -180,12 +180,12 @@ impl ServiceReader {
     ) -> Result<KeptIterations<'_>, ConsoleError> {
         let store = self.load_store().await?;
         let iterations = store.list_iterations(code, cancel).await?;
-        let newest = *iterations.first().ok_or_else(|| ConsoleError::NotFound {
+        let newest_iteration = *iterations.first().ok_or_else(|| ConsoleError::NotFound {
             what: format!("job {code} of {}", self.config.label),
         })?;
         Ok(KeptIterations {
             store,
-            newest,
+            newest: newest_iteration,
             iterations,
         })
     }
@@ -283,12 +283,15 @@ impl JobsReader {
     ) -> Result<JobHistory, ConsoleError> {
         let service = self.find_service(service)?;
         read_until(Instant::now() + read_budget, async {
-            let kept = service.list_kept_iterations(code, cancel).await?;
-            let newest = kept.store.read_iteration(code, &kept.newest, cancel).await?;
+            let kept_iterations = service.list_kept_iterations(code, cancel).await?;
+            let newest_run = kept_iterations
+                .store
+                .read_iteration(code, &kept_iterations.newest, cancel)
+                .await?;
             Ok(JobHistory {
                 code: code.clone(),
-                iterations: kept.iterations,
-                newest,
+                iterations: kept_iterations.iterations,
+                newest: newest_run,
             })
         })
         .await
@@ -318,9 +321,13 @@ impl JobsReader {
     ) -> Result<RunDetail, ConsoleError> {
         let service = self.find_service(service)?;
         read_until(Instant::now() + read_budget, async {
-            let kept = service.list_kept_iterations(code, cancel).await?;
-            let newest_iter = kept.newest.iter_num();
-            let Some(iteration) = kept.iterations.iter().find(|iteration| iteration.iter_num() == iter_num) else {
+            let kept_iterations = service.list_kept_iterations(code, cancel).await?;
+            let newest_iter = kept_iterations.newest.iter_num();
+            let Some(iteration) = kept_iterations
+                .iterations
+                .iter()
+                .find(|iteration| iteration.iter_num() == iter_num)
+            else {
                 if iter_num > newest_iter {
                     return Err(ConsoleError::NotFound {
                         what: format!("run #{iter_num} of job {code}"),
@@ -328,7 +335,7 @@ impl JobsReader {
                 }
                 return Ok(RunDetail::NoLongerKept { newest_iter });
             };
-            Ok(kept
+            Ok(kept_iterations
                 .store
                 .read_iteration(code, iteration, cancel)
                 .await?
@@ -418,12 +425,12 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T, E>> + Send,
 {
-    if let Some(connected) = store.get() {
-        return Ok(connected);
+    if let Some(kept_reader) = store.get() {
+        return Ok(kept_reader);
     }
-    let connected = connect_store().await?;
-    // `get_or_init` only moves the connected reader in, so its lock is held for no I/O.
-    Ok(store.get_or_init(|| connected))
+    let new_reader = connect_store().await?;
+    // `get_or_init` only moves the new reader in, so its lock is held for no I/O.
+    Ok(store.get_or_init(|| new_reader))
 }
 
 /// The overview's summary of the job `listing` names: the listing and the newest iteration, read
@@ -435,8 +442,11 @@ async fn summarize_job(
     cancel: &CancellationToken,
 ) -> JobSummary {
     let newest_read = async { Ok(store.read_iteration(listing.code(), listing.newest(), cancel).await?) };
-    let newest = read_until(deadline, newest_read).await.map_err(|error| error.to_string());
-    JobSummary { listing, newest }
+    let newest_run = read_until(deadline, newest_read).await.map_err(|error| error.to_string());
+    JobSummary {
+        listing,
+        newest: newest_run,
+    }
 }
 
 /// The outcome of `read`, given up at `deadline`.
@@ -504,11 +514,11 @@ mod tests {
     async fn failed_connection_leaves_the_store_to_connect_again() {
         let store = OnceLock::new();
 
-        let failed = load_or_connect_store(&store, || async { Err::<u32, &str>("store refused") }).await;
-        let retried = load_or_connect_store(&store, || async { Ok::<u32, &str>(7) }).await;
+        let failed_load = load_or_connect_store(&store, || async { Err::<u32, &str>("store refused") }).await;
+        let retried_load = load_or_connect_store(&store, || async { Ok::<u32, &str>(7) }).await;
 
-        assert_eq!(failed, Err("store refused"));
-        assert_eq!(retried, Ok(&7));
+        assert_eq!(failed_load, Err("store refused"));
+        assert_eq!(retried_load, Ok(&7));
     }
 
     #[tokio::test(start_paused = true)]
@@ -523,34 +533,37 @@ mod tests {
             }
         };
 
-        let (faster, slower) = tokio::join!(
+        let (faster_load, slower_load) = tokio::join!(
             load_or_connect_store(&store, connect_after(1, 1)),
             load_or_connect_store(&store, connect_after(2, 2)),
         );
-        let later = load_or_connect_store(&store, || async { Err::<u32, &str>("connected again") }).await;
+        let later_load = load_or_connect_store(&store, || async { Err::<u32, &str>("connected again") }).await;
 
-        assert_eq!(faster, Ok(&1));
-        assert_eq!(slower, Ok(&1));
-        assert_eq!(later, Ok(&1));
+        assert_eq!(faster_load, Ok(&1));
+        assert_eq!(slower_load, Ok(&1));
+        assert_eq!(later_load, Ok(&1));
     }
 
     #[tokio::test(start_paused = true)]
     async fn read_not_done_by_its_deadline_is_given_up_as_timed_out() {
         let started = Instant::now();
 
-        let unanswered = read_until(
+        let unanswered_read = read_until(
             started + CONNECT_TIME,
             std::future::pending::<Result<u32, ConsoleError>>(),
         )
         .await;
-        let answered = read_until(started + CONNECT_TIME, async { Ok::<u32, ConsoleError>(7) }).await;
+        let ready_read = read_until(started + CONNECT_TIME, async { Ok::<u32, ConsoleError>(7) }).await;
 
         assert!(
-            matches!(unanswered, Err(ConsoleError::TimedOut { after }) if after == CONNECT_TIME),
-            "got {unanswered:?}"
+            matches!(unanswered_read, Err(ConsoleError::TimedOut { after }) if after == CONNECT_TIME),
+            "got {unanswered_read:?}"
         );
         assert_eq!(started.elapsed(), CONNECT_TIME, "given up at the deadline, not later");
-        assert!(matches!(answered, Ok(7)), "got {answered:?}");
+        assert!(
+            matches!(ready_read, Ok(7)),
+            "a read ready when the deadline has passed is kept: got {ready_read:?}"
+        );
     }
 
     #[tokio::test]
@@ -569,11 +582,11 @@ mod tests {
             shift_service: None,
         };
 
-        let connected = JobsReader::connect(&config).await;
+        let connection = JobsReader::connect(&config).await;
 
         assert!(
-            matches!(connected, Err(ConsoleError::Config(_))),
-            "expected a config error, got {connected:?}"
+            matches!(connection, Err(ConsoleError::Config(_))),
+            "expected a config error, got {connection:?}"
         );
     }
 }
