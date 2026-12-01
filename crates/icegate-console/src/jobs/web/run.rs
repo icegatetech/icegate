@@ -667,6 +667,26 @@ mod tests {
     }
 
     #[test]
+    fn payload_reads_as_indented_json_as_marked_raw_text_or_as_empty() {
+        let empty = render_payload(b"").into_string();
+        // Keys in the order a `serde_json::Value` keeps them, so the case pins the indentation only.
+        let json = render_payload(br#"{"files":[1],"table":"logs"}"#).into_string();
+        let raw = render_payload(b"not json \xff").into_string();
+
+        assert_eq!(empty, r#"<p class="text-sm text-muted-foreground">empty</p>"#);
+        assert_eq!(
+            json,
+            "<pre class=\"text-xs whitespace-pre-wrap wrap-anywhere\">{\n  &quot;files&quot;: [\n    1\n  ],\n  \
+             &quot;table&quot;: &quot;logs&quot;\n}</pre>"
+        );
+        assert_eq!(
+            raw,
+            "<pre class=\"text-xs whitespace-pre-wrap wrap-anywhere\">not json \u{fffd}</pre> \
+             <span class=\"badge\" data-variant=\"outline\">raw</span>"
+        );
+    }
+
+    #[test]
     fn offsets_of_a_job_that_shifts_no_topic_are_not_linked() {
         let work = TaskWork::ShiftSegments {
             offsets: vec![7],

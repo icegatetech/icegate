@@ -10,7 +10,7 @@
 mod support;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -23,14 +23,16 @@ use http_body_util::BodyExt;
 use icegate_common::job_payload::{CommitInput, SegmentToRead, ShiftInput, ShiftOutput};
 use icegate_common::jobs_storage::JobsStorageConfig;
 use icegate_common::testing::{S3TestContainer, create_s3_bucket, create_s3_object_store};
+use icegate_common::{LOGS_TABLE, icegate_table_ident};
 use icegate_console::config::{JobServiceConfig, JobsConfig};
 use icegate_console::jobs::find_culprit;
 use icegate_console::jobs::web::JobsSection;
+use icegate_console::queue::read::WAL_LINK_CHECK_TIMEOUT;
 use icegate_console::server::{REQUEST_TIMEOUT, build_router};
 use jobmanager::{
-    Error as JobError, JobCode, JobRun, JobStateReader, JobsManager, JobsManagerBuilder, JobsManagerHandle,
-    MetricsSink, NoopMetrics, TaskCode, TaskCondition, TaskDefinition, TaskExecutor, TaskOutcome, TaskResolution,
-    task_fn,
+    DependencyTolerance, Error as JobError, JobCode, JobRun, JobStateReader, JobStatus, JobsManager,
+    JobsManagerBuilder, JobsManagerHandle, MetricsSink, NoopMetrics, TaskCode, TaskCondition, TaskDefinition,
+    TaskExecutor, TaskOutcome, TaskResolution, task_fn,
 };
 use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory};
@@ -333,9 +335,29 @@ impl Console {
     /// A console whose screens give up after `request_timeout`.
     async fn start_bounded(jobs: Option<JobsSection>, request_timeout: Duration) -> Self {
         let wal = Arc::new(InMemory::new());
+        Self::start_over(jobs, Arc::clone(&wal), wal, request_timeout).await
+    }
+
+    /// A console whose WAL listings never answer, giving up after `request_timeout`.
+    async fn start_with_stalled_wal_listings(jobs: Option<JobsSection>, request_timeout: Duration) -> Self {
+        let wal = Arc::new(InMemory::new());
+        let stalling = Arc::new(support::StallingStore::new(
+            Arc::clone(&wal) as Arc<dyn ObjectStore>,
+            support::StalledCalls::Listings,
+        ));
+        Self::start_over(jobs, wal, stalling, request_timeout).await
+    }
+
+    /// `wal` is the in-memory WAL cases write segments to; `wal_read` is what the console reads,
+    /// which is `wal` itself unless a case wraps it.
+    async fn start_over(
+        jobs: Option<JobsSection>,
+        wal: Arc<InMemory>,
+        wal_read: Arc<dyn ObjectStore>,
+        request_timeout: Duration,
+    ) -> Self {
         let catalog = support::build_catalog().await.expect("catalog fixture");
-        let mut state =
-            support::build_app_state(&catalog.catalog, Arc::clone(&wal) as Arc<dyn ObjectStore>).expect("app state");
+        let mut state = support::build_app_state(&catalog.catalog, wal_read).expect("app state");
         state.jobs = jobs;
         state.request_timeout = request_timeout;
         let static_dir = tempfile::tempdir().expect("temp dir");
@@ -1243,6 +1265,13 @@ async fn culprit_ranks_stuck_over_failed_for_good_over_retrying() {
         find_task(&run, "final").condition(read_at),
         TaskCondition::FailedForGood
     );
+    assert!(
+        matches!(
+            find_task(&run, "flaky").condition(read_at),
+            TaskCondition::RetryPending { .. }
+        ),
+        "a retry is in the run when the refusal outranks it"
+    );
     assert!(matches!(
         find_task(&run, "flaky").condition(held_lease_expired_at),
         TaskCondition::RetryPending { .. }
@@ -1316,4 +1345,269 @@ async fn culprit_without_trouble_is_the_slowest_started_task() {
     assert_eq!(find_task(&run, "quick").condition(judged_at), TaskCondition::Completed);
     assert_eq!(find_task(&run, "slow").condition(judged_at), TaskCondition::Running);
     assert_eq!(culprit, Some("slow"));
+}
+
+/// How many tasks of [`culprit_among_one_trouble_is_the_task_started_first`] start after the
+/// first refusal: the more there are, the less a ranking by the run's own order of its tasks,
+/// which the store does not fix, could pick the first refusal by chance.
+const LATER_REFUSAL_COUNT: usize = 4;
+
+#[tokio::test]
+async fn culprit_among_one_trouble_is_the_task_started_first() {
+    // One worker runs `first` alone; `gate` survives its refusal and only then lets the later
+    // refusals start, so `first` started before every other task refused for good.
+    let store = JobStore::start().await;
+    let storage = store.storage("maintain-state");
+    let pool = start_pool(&storage, 1, Arc::new(NoopMetrics), |builder| {
+        builder.job("refusals", |job| {
+            let first = job.add_task(
+                TaskDefinition::new("first", TASK_TIMEOUT).with_max_attempts(1),
+                refuse_every_time(),
+            );
+            let gate = job.add_task(
+                TaskDefinition::new("gate", TASK_TIMEOUT).with_dependency_tolerance(DependencyTolerance {
+                    allows_failed: true,
+                    allows_skipped: false,
+                }),
+                complete_at_once(),
+            );
+            job.depends_on(gate, &[first]);
+            for position in 0..LATER_REFUSAL_COUNT {
+                let later = job.add_task(
+                    TaskDefinition::new(format!("later_{position}"), TASK_TIMEOUT).with_max_attempts(1),
+                    refuse_every_time(),
+                );
+                job.depends_on(later, &[gate]);
+            }
+            job.max_iterations(1);
+        })
+    })
+    .await;
+    wait_for_job(&pool, "refusals").await;
+    pool.shutdown().await.expect("pool stops");
+    let run = read_newest_run(&storage, "refusals").await.expect("the run is stored");
+    let read_at = Utc::now();
+    let first_started_at = find_task(&run, "first").started_at().expect("first started");
+
+    let culprit = find_culprit_code(&run, read_at);
+
+    let refusals: Vec<_> = run
+        .tasks()
+        .iter()
+        .filter(|task| task.condition(read_at) == TaskCondition::FailedForGood)
+        .collect();
+    assert_eq!(refusals.len(), LATER_REFUSAL_COUNT + 1, "every refusal is final");
+    assert!(
+        refusals
+            .iter()
+            .filter(|task| task.code().as_str() != "first")
+            .all(|task| task.started_at() > Some(first_started_at)),
+        "every later refusal started after the first"
+    );
+    assert_eq!(culprit, Some("first"));
+}
+
+#[tokio::test]
+async fn culprit_refused_for_good_is_named_in_a_run_that_completed() {
+    // The dependent survives the refusal and outlasts it, so the run completes and its slowest
+    // task is not the refused one: the refusal is still the task to read.
+    let store = JobStore::start().await;
+    let storage = store.storage("maintain-state");
+    let slow_completion = task_fn(|_ctx| async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Ok(TaskOutcome::empty())
+    });
+    let pool = start_pool(&storage, 1, Arc::new(NoopMetrics), |builder| {
+        builder.job("survived", |job| {
+            let refused = job.add_task(
+                TaskDefinition::new("refused", TASK_TIMEOUT).with_max_attempts(1),
+                refuse_every_time(),
+            );
+            let survivor = job.add_task(
+                TaskDefinition::new("survivor", TASK_TIMEOUT).with_dependency_tolerance(DependencyTolerance {
+                    allows_failed: true,
+                    allows_skipped: false,
+                }),
+                slow_completion,
+            );
+            job.depends_on(survivor, &[refused]);
+            job.max_iterations(1);
+        })
+    })
+    .await;
+    wait_for_job(&pool, "survived").await;
+    pool.shutdown().await.expect("pool stops");
+    let run = read_newest_run(&storage, "survived").await.expect("the run is stored");
+    let read_at = Utc::now();
+
+    let culprit = find_culprit_code(&run, read_at);
+
+    assert_eq!(*run.status(), JobStatus::Completed);
+    assert_eq!(
+        find_task(&run, "refused").condition(read_at),
+        TaskCondition::FailedForGood
+    );
+    let execution = |code| icegate_console::jobs::measure_execution(find_task(&run, code), read_at);
+    assert!(
+        execution("survivor") > execution("refused"),
+        "the survivor is the slowest task"
+    );
+    assert_eq!(culprit, Some("refused"));
+}
+
+#[tokio::test]
+async fn newest_run_link_shows_the_failure_of_the_only_store() {
+    // No store answered that it keeps the job, and one could not be read: that one may keep it,
+    // so the link answers with its failure, not "not found".
+    let store = JobStore::start().await;
+    let absent_storage = store.storage_at(store.endpoint(), "absent-bucket", "shift-state");
+    let console = Console::start(Some(connect_section(vec![("shift", absent_storage)], None).await)).await;
+
+    let (status, body) = console.get("/jobs/newest-run?job=shift_logs").await;
+
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(body.contains(r#"role="alert""#), "{body}");
+}
+
+#[tokio::test]
+async fn newest_run_link_finds_the_job_past_a_store_that_fails() {
+    let store = JobStore::start().await;
+    let absent_storage = store.storage_at(store.endpoint(), "absent-bucket", "broken-state");
+    let shift = store.storage("shift-state");
+    run_completed_job(&shift, "shift_logs").await;
+    let console = Console::start(Some(
+        connect_section(vec![("broken", absent_storage), ("shift", shift)], None).await,
+    ))
+    .await;
+
+    let newest_run = console.request("/jobs/newest-run?job=shift_logs").await;
+
+    assert_eq!(newest_run.status(), StatusCode::SEE_OTHER);
+    assert_eq!(newest_run.headers()[header::LOCATION], "/jobs/shift/shift_logs/runs/1");
+}
+
+#[tokio::test]
+async fn run_cleaned_up_between_listing_and_read_is_no_longer_kept() {
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    run_completed_job(&shift, "cleaned").await;
+    let proxy = StoreProxy::start(
+        store.endpoint(),
+        Some((store.object_store(), StorePath::from("shift-state/cleaned"))),
+        None,
+    )
+    .await;
+    let proxied_storage = store.storage_at(&proxy.endpoint, JOBS_BUCKET, "shift-state");
+    let console = Console::start(Some(connect_section(vec![("shift", proxied_storage)], None).await)).await;
+
+    let (status, body) = console.get("/jobs/shift/cleaned/runs/1").await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains(r#"class="empty""#), "{body}");
+    assert!(
+        !body.contains(r#"role="alert""#),
+        "a run gone after the listing named it is not a failure: {body}"
+    );
+}
+
+#[tokio::test]
+async fn run_page_orders_a_retried_task_by_its_first_start() {
+    // `retried` first starts before `after_gate`, is refused, and starts again after it: by its
+    // current start it would come later.
+    let store = JobStore::start().await;
+    let storage = store.storage("maintain-state");
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let is_first_attempt_done = Arc::new(watch::Sender::new(false));
+    let retried = {
+        let attempts = Arc::clone(&attempts);
+        let is_first_attempt_done = Arc::clone(&is_first_attempt_done);
+        task_fn(move |_ctx| {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            let is_first_attempt_done = Arc::clone(&is_first_attempt_done);
+            async move {
+                if attempt == 0 {
+                    is_first_attempt_done.send_replace(true);
+                    return Err(JobError::Other(REFUSAL.to_string()).into());
+                }
+                Ok(TaskOutcome::empty())
+            }
+        })
+    };
+    let gate = {
+        let is_first_attempt_done = Arc::clone(&is_first_attempt_done);
+        task_fn(move |_ctx| {
+            let mut receiver = is_first_attempt_done.subscribe();
+            async move {
+                receiver.wait_for(|is_done| *is_done).await.expect("the attempt flag lives");
+                Ok(TaskOutcome::empty())
+            }
+        })
+    };
+    let pool = start_pool(&storage, 2, Arc::new(NoopMetrics), |builder| {
+        builder.job("retrying", |job| {
+            job.add_task(TaskDefinition::new("retried", TASK_TIMEOUT), retried);
+            let gate = job.add_task(TaskDefinition::new("gate", TASK_TIMEOUT), gate);
+            let after_gate = job.add_task(TaskDefinition::new("after_gate", TASK_TIMEOUT), complete_at_once());
+            job.depends_on(after_gate, &[gate]);
+            job.max_iterations(1);
+        })
+    })
+    .await;
+    wait_for_job(&pool, "retrying").await;
+    pool.shutdown().await.expect("pool stops");
+    let run = read_newest_run(&storage, "retrying").await.expect("the run is stored");
+    let console = Console::start(Some(connect_section(vec![("maintain", storage)], None).await)).await;
+
+    let (status, body) = console.get("/jobs/maintain/retrying/runs/1").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(find_task(&run, "retried").attempt(), 2, "the task was retried");
+    assert!(
+        find_task(&run, "retried").started_at() > find_task(&run, "after_gate").started_at(),
+        "the retry started after the later task"
+    );
+    let codes = collect_task_codes(&body);
+    let position = |code| codes.iter().position(|listed| *listed == code).expect("the task is listed");
+    assert!(position("retried") < position("after_gate"), "{codes:?}");
+}
+
+/// The request timeout of a case whose WAL link checks fail or stall: longer than such a check
+/// may take, so a page that bounds its checks answers.
+const LINK_CHECK_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[tokio::test]
+async fn run_page_does_not_wait_on_a_stalled_wal_listing_or_a_missing_table() {
+    // The WAL holds the segment a shift read, but its listing never answers; the table the
+    // commit recorded into is gone. Both checks only decide links: the page answers unlinked.
+    assert!(LINK_CHECK_REQUEST_TIMEOUT > WAL_LINK_CHECK_TIMEOUT);
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    let pool = start_pool(&shift, 1, Arc::new(NoopMetrics), |builder| {
+        add_shift_shaped_job(builder, "shift_logs", 7, complete_at_once())
+    })
+    .await;
+    wait_for_job(&pool, "shift_logs").await;
+    pool.shutdown().await.expect("pool stops");
+    let console = Console::start_with_stalled_wal_listings(
+        Some(connect_section(vec![("shift", shift)], None).await),
+        LINK_CHECK_REQUEST_TIMEOUT,
+    )
+    .await;
+    support::put_segment(console.wal.as_ref(), "logs", 7)
+        .await
+        .expect("segment is written");
+    console
+        .catalog
+        .catalog
+        .drop_table(&icegate_table_ident(LOGS_TABLE))
+        .await
+        .expect("logs table is dropped");
+
+    let (status, body) = console.get("/jobs/shift/shift_logs/runs/1").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(r#"<span class="font-mono">#7</span> of "#), "{body}");
+    assert!(!body.contains("/queue/logs/segments/"), "{body}");
+    assert!(body.contains(r#"up to <span class="font-mono">#8</span>"#), "{body}");
+    assert!(!body.contains("recorded by snapshot"), "{body}");
 }
