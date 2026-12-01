@@ -77,7 +77,7 @@ const TARGET_FILE_SIZE_BYTES: u64 = 128 * 1024 * 1024;
 const ENVIRONMENT_COLUMN: &str = "environment";
 
 /// The task the executor is driven as, with no job running, which the replace snapshot names.
-fn executor_writer() -> TaskIdentity {
+fn build_executor_writer() -> TaskIdentity {
     TaskIdentity::new(
         "compact_logs",
         1,
@@ -375,7 +375,7 @@ async fn rewrite_executor_compacts_partition_preserving_rows_and_order() {
 
     let cancel = CancellationToken::new();
     let outcome = executor
-        .execute(&rewrite_input, &executor_writer(), &cancel)
+        .execute(&rewrite_input, &build_executor_writer(), &cancel)
         .await
         .expect("execute rewrite");
 
@@ -536,7 +536,7 @@ async fn rewrite_merges_a_file_written_before_a_column_was_added_with_one_writte
     let executor = CompactFilesExecutor::new(dyn_catalog, write_cfg, descriptor, CompactMetrics::new());
 
     let outcome = executor
-        .execute(&rewrite_input, &executor_writer(), &CancellationToken::new())
+        .execute(&rewrite_input, &build_executor_writer(), &CancellationToken::new())
         .await
         .expect("execute rewrite");
 
@@ -647,7 +647,7 @@ async fn rewrite_carries_wal_offset_property_forward() {
     };
     let cancel = CancellationToken::new();
     let outcome = executor
-        .execute(&rewrite_input, &executor_writer(), &cancel)
+        .execute(&rewrite_input, &build_executor_writer(), &cancel)
         .await
         .expect("execute rewrite");
     assert!(

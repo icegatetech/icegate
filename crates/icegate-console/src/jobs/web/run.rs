@@ -329,11 +329,11 @@ async fn read_baggage_links<'a>(state: &AppState, rows: &'a [TaskRow<'_>]) -> Ba
         let url = build_table_url(&ident);
         Some((table_name, LinkedTable { url, table }))
     });
-    let (listed, loaded) =
+    let (topic_offsets, linked_tables) =
         futures::future::join(futures::future::join_all(listings), futures::future::join_all(loads)).await;
     BaggageLinks {
-        held_offsets: listed.into_iter().flatten().collect(),
-        tables: loaded.into_iter().flatten().collect(),
+        held_offsets: topic_offsets.into_iter().flatten().collect(),
+        tables: linked_tables.into_iter().flatten().collect(),
     }
 }
 

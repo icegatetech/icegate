@@ -779,7 +779,7 @@ async fn compactor_repacks_manifests_without_touching_data() {
                 table: TABLE.to_string(),
                 trace_context: None,
             },
-            &executor_writer(),
+            &build_executor_writer(),
             &CancellationToken::new(),
         )
         .await
@@ -903,7 +903,7 @@ async fn manifest_compaction_reports_actual_output_count() {
                 table: TABLE.to_string(),
                 trace_context: None,
             },
-            &executor_writer(),
+            &build_executor_writer(),
             &CancellationToken::new(),
         )
         .await
@@ -942,7 +942,7 @@ const COMPACT_LOGS_JOB: &str = "compact_logs";
 const LAST_SHIFT_OFFSET: u64 = 104;
 
 /// The shift commit task every seeded snapshot names, as a Shifter commit names itself.
-fn shift_writer() -> TaskIdentity {
+fn build_shift_writer() -> TaskIdentity {
     TaskIdentity::new(
         "shift_logs",
         7,
@@ -951,7 +951,7 @@ fn shift_writer() -> TaskIdentity {
 }
 
 /// The task a test that drives an executor directly, with no job running, names as the writer.
-fn executor_writer() -> TaskIdentity {
+fn build_executor_writer() -> TaskIdentity {
     TaskIdentity::new(
         COMPACT_LOGS_JOB,
         1,
@@ -972,8 +972,8 @@ struct ShiftSnapshotsCompaction {
 
 /// Seed `logs` with four single-row files in one partition, each committed in its own snapshot
 /// stamped as a shift commit stamps it - its WAL offset, the last being [`LAST_SHIFT_OFFSET`], and
-/// [`shift_writer`] - then run one compaction iteration under the config `config_for` builds until
-/// its task of `task_code` completed.
+/// [`build_shift_writer`] - then run one compaction iteration under the config `config_for`
+/// builds until its task of `task_code` completed.
 async fn compact_shift_snapshots(
     config_for: fn(&StorageConn) -> CompactionConfig,
     task_code: &str,
@@ -987,7 +987,7 @@ async fn compact_shift_snapshots(
         let table = catalog.load_table(&ident).await.unwrap();
         let file = write_one_file(&table, logs_batch(TENANT, &[(service, DAY_MICROS + 10)], index)).await;
         let mut props = HashMap::from([(WAL_OFFSET_PROPERTY.to_string(), wal_offset.to_string())]);
-        shift_writer().write_summary_properties(&mut props);
+        build_shift_writer().write_summary_properties(&mut props);
         fast_append_one_with_props(&catalog, &ident, file, props).await;
     }
     let before = catalog.load_table(&ident).await.unwrap();
@@ -999,7 +999,7 @@ async fn compact_shift_snapshots(
         .additional_properties;
     assert_eq!(
         TaskIdentity::read_summary_properties(base_summary),
-        Ok(Some(shift_writer())),
+        Ok(Some(build_shift_writer())),
         "the snapshot a compaction replaces names the shift task"
     );
 
@@ -1058,7 +1058,7 @@ async fn wait_for_completed_task(reader: &JobStateReader, task_code: &str) -> Jo
 }
 
 /// The one task of `task_code` in `job_run`.
-fn only_task<'run>(job_run: &'run JobRun, task_code: &str) -> &'run TaskRun {
+fn find_only_task<'run>(job_run: &'run JobRun, task_code: &str) -> &'run TaskRun {
     let tasks: Vec<&TaskRun> = job_run
         .tasks()
         .iter()
@@ -1073,7 +1073,7 @@ fn only_task<'run>(job_run: &'run JobRun, task_code: &str) -> &'run TaskRun {
 /// The replace snapshot the data rewrite committed: the one replace in the table's history that
 /// carries no manifest-rewrite marker. The manifest task that follows the rewrite may commit a
 /// replace of its own on top of it.
-fn data_replace_snapshot(table: &Table) -> &SnapshotRef {
+fn find_data_replace_snapshot(table: &Table) -> &SnapshotRef {
     let replaces: Vec<&SnapshotRef> = table
         .metadata()
         .snapshots()
@@ -1100,8 +1100,8 @@ fn data_replace_snapshot(table: &Table) -> &SnapshotRef {
 async fn a_compaction_snapshot_names_the_compaction_task() {
     let compaction = compact_shift_snapshots(compaction_config, COMPACT_FILES_TASK_CODE).await;
 
-    let files_task = only_task(&compaction.job_run, COMPACT_FILES_TASK_CODE);
-    let summary = &data_replace_snapshot(&compaction.table).summary().additional_properties;
+    let files_task = find_only_task(&compaction.job_run, COMPACT_FILES_TASK_CODE);
+    let summary = &find_data_replace_snapshot(&compaction.table).summary().additional_properties;
     assert_eq!(
         compaction.job_run.iter_num(),
         1,
@@ -1122,7 +1122,7 @@ async fn a_compaction_snapshot_names_the_compaction_task() {
 async fn a_manifest_compaction_snapshot_names_its_task() {
     let compaction = compact_shift_snapshots(manifest_compaction_config, COMPACT_MANIFEST_TASK_CODE).await;
 
-    let manifest_task = only_task(&compaction.job_run, COMPACT_MANIFEST_TASK_CODE);
+    let manifest_task = find_only_task(&compaction.job_run, COMPACT_MANIFEST_TASK_CODE);
     let snapshot = compaction
         .table
         .metadata()
@@ -1156,8 +1156,8 @@ async fn a_manifest_compaction_snapshot_names_its_task() {
 async fn compaction_tasks_record_their_table_and_snapshot() {
     let compaction = compact_shift_snapshots(compaction_config, COMPACT_FILES_TASK_CODE).await;
 
-    let files_task = only_task(&compaction.job_run, COMPACT_FILES_TASK_CODE);
-    let replace = data_replace_snapshot(&compaction.table);
+    let files_task = find_only_task(&compaction.job_run, COMPACT_FILES_TASK_CODE);
+    let replace = find_data_replace_snapshot(&compaction.table);
     let baggage = files_task.baggage();
     assert_eq!(baggage.get(TABLE_KEY).map(String::as_str), Some(TABLE));
     assert_eq!(baggage.get(SNAPSHOT_ID_KEY), Some(&replace.snapshot_id().to_string()));

@@ -759,7 +759,7 @@ mod tests {
 
     /// One tenant's row groups in segments 7, 9 and 120: the segments a shift task reads need not
     /// be adjacent.
-    fn scattered_segments_plan() -> icegate_queue::SegmentsPlan {
+    fn build_scattered_segments_plan() -> icegate_queue::SegmentsPlan {
         let payload = point_boundary_payload("svc-1", 10);
         icegate_queue::SegmentsPlan {
             entries: [7, 9, 120]
@@ -804,7 +804,7 @@ mod tests {
 
         let (shift_tasks, _) = planned_shift_tasks(
             runner
-                .plan_shift_tasks(scattered_segments_plan(), &CancellationToken::new())
+                .plan_shift_tasks(build_scattered_segments_plan(), &CancellationToken::new())
                 .expect("a plan over three segments must schedule"),
         );
 
@@ -820,7 +820,7 @@ mod tests {
     #[test]
     fn commit_task_definition_names_its_run_and_table() {
         let runner = test_runner(FakeQueueReader, FakeStorage);
-        let last_offset = scattered_segments_plan()
+        let last_offset = build_scattered_segments_plan()
             .last_segment_offset
             .expect("the plan has a last segment");
 
