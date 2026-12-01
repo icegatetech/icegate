@@ -15,6 +15,7 @@ use self::tabs::{TabContext, WalListing, render_tab, render_tabs};
 use super::ident::{decode_namespace, encode_namespace, encode_table_name, format_namespace};
 use super::read::{NamespaceDetail, TableListing, TableRow, UnreadableTable};
 use crate::error::ConsoleError;
+use crate::queue::read::WAL_LINK_CHECK_TIMEOUT;
 use crate::queue::web::{build_segment_url, build_topic_url};
 use crate::server::AppState;
 use crate::shift::find_last_shift_commit;
@@ -600,16 +601,25 @@ pub async fn show_table(
 
     let result = async {
         // Only the Snapshots tab links recorded offsets, so only it lists the feeding topic: one
-        // listing, the cost of opening the topic page, run beside the table load. A failed
-        // listing leaves the offsets unlinked; nothing else on the tab depends on the WAL.
+        // listing, the cost of opening the topic page, run beside the table load. The listing is
+        // a link check bounded by `WAL_LINK_CHECK_TIMEOUT`: one that fails or runs out leaves the
+        // offsets unlinked, and nothing else on the tab depends on the WAL.
         let topic = find_feeding_topic(&ident).filter(|_| tab == Tab::Snapshots);
         let listing = async {
-            match topic {
-                Some(topic) => state.wal.list_topic(topic, &state.shutdown).await.unwrap_or_default(),
+            let segments = match topic {
+                Some(topic) => {
+                    tokio::time::timeout(WAL_LINK_CHECK_TIMEOUT, state.wal.list_topic(topic, &state.shutdown))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default()
+                }
                 None => Vec::new(),
-            }
+            };
+            Ok::<_, ConsoleError>(segments)
         };
-        let (table, segments) = futures::join!(state.catalog.load_table(&ident), listing);
+        // The table load decides the page, so a failed one answers at once, dropping the listing.
+        let (table, segments) = futures::try_join!(state.catalog.load_table(&ident), listing)?;
         let context = TabContext {
             table_url: &table_url,
             requested_page: query.page,
@@ -619,7 +629,7 @@ pub async fn show_table(
                 segments: &segments,
             }),
         };
-        render_tab(&table?, tab, &context)
+        render_tab(&table, tab, &context)
     }
     .await;
     match result {

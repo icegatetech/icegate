@@ -1,6 +1,7 @@
 //! Listing WAL segments and reading their footers.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use icegate_common::next_offset_to_shift;
@@ -12,6 +13,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::ConsoleError;
 use crate::parquet_footer::{FooterView, read_footer};
+
+/// How long an optional WAL link check may take: a `HEAD` or a listing that only decides
+/// whether a page links an offset to its segment, an optional link check, never the page's
+/// own read.
+///
+/// A check that runs out counts as finding nothing, which leaves the offset unlinked, so a
+/// stalled store delays such a page by this much at most, never by the request timeout.
+pub const WAL_LINK_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One WAL segment's object metadata and Parquet footer.
 #[derive(Debug, Clone)]

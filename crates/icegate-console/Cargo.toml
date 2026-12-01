@@ -54,6 +54,8 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 arrow = { workspace = true }
+# A paused clock, so a test of a timeout neither sleeps nor races the real clock.
+tokio = { workspace = true, features = ["test-util"] }
 # Implements `ObjectStore` for the listing-counting test store.
 async-trait = { workspace = true }
 serde_yaml = { workspace = true }

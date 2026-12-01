@@ -468,28 +468,42 @@ impl ObjectStore for ListingCountingStore {
     }
 }
 
-/// An object store whose listings never answer, standing in for storage that hangs; every other
-/// call goes to the store it wraps.
-#[derive(Debug)]
-pub struct StalledListingStore {
-    inner: Arc<dyn ObjectStore>,
+/// The calls a [`StallingStore`] never answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StalledCalls {
+    /// Every listing.
+    Listings,
+    /// Every `HEAD`, the metadata-only `get` a segment check makes.
+    Heads,
 }
 
-impl StalledListingStore {
-    /// Wraps `inner`, stalling every listing made through it.
-    pub fn new(inner: Arc<dyn ObjectStore>) -> Self {
-        Self { inner }
+/// An object store whose `stalled` calls never answer, standing in for storage that hangs;
+/// every other call goes to the store it wraps.
+#[derive(Debug)]
+pub struct StallingStore {
+    inner: Arc<dyn ObjectStore>,
+    stalled: StalledCalls,
+}
+
+impl StallingStore {
+    /// Wraps `inner`, stalling every call of the `stalled` kind made through it.
+    pub fn new(inner: Arc<dyn ObjectStore>, stalled: StalledCalls) -> Self {
+        Self { inner, stalled }
+    }
+
+    fn is_stalled(&self, calls: StalledCalls) -> bool {
+        self.stalled == calls
     }
 }
 
-impl fmt::Display for StalledListingStore {
+impl fmt::Display for StallingStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "StalledListingStore({})", self.inner)
+        write!(f, "StallingStore({:?}, {})", self.stalled, self.inner)
     }
 }
 
 #[async_trait]
-impl ObjectStore for StalledListingStore {
+impl ObjectStore for StallingStore {
     async fn put_opts(
         &self,
         location: &Path,
@@ -508,6 +522,9 @@ impl ObjectStore for StalledListingStore {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        if options.head && self.is_stalled(StalledCalls::Heads) {
+            return std::future::pending().await;
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -518,20 +535,29 @@ impl ObjectStore for StalledListingStore {
         self.inner.delete_stream(locations)
     }
 
-    fn list(&self, _prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        futures::stream::pending().boxed()
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        if self.is_stalled(StalledCalls::Listings) {
+            return futures::stream::pending().boxed();
+        }
+        self.inner.list(prefix)
     }
 
     fn list_with_offset(
         &self,
-        _prefix: Option<&Path>,
-        _offset: &Path,
+        prefix: Option<&Path>,
+        offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        futures::stream::pending().boxed()
+        if self.is_stalled(StalledCalls::Listings) {
+            return futures::stream::pending().boxed();
+        }
+        self.inner.list_with_offset(prefix, offset)
     }
 
-    async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        std::future::pending().await
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        if self.is_stalled(StalledCalls::Listings) {
+            return std::future::pending().await;
+        }
+        self.inner.list_with_delimiter(prefix).await
     }
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> object_store::Result<()> {

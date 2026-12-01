@@ -15,6 +15,7 @@ use icegate_common::{
     ICEGATE_NAMESPACE, LOGS_TABLE, LOGS_TOPIC, OPERATIONS_TABLE, SPANS_TABLE, WAL_OFFSET_PROPERTY, WAL_SIGNALS,
     icegate_table_ident,
 };
+use icegate_console::queue::read::WAL_LINK_CHECK_TIMEOUT;
 use icegate_console::server::{REQUEST_TIMEOUT, build_router};
 use icegate_console::web::format::format_count;
 use icegate_console::web::pagination::PAGE_SIZE;
@@ -31,6 +32,12 @@ const RESPONSE_WAIT: Duration = Duration::from_secs(30);
 
 /// The request timeout of a world whose storage stalls; short, so the timeout test is quick.
 const STALLED_REQUEST_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// The request timeout of a world whose optional WAL link checks stall: longer than such a
+/// check may take, so a page that bounds its checks answers, and shorter than
+/// [`RESPONSE_WAIT`], so a page that waits on them times out under its own status. Tests with
+/// it run on a paused clock, which skips the wait.
+const LINK_CHECK_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A router over a fresh catalog fixture and an empty in-memory WAL.
 struct World {
@@ -58,14 +65,15 @@ impl World {
         (world, counting)
     }
 
-    /// A world whose WAL listings never answer and whose screens give up after
+    /// A world whose WAL never answers the `stalled` calls and whose screens give up after
     /// `request_timeout`.
-    async fn start_stalled_listings(request_timeout: Duration) -> Self {
+    async fn start_stalled(stalled: support::StalledCalls, request_timeout: Duration) -> Self {
         let store = Arc::new(InMemory::new());
-        let stalled = Arc::new(support::StalledListingStore::new(
-            Arc::clone(&store) as Arc<dyn ObjectStore>
+        let stalling = Arc::new(support::StallingStore::new(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            stalled,
         ));
-        Self::start_over(store, stalled, request_timeout).await
+        Self::start_over(store, stalling, request_timeout).await
     }
 
     /// `store` is the in-memory store tests write segments to; `dyn_store` is what the console
@@ -550,7 +558,7 @@ async fn refresh_of_a_failing_read_swaps_in_the_error_panel() {
 
 #[tokio::test]
 async fn refresh_that_times_out_swaps_in_the_timeout_panel() {
-    let world = World::start_stalled_listings(STALLED_REQUEST_TIMEOUT).await;
+    let world = World::start_stalled(support::StalledCalls::Listings, STALLED_REQUEST_TIMEOUT).await;
     let path = format!("/queue/{LOGS_TOPIC}?page=2");
 
     let (status, body) = world.get(&path, true).await;
@@ -565,7 +573,7 @@ async fn refresh_that_times_out_swaps_in_the_timeout_panel() {
 
 #[tokio::test]
 async fn navigation_that_times_out_renders_the_timeout_panel_in_its_section() {
-    let world = World::start_stalled_listings(STALLED_REQUEST_TIMEOUT).await;
+    let world = World::start_stalled(support::StalledCalls::Listings, STALLED_REQUEST_TIMEOUT).await;
 
     let (status, body) = world.get(&format!("/queue/{LOGS_TOPIC}"), false).await;
 
@@ -574,6 +582,66 @@ async fn navigation_that_times_out_renders_the_timeout_panel_in_its_section() {
     assert!(body.contains(r#"id="panel""#), "{body}");
     assert!(body.contains("did not finish within"), "{body}");
     assert!(body.contains(r#"href="/queue" aria-current="page""#), "{body}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn snapshot_page_does_not_wait_on_a_stalled_wal_check() {
+    assert!(LINK_CHECK_REQUEST_TIMEOUT > WAL_LINK_CHECK_TIMEOUT);
+    let world = World::start_stalled(support::StalledCalls::Heads, LINK_CHECK_REQUEST_TIMEOUT).await;
+    let committed = support::commit_two_tenant_logs(&world.catalog.catalog).await.expect("commit");
+    for offset in [0, support::TWO_TENANT_OFFSET] {
+        support::put_segment(world.store.as_ref(), LOGS_TOPIC, offset)
+            .await
+            .expect("segment");
+    }
+
+    let (status, body) = world
+        .get(&format!("{}/snapshots/{}", logs_url(), committed.snapshot_id), false)
+        .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The WAL holds both ends of the run, but the check never answered: nothing links.
+    assert!(
+        body.contains(&format!(
+            r#"<dt>WAL segments</dt><dd><span class="font-mono">#0</span>–<span class="font-mono">#{}</span>"#,
+            support::TWO_TENANT_OFFSET
+        )),
+        "{body}"
+    );
+    assert!(!body.contains(&format!("/queue/{LOGS_TOPIC}/segments/")), "{body}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn snapshots_tab_does_not_wait_on_a_stalled_wal_listing() {
+    assert!(LINK_CHECK_REQUEST_TIMEOUT > WAL_LINK_CHECK_TIMEOUT);
+    let world = World::start_stalled(support::StalledCalls::Listings, LINK_CHECK_REQUEST_TIMEOUT).await;
+    support::put_segment(world.store.as_ref(), LOGS_TOPIC, 2)
+        .await
+        .expect("segment");
+    support::commit_logs_shift(&world.catalog.catalog, 2).await.expect("commit");
+
+    let (status, body) = world.get(&format!("{}?tab=snapshots", logs_url()), false).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(r#"<td data-column="queue-offset">#2</td>"#), "{body}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn snapshots_tab_of_a_missing_table_answers_without_waiting_on_the_wal_listing() {
+    let world = World::start_stalled(support::StalledCalls::Listings, LINK_CHECK_REQUEST_TIMEOUT).await;
+    world
+        .catalog
+        .catalog
+        .drop_table(&icegate_table_ident(LOGS_TABLE))
+        .await
+        .expect("drop logs");
+    let started = tokio::time::Instant::now();
+
+    let (status, body) = world.get(&format!("{}?tab=snapshots", logs_url()), false).await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // On the paused clock, time passes only while something waits on a timer.
+    assert_eq!(started.elapsed(), Duration::ZERO);
 }
 
 /// Every `tab` value the table page accepts.
