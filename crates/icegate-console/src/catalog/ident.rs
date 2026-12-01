@@ -1,9 +1,9 @@
 //! Namespace identifiers, table names and storage locations as URL path segments.
 
 use iceberg::NamespaceIdent;
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::error::ConsoleError;
+use crate::web::format::encode_path_segment;
 
 /// Separator `NamespaceIdent::to_url_string` puts between the levels of a namespace.
 const LEVEL_SEPARATOR: char = '\u{1f}';
@@ -11,19 +11,12 @@ const LEVEL_SEPARATOR: char = '\u{1f}';
 /// Separator the pages show between the levels of a namespace.
 const DISPLAY_SEPARATOR: &str = ".";
 
-/// Characters left as they are in a segment.
-///
-/// Everything else is encoded, so the result never contains `/`, `?`, `#`, whitespace or the
-/// level separator, and holds `%` only as the lead of an escape (a raw `%` becomes `%25`): it is
-/// always one path segment.
-const SEGMENT_SAFE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.');
-
-/// The namespace as one URL path segment.
+/// The namespace as one URL path segment; the level separator is encoded with the rest.
 ///
 /// [`decode_namespace`] is its inverse.
 #[must_use]
 pub fn encode_namespace(namespace: &NamespaceIdent) -> String {
-    encode_segment(&namespace.to_url_string())
+    encode_path_segment(&namespace.to_url_string())
 }
 
 /// The table name as one URL path segment, so a name with `/` or `?` cannot alter the route.
@@ -32,7 +25,7 @@ pub fn encode_namespace(namespace: &NamespaceIdent) -> String {
 /// link is pinned by `http_it::nested_namespace_table_link_round_trips`.
 #[must_use]
 pub fn encode_table_name(name: &str) -> String {
-    encode_segment(name)
+    encode_path_segment(name)
 }
 
 /// A storage location as one URL path segment: its `/` are encoded with the rest, so the whole
@@ -43,11 +36,7 @@ pub fn encode_table_name(name: &str) -> String {
 /// `http_it::metadata_log_entries_sharing_a_file_name_each_open_their_own_file`.
 #[must_use]
 pub fn encode_location(location: &str) -> String {
-    encode_segment(location)
-}
-
-fn encode_segment(text: &str) -> String {
-    utf8_percent_encode(text, SEGMENT_SAFE).to_string()
+    encode_path_segment(location)
 }
 
 /// The namespace a router-decoded path segment names.
