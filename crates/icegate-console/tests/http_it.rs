@@ -1103,28 +1103,82 @@ async fn snapshots_tab_links_an_offset_the_wal_still_holds_and_marks_roles() {
 }
 
 #[tokio::test]
-async fn metadata_log_links_each_earlier_metadata_file() {
+async fn metadata_log_links_each_earlier_metadata_file_by_its_name() {
     let world = World::start().await;
     let committed = support::commit_two_tenant_logs(&world.catalog.catalog).await.expect("commit");
+    support::commit_logs_shift(&world.catalog.catalog, support::TWO_TENANT_OFFSET + 1)
+        .await
+        .expect("second commit");
+    let table = world
+        .catalog
+        .catalog
+        .load_table(&icegate_table_ident(LOGS_TABLE))
+        .await
+        .expect("load logs");
+    let entry_paths: Vec<&str> = table
+        .metadata()
+        .metadata_log()
+        .iter()
+        .map(|entry| entry.metadata_file.as_str())
+        .collect();
+    // The table's creation and the first commit each left a metadata file behind.
+    let [oldest_path, newer_path] = entry_paths[..] else {
+        panic!("two earlier metadata files expected, got {entry_paths:?}");
+    };
+    let entry_url = |path: &str| {
+        let (_, name) = path.rsplit_once('/').expect("the path has a directory");
+        format!("{}/metadata-log/{name}", logs_url())
+    };
 
     let (status, log) = world.get(&format!("{}?tab=metadata-log", logs_url()), false).await;
-    let version_url = format!("{}/metadata-log/0", logs_url());
-    let (version_status, version) = world.get(&version_url, false).await;
+    let (oldest_status, oldest) = world.get(&entry_url(oldest_path), false).await;
+    let (newer_status, newer) = world.get(&entry_url(newer_path), false).await;
+    let (missing_status, _) = world
+        .get(
+            &format!("{}/metadata-log/00099-absent.metadata.json", logs_url()),
+            false,
+        )
+        .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(log.contains(&format!(r#"<a href="{version_url}">"#)), "{log}");
-    assert_eq!(version_status, StatusCode::OK, "{version}");
+    for path in [oldest_path, newer_path] {
+        assert!(log.contains(&format!(r#"<a href="{}">"#, entry_url(path))), "{log}");
+    }
+    assert_eq!(oldest_status, StatusCode::OK, "{oldest}");
+    // The link opens the file it names, whatever its place in the log.
+    assert!(oldest.contains(&format!(r#"break-all">{oldest_path}<"#)), "{oldest}");
     // The oldest file predates the commit: it holds no snapshot, and the table now does.
     assert!(
-        version.contains("<dt>Current snapshot</dt><dd>no snapshot</dd>"),
-        "{version}"
+        oldest.contains("<dt>Current snapshot</dt><dd>no snapshot</dd>"),
+        "{oldest}"
     );
+    assert!(!oldest.contains(&committed.snapshot_id.to_string()), "{oldest}");
     assert!(
-        version.contains("<dt>Previous entry</dt><dd><span class=\"text-muted-foreground\">none"),
-        "{version}"
+        oldest.contains("<dt>Previous entry</dt><dd><span class=\"text-muted-foreground\">none"),
+        "{oldest}"
     );
-    assert!(!version.contains(&committed.snapshot_id.to_string()), "{version}");
-    let (missing_status, _) = world.get(&format!("{}/metadata-log/99", logs_url()), false).await;
+    // Its neighbours are linked by their names: the next file, and for the newest entry the
+    // table's current metadata.
+    let select_field = |body: &str, label: &str| -> String {
+        let (_, rest) = body
+            .split_once(&format!("<dt>{label}</dt><dd>"))
+            .unwrap_or_else(|| panic!("no {label} in {body}"));
+        rest.split_once("</dd>").expect("the field closes").0.to_string()
+    };
+    let link_to = |url: &str| format!(r#"<a href="{url}">"#);
+    assert!(
+        select_field(&oldest, "Next entry").contains(&link_to(&entry_url(newer_path))),
+        "{oldest}"
+    );
+    assert_eq!(newer_status, StatusCode::OK, "{newer}");
+    assert!(
+        select_field(&newer, "Previous entry").contains(&link_to(&entry_url(oldest_path))),
+        "{newer}"
+    );
+    assert_eq!(
+        select_field(&newer, "Next entry"),
+        format!("{}the table's current metadata</a>", link_to(&logs_url()))
+    );
     assert_eq!(missing_status, StatusCode::NOT_FOUND);
 }
 

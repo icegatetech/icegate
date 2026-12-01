@@ -1,6 +1,6 @@
 //! Read access to the Iceberg catalog: tables, snapshots, manifests, and data files.
 
-/// Namespace identifiers as URL path segments.
+/// Namespace identifiers, table names and file names as URL path segments.
 pub mod ident;
 /// Walks the catalog from a table down to a data file's Parquet footer.
 pub mod read;
@@ -9,7 +9,7 @@ pub mod summary;
 /// The catalog screens.
 pub mod web;
 
-pub use ident::{decode_namespace, encode_namespace, encode_table_name, format_namespace};
+pub use ident::{decode_namespace, encode_file_name, encode_namespace, encode_table_name, format_namespace};
 pub use read::{
     CatalogReader, DataFileDetail, MetadataVersion, NamespaceDetail, TableListing, TableRow, UnreadableTable,
 };

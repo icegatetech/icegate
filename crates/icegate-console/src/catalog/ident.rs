@@ -1,4 +1,4 @@
-//! Namespace identifiers as URL path segments.
+//! Namespace identifiers, table names and file names as URL path segments.
 
 use iceberg::NamespaceIdent;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -32,6 +32,14 @@ pub fn encode_namespace(namespace: &NamespaceIdent) -> String {
 /// link is pinned by `http_it::nested_namespace_table_link_round_trips`.
 #[must_use]
 pub fn encode_table_name(name: &str) -> String {
+    encode_segment(name)
+}
+
+/// A file name as one URL path segment, so a name with `/` or `?` cannot alter the route.
+///
+/// The router decodes the segment back to the name as it was, as it does a table name.
+#[must_use]
+pub fn encode_file_name(name: &str) -> String {
     encode_segment(name)
 }
 
@@ -73,7 +81,7 @@ mod tests {
     use iceberg::NamespaceIdent;
     use percent_encoding::percent_decode_str;
 
-    use super::{decode_namespace, encode_namespace, encode_table_name, format_namespace};
+    use super::{decode_namespace, encode_file_name, encode_namespace, encode_table_name, format_namespace};
     use crate::error::ConsoleError;
 
     #[test]
@@ -103,6 +111,17 @@ mod tests {
         assert_eq!(
             percent_decode_str(&segment).decode_utf8().expect("segment is UTF-8"),
             "a/b?c#d e"
+        );
+    }
+
+    #[test]
+    fn file_name_is_one_path_segment() {
+        let segment = encode_file_name("00001-a b?.metadata.json");
+
+        assert!(!segment.contains(['/', ' ', '?', '#']), "unsafe segment {segment}");
+        assert_eq!(
+            percent_decode_str(&segment).decode_utf8().expect("segment is UTF-8"),
+            "00001-a b?.metadata.json"
         );
     }
 

@@ -406,7 +406,8 @@ fn render_properties(properties: &[(&String, &String)]) -> Markup {
     }
 }
 
-/// Renders the metadata files the table has had, newest first.
+/// Renders the metadata files the table has had, newest first, each linking to its page by its
+/// name.
 fn render_metadata_log(entries: &[iceberg::spec::MetadataLog], table_url: &str) -> Markup {
     html! {
         @if entries.is_empty() {
@@ -416,14 +417,12 @@ fn render_metadata_log(entries: &[iceberg::spec::MetadataLog], table_url: &str) 
                 table class="table" {
                     thead { tr { th { "Written" } th { "Metadata file" } } }
                     tbody {
-                        // Newest first; each links to its page by its place in the log, oldest
-                        // first, which is what the page's URL counts.
-                        @for (index, entry) in entries.iter().enumerate().rev() {
+                        @for entry in entries.iter().rev() {
                             tr {
                                 td { (format_millis(entry.timestamp_ms)) }
                                 td class="font-mono" {
                                     (render_file_link(
-                                        &build_metadata_version_url(table_url, index),
+                                        &build_metadata_version_url(table_url, &entry.metadata_file),
                                         &entry.metadata_file,
                                         "metadata file path",
                                     ))

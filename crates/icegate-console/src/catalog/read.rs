@@ -16,6 +16,7 @@ use icegate_common::parquet_source::open_arrow_file_reader;
 use super::ident::format_namespace;
 use crate::error::ConsoleError;
 use crate::parquet_footer::{FooterView, read_footer};
+use crate::web::format::extract_file_name;
 
 /// One row of the table list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +103,9 @@ pub struct NamespaceDetail {
 pub struct MetadataVersion {
     /// The entry: the file's location and when it was written.
     pub entry: MetadataLog,
+    /// The entry's place in the metadata log it was found in, oldest first; the entries beside
+    /// it there are the files written just before and after it.
+    pub position: usize,
     /// The table metadata the file holds.
     pub metadata: TableMetadata,
 }
@@ -225,23 +229,36 @@ impl CatalogReader {
         Ok(NamespaceDetail { properties, rows })
     }
 
-    /// Entry `index` of `table`'s metadata log, oldest first, and the metadata file it names.
+    /// The entry of `table`'s metadata log whose metadata file is named `file_name`, and the
+    /// metadata that file holds.
+    ///
+    /// An entry is addressed by its file's name, not its place in the log: the log drops its
+    /// oldest entries as it grows, which shifts every place, while a name stays the file's own.
+    /// Should two entries share a name, the oldest is taken.
     ///
     /// # Errors
     ///
-    /// [`ConsoleError::NotFound`] when the log has no such entry, [`ConsoleError::Catalog`] when
-    /// the file cannot be read or parsed, for example because it was deleted since.
-    pub async fn load_metadata_version(&self, table: &Table, index: usize) -> Result<MetadataVersion, ConsoleError> {
-        let entry = table
-            .metadata()
-            .metadata_log()
-            .get(index)
-            .cloned()
+    /// [`ConsoleError::NotFound`] when the log retains no entry of that name,
+    /// [`ConsoleError::Catalog`] when the file cannot be read or parsed, for example because it
+    /// was deleted since.
+    pub async fn load_metadata_version(&self, table: &Table, file_name: &str) -> Result<MetadataVersion, ConsoleError> {
+        let log = table.metadata().metadata_log();
+        let position = log
+            .iter()
+            .position(|entry| extract_file_name(&entry.metadata_file) == file_name)
             .ok_or_else(|| ConsoleError::NotFound {
-                what: format!("metadata log entry {index} of {}", describe_table(table.identifier())),
+                what: format!(
+                    "metadata file {file_name} in the metadata log of {}",
+                    describe_table(table.identifier())
+                ),
             })?;
+        let entry = log[position].clone();
         let metadata = TableMetadata::read_from(table.file_io(), &entry.metadata_file).await?;
-        Ok(MetadataVersion { entry, metadata })
+        Ok(MetadataVersion {
+            entry,
+            position,
+            metadata,
+        })
     }
 
     /// Read a row for each of `idents`, concurrently, sorted by identifier.

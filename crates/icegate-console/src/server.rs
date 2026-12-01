@@ -72,7 +72,7 @@ pub fn build_router(state: AppState, static_dir: &Path) -> Router {
         .route("/catalog/{namespace}", get(show_namespace))
         .route("/catalog/{namespace}/{table}", get(show_table))
         .route(
-            "/catalog/{namespace}/{table}/metadata-log/{index}",
+            "/catalog/{namespace}/{table}/metadata-log/{file_name}",
             get(show_metadata_version),
         )
         .route(

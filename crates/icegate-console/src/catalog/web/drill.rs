@@ -114,20 +114,18 @@ fn resolve_table_route(
     Ok((ident, table_url))
 }
 
-/// Answer `GET /catalog/{namespace}/{table}/metadata-log/{index}`: what an earlier metadata file
-/// of the table, entry `index` of its metadata log, held.
+/// Answer `GET /catalog/{namespace}/{table}/metadata-log/{file_name}`: what an earlier metadata
+/// file of the table, the one its metadata log names `file_name`, held.
 ///
 /// Its snapshot and definitions are compared with the table as it is now: each links while the
 /// table still holds it.
 pub async fn show_metadata_version(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((namespace, name, index)): Path<(String, String, usize)>,
+    Path((namespace, name, file_name)): Path<(String, String, String)>,
 ) -> Response {
     let mut spec = PanelSpec {
-        // Named by its place in the log, which is what the URL counts: the version number in the
-        // file's name stops matching it once the log drops its oldest entries.
-        title: format!("Metadata log entry {index} of {}", display_ident(&namespace, &name)),
+        title: format!("Metadata file {file_name} of {}", display_ident(&namespace, &name)),
         read_at: Utc::now(),
         refresh_url: None,
         ancestors: vec![Area::Catalog.to_ancestor()],
@@ -143,8 +141,8 @@ pub async fn show_metadata_version(
     });
     let result = async {
         let table = state.catalog.load_table(&ident).await?;
-        let version = state.catalog.load_metadata_version(&table, index).await?;
-        render_metadata_version(&version, table.metadata(), &table_url, index)
+        let version = state.catalog.load_metadata_version(&table, &file_name).await?;
+        render_metadata_version(&version, table.metadata(), &table_url)
     }
     .await;
     match result {
@@ -153,8 +151,8 @@ pub async fn show_metadata_version(
     }
 }
 
-/// Renders what the earlier metadata file `version`, entry `index` of the log, held, against the
-/// table's `current` metadata, with links to the versions before and after it.
+/// Renders what the earlier metadata file `version` held, against the table's `current`
+/// metadata, with links to the files written just before and after it, each by its name.
 ///
 /// # Errors
 ///
@@ -163,11 +161,12 @@ fn render_metadata_version(
     version: &MetadataVersion,
     current: &TableMetadata,
     table_url: &str,
-    index: usize,
 ) -> Result<Markup, ConsoleError> {
     let held = &version.metadata;
     let last_updated = held.last_updated_timestamp()?;
-    let is_newest_entry = index + 1 >= current.metadata_log().len();
+    let log = current.metadata_log();
+    let previous = version.position.checked_sub(1).and_then(|position| log.get(position));
+    let next = log.get(version.position + 1);
     Ok(html! {
         dl class=(FIELD_LIST_CLASS) {
             dt { "Metadata file" }
@@ -216,18 +215,26 @@ fn render_metadata_version(
             }
             dt { "Previous entry" }
             dd {
-                @if let Some(previous) = index.checked_sub(1) {
-                    a href=(build_metadata_version_url(table_url, previous)) { "entry " (previous) }
+                @if let Some(previous) = previous {
+                    (render_file_link(
+                        &build_metadata_version_url(table_url, &previous.metadata_file),
+                        &previous.metadata_file,
+                        "metadata file path",
+                    ))
                 } @else {
                     span class="text-muted-foreground" { "none: the oldest the log keeps" }
                 }
             }
             dt { "Next entry" }
             dd {
-                @if is_newest_entry {
-                    a href=(table_url) { "the table's current metadata" }
+                @if let Some(next) = next {
+                    (render_file_link(
+                        &build_metadata_version_url(table_url, &next.metadata_file),
+                        &next.metadata_file,
+                        "metadata file path",
+                    ))
                 } @else {
-                    a href=(build_metadata_version_url(table_url, index + 1)) { "entry " (index + 1) }
+                    a href=(table_url) { "the table's current metadata" }
                 }
             }
         }

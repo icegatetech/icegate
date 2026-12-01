@@ -227,6 +227,13 @@ pub fn render_long_value(text: &str) -> Markup {
     render_wrapping(text, &render_shortened(text, LONG_TEXT_MAX_CHARS, None, "full value"))
 }
 
+/// The file name of the storage `path`: its last segment, or the whole path when it has no
+/// directory.
+#[must_use]
+pub fn extract_file_name(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
 /// Renders a link to `href` that reads the file name of the storage `path`, its last segment,
 /// shortened at [`LONG_TEXT_MAX_CHARS`] and free to wrap as [`render_wrapping`] lets it.
 ///
@@ -236,8 +243,7 @@ pub fn render_long_value(text: &str) -> Markup {
 /// label.
 #[must_use]
 pub fn render_file_link(href: &str, path: &str, what: &str) -> Markup {
-    let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
-    let shown = truncate_middle(name, LONG_TEXT_MAX_CHARS);
+    let shown = truncate_middle(extract_file_name(path), LONG_TEXT_MAX_CHARS);
     // The button goes inside the wrapping block: a table cell keeps its content on one line, so
     // a button after a block that fills the cell would run into the next column.
     let link = html! {
