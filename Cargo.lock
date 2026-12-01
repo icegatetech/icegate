@@ -5282,6 +5282,7 @@ dependencies = [
  "iceberg",
  "icegate-common",
  "icegate-queue",
+ "jobmanager",
  "maud",
  "object_store",
  "parquet 58.4.1",

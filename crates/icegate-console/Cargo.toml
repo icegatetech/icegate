@@ -21,6 +21,8 @@ path = "src/main.rs"
 [dependencies]
 icegate-common = { workspace = true, features = ["jobs"] }
 icegate-queue = { workspace = true }
+# Job state the services' pools keep, read through its read-only reader
+jobmanager = { workspace = true }
 
 # Read paths the console wraps in `ConsoleError`
 iceberg = { workspace = true }

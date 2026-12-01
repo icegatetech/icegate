@@ -9,6 +9,8 @@ pub mod cli;
 pub mod config;
 /// Error type shared by every console read path.
 pub mod error;
+/// The services' job state: each job's runs, read-only, and the health judged from them.
+pub mod jobs;
 /// Parquet footer reading and rendering.
 pub mod parquet_footer;
 /// The pipeline from WAL topic to Iceberg table, read into one status per signal.
