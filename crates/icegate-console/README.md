@@ -103,7 +103,9 @@ builds no job pool, so it never takes a lease or changes a run. The `jobs` block
 configuration names each service's store and a label for it (`JobsConfig` in
 [`src/config.rs`](src/config.rs)); without the block there is no Jobs section. A store that
 cannot be reached at startup does not stop the console: its service shows the failure, and the
-next page tries the store again.
+next page tries the store again. A screen gives each service's reads a share of its request
+timeout (`measure_read_budget` in [`src/jobs/web/mod.rs`](src/jobs/web/mod.rs)), so a store
+that stops answering fails only its own rows.
 
 ### Health
 
@@ -166,7 +168,8 @@ Every request reads storage; the costs differ by screen.
 - **Catalog** loads every table's metadata, so its cost grows with the number of tables.
 - **Jobs** lists each service's store once and reads each job's newest state object. A state
   object holds the payloads of all its run's tasks, so a view downloads each object whole. How
-  many are read at once is `RUN_READ_CONCURRENCY` in [`src/jobs/read.rs`](src/jobs/read.rs).
+  many are read at once from each store is `RUN_READ_CONCURRENCY` in
+  [`src/jobs/read.rs`](src/jobs/read.rs).
 - **Job** lists the job's runs and reads the newest; the run history is the listing alone.
 - **Run** lists the job's runs and reads the one asked for. For a shift job it also lists the
   signal's WAL topic from the lowest offset its tasks name and loads the signal's table, only to

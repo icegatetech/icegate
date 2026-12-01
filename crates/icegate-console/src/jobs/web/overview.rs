@@ -9,7 +9,8 @@ use maud::{Markup, html};
 
 use super::{
     CULPRIT_LABEL, JOBS_PATH, LAST_ERROR_COLUMN, TRACE_COLUMN, build_job_url, build_page, build_run_url, find_section,
-    format_run_number, judge_run_health, render_culprit, render_health, render_last_error, render_trace_link,
+    format_run_number, judge_run_health, measure_read_budget, render_culprit, render_health, render_last_error,
+    render_trace_link,
 };
 use crate::jobs::{JobSummary, ServiceJobs, find_culprit};
 use crate::server::AppState;
@@ -56,7 +57,7 @@ pub async fn show_jobs(State(state): State<AppState>, headers: HeaderMap) -> Res
         Ok(section) => section,
         Err(error) => return respond_error(&headers, &page, &spec, &error),
     };
-    let services = section.reader.read_overview(&state.shutdown).await;
+    let services = section.reader.read_overview(measure_read_budget(&state), &state.shutdown).await;
     log_read_failures(&services);
     let body = render_services(&services, section.trace_link_template.as_deref(), now);
     respond(&headers, StatusCode::OK, &page, render_panel(&spec, body))

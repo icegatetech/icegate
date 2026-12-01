@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use super::{
     CULPRIT_LABEL, build_job_url, build_page, build_run_url, find_section, format_run_number, judge_run_health,
-    render_culprit, render_health, render_last_error, render_trace_link,
+    measure_read_budget, render_culprit, render_health, render_last_error, render_trace_link,
 };
 use crate::jobs::{JobHistory, find_culprit};
 use crate::server::AppState;
@@ -44,7 +44,10 @@ pub async fn show_job(
     let page = build_page(&state, spec.title.clone());
     let job_read = async {
         let section = find_section(&state)?;
-        let history = section.reader.read_job(&service, &code, &state.shutdown).await?;
+        let history = section
+            .reader
+            .read_job(&service, &code, measure_read_budget(&state), &state.shutdown)
+            .await?;
         Ok((section, history))
     };
     let (section, history) = match job_read.await {
@@ -167,7 +170,10 @@ pub async fn show_newest_run(
     let page = build_page(&state, spec.title.clone());
     let newest_run_lookup = async {
         let section = find_section(&state)?;
-        let location = section.reader.find_newest_run(&code, &state.shutdown).await?;
+        let location = section
+            .reader
+            .find_newest_run(&code, measure_read_budget(&state), &state.shutdown)
+            .await?;
         Ok(build_run_url(location.service, &code, location.iter_num))
     };
     match newest_run_lookup.await {

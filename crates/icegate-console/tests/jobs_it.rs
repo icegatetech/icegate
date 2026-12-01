@@ -26,7 +26,7 @@ use icegate_common::testing::{S3TestContainer, create_s3_bucket, create_s3_objec
 use icegate_console::config::{JobServiceConfig, JobsConfig};
 use icegate_console::jobs::find_culprit;
 use icegate_console::jobs::web::JobsSection;
-use icegate_console::server::build_router;
+use icegate_console::server::{REQUEST_TIMEOUT, build_router};
 use jobmanager::{
     Error as JobError, JobCode, JobRun, JobStateReader, JobsManager, JobsManagerBuilder, JobsManagerHandle,
     MetricsSink, NoopMetrics, TaskCode, TaskCondition, TaskDefinition, TaskExecutor, TaskOutcome, TaskResolution,
@@ -316,11 +316,17 @@ struct Console {
 
 impl Console {
     async fn start(jobs: Option<JobsSection>) -> Self {
+        Self::start_bounded(jobs, REQUEST_TIMEOUT).await
+    }
+
+    /// A console whose screens give up after `request_timeout`.
+    async fn start_bounded(jobs: Option<JobsSection>, request_timeout: Duration) -> Self {
         let wal = Arc::new(InMemory::new());
         let catalog = support::build_catalog().await.expect("catalog fixture");
         let mut state =
             support::build_app_state(&catalog.catalog, Arc::clone(&wal) as Arc<dyn ObjectStore>).expect("app state");
         state.jobs = jobs;
+        state.request_timeout = request_timeout;
         let static_dir = tempfile::tempdir().expect("temp dir");
         let router = build_router(state, static_dir.path());
         Self {
@@ -695,6 +701,7 @@ async fn task_with_a_recorded_trace_links_to_it() {
 /// `Host` header included so the signature still holds, except where a case changes the answer.
 struct StoreProxy {
     endpoint: String,
+    rules: Arc<ProxyRules>,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -708,6 +715,8 @@ struct ProxyRules {
     is_cleanup_done: AtomicBool,
     /// Reads of objects whose request path starts here are refused with `403`.
     refused_reads: Option<String>,
+    /// Once set, no request is answered: a store that stopped answering.
+    is_stalled: AtomicBool,
 }
 
 /// An S3 `AccessDenied` answer.
@@ -726,14 +735,24 @@ impl StoreProxy {
             cleanup_after_listing,
             is_cleanup_done: AtomicBool::new(false),
             refused_reads,
+            is_stalled: AtomicBool::new(false),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("proxy binds");
         let endpoint = format!("http://{}", listener.local_addr().expect("proxy address"));
-        let router = axum::Router::new().fallback(forward).with_state(rules);
+        let router = axum::Router::new().fallback(forward).with_state(Arc::clone(&rules));
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.expect("proxy serves");
         });
-        Self { endpoint, server }
+        Self {
+            endpoint,
+            rules,
+            server,
+        }
+    }
+
+    /// From now on, answer no request.
+    fn stall(&self) {
+        self.rules.is_stalled.store(true, Ordering::SeqCst);
     }
 }
 
@@ -754,6 +773,9 @@ async fn forward_request(
     rules: &ProxyRules,
     request: Request,
 ) -> Result<Response, Box<dyn std::error::Error + Send + Sync>> {
+    if rules.is_stalled.load(Ordering::SeqCst) {
+        return std::future::pending().await;
+    }
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
     if parts.method == Method::GET && rules.refused_reads.as_deref().is_some_and(|refused| path.starts_with(refused)) {
@@ -860,6 +882,76 @@ async fn unreachable_service_store_fails_only_its_rows() {
         !extract_service_group(&body, "shift").contains(r#"role="alert""#),
         "{body}"
     );
+}
+
+/// The request timeout of a console whose job store stops answering: short, so the case is quick,
+/// and far below what the store's own request timeout and retries add up to.
+const SHORT_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Request timeout of the storage behind a [`StoreProxy`] that stalls: one request alone outlasts
+/// every console request timeout a case uses.
+const STALLED_STORE_REQUEST_TIMEOUT_SECS: u64 = 120;
+
+/// A storage reached through a proxy over `store`'s jobs bucket under `prefix`, whose requests
+/// time out only after [`STALLED_STORE_REQUEST_TIMEOUT_SECS`].
+async fn start_stallable_storage(store: &JobStore, prefix: &str) -> (StoreProxy, JobsStorageConfig) {
+    let proxy = StoreProxy::start(store.endpoint(), None, None).await;
+    let mut storage = store.storage_at(&proxy.endpoint, JOBS_BUCKET, prefix);
+    storage.request_timeout_secs = STALLED_STORE_REQUEST_TIMEOUT_SECS;
+    (proxy, storage)
+}
+
+#[tokio::test]
+async fn store_that_stops_answering_fails_only_its_rows_in_time() {
+    // Whatever the store's own request timeout and retries add up to, the page answers within its
+    // own timeout, with the other services' rows.
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    run_completed_job(&shift, "steady").await;
+    let (proxy, compaction) = start_stallable_storage(&store, "compaction-state").await;
+    let console = Console::start_bounded(
+        Some(connect_section(vec![("shift", shift), ("compaction", compaction)], None).await),
+        SHORT_REQUEST_TIMEOUT,
+    )
+    .await;
+    proxy.stall();
+
+    let (status, body) = console.get("/jobs").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        extract_row(&body, r#"href="/jobs/shift/steady""#).contains(">ok</span>"),
+        "{body}"
+    );
+    assert!(
+        extract_service_group(&body, "compaction").contains(r#"role="alert""#),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn newest_run_is_found_without_waiting_for_later_services() {
+    // The first service in configuration order that keeps the job answers the link; a service
+    // listed after it that stopped answering is not waited for.
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    run_completed_job(&shift, "shift_logs").await;
+    let (proxy, compaction) = start_stallable_storage(&store, "compaction-state").await;
+    let console = Console::start(Some(
+        connect_section(vec![("shift", shift), ("compaction", compaction)], None).await,
+    ))
+    .await;
+    proxy.stall();
+
+    let newest_run = tokio::time::timeout(
+        SHORT_REQUEST_TIMEOUT,
+        console.request("/jobs/newest-run?job=shift_logs"),
+    )
+    .await
+    .expect("the newest run is found without waiting for the stalled store");
+
+    assert_eq!(newest_run.status(), StatusCode::SEE_OTHER);
+    assert_eq!(newest_run.headers()[header::LOCATION], "/jobs/shift/shift_logs/runs/1");
 }
 
 #[tokio::test]

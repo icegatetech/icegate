@@ -4,6 +4,7 @@
 //! shell, and how a job's health and a task's state, error and trace read.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use jobmanager::{IterationListing, JobCode, JobRun, SkipCause, TaskCondition, TaskRun, Uuid};
@@ -77,6 +78,16 @@ fn find_section(state: &AppState) -> Result<&JobsSection, ConsoleError> {
     state.jobs.as_ref().ok_or_else(|| ConsoleError::NotFound {
         what: "jobs section".to_string(),
     })
+}
+
+/// How long the job-state reads of one screen may take: half of `state`'s request timeout.
+///
+/// Below the request timeout, so a store that stops answering fails only its own service's rows,
+/// or a one-service screen with its own error, before the request timeout answers for the whole
+/// page; the other half is left to the reads that follow - the run page's link checks - and to
+/// rendering.
+fn measure_read_budget(state: &AppState) -> Duration {
+    state.request_timeout / 2
 }
 
 /// The page shell every jobs screen shares.

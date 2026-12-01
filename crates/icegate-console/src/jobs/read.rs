@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::future::join_all;
+use futures::stream::FuturesOrdered;
 use jobmanager::{IterationListing, JobCode, JobListing, JobRun, JobStateReader, RetrierConfig, S3Config};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{JobServiceConfig, JobsConfig};
@@ -24,10 +26,11 @@ const STORE_RETRY_DELAY: Duration = Duration::from_millis(200);
 /// Random spread added to each pause, so the reads of one page do not repeat in lockstep.
 const STORE_RETRY_JITTER: Duration = Duration::from_millis(50);
 
-/// How many newest runs [`JobsReader::read_overview`] reads at once, across every service: enough
-/// to overlap the store's latency, few enough that a prefix holding many jobs does not open a
-/// request per job at once. A run's state object holds every task's payload, so this also bounds
-/// what one overview holds in flight.
+/// How many newest runs [`JobsReader::read_overview`] reads at once from one service's store:
+/// enough to overlap the store's latency, few enough that a prefix holding many jobs does not
+/// open a request per job at once. A run's state object holds every task's payload, so this also
+/// bounds what one service holds in flight. Counted per service, so a store that is slow to
+/// answer reads holds up none of the others'.
 const RUN_READ_CONCURRENCY: usize = 8;
 
 /// The retry policy every store the console reads is given; see [`STORE_REQUEST_ATTEMPTS`].
@@ -134,7 +137,10 @@ impl ServiceReader {
     async fn load_store(&self) -> Result<&JobStateReader, ConsoleError> {
         match self.store.get() {
             Some(store) => Ok(store),
-            None => self.connect_store(build_s3_config(&self.config)?).await,
+            // Boxed: the future that builds a store's client is large (clippy's `large_futures`),
+            // and every read awaiting this one would carry it inline, though it runs only until a
+            // connection is kept.
+            None => Box::pin(self.connect_store(build_s3_config(&self.config)?)).await,
         }
     }
 
@@ -142,6 +148,24 @@ impl ServiceReader {
     async fn list_jobs(&self, cancel: &CancellationToken) -> Result<(&JobStateReader, Vec<JobListing>), ConsoleError> {
         let store = self.load_store().await?;
         Ok((store, store.list_jobs(cancel).await?))
+    }
+
+    /// The overview's group of this service: every job its store holds state of, each with its
+    /// newest run, read [`RUN_READ_CONCURRENCY`] at a time; every read ends by `deadline`.
+    async fn summarize_jobs(&self, deadline: Instant, cancel: &CancellationToken) -> ServiceJobs {
+        let jobs = match read_until(deadline, self.list_jobs(cancel)).await {
+            Ok((store, job_listings)) => Ok(futures::stream::iter(job_listings)
+                .map(|listing| summarize_job(store, listing, deadline, cancel))
+                // `buffered` keeps the listing's order, which is the order of the jobs' codes.
+                .buffered(RUN_READ_CONCURRENCY)
+                .collect()
+                .await),
+            Err(error) => Err(error.to_string()),
+        };
+        ServiceJobs {
+            label: self.config.label.clone(),
+            jobs,
+        }
     }
 
     /// The iterations of `code` the store keeps.
@@ -173,6 +197,12 @@ impl ServiceReader {
 /// whose store cannot be reached or listed costs only that service's rows; the others are read as
 /// usual, and that service's next read tries to reach its store again. Nothing is cached beyond
 /// the connections: every call reads the stores again.
+///
+/// Every read takes a `read_budget`, and a service's reads not done when it runs out are given
+/// up as [`ConsoleError::TimedOut`]: a store that stops answering would otherwise hold its caller
+/// for as long as its own request timeout and retries add up to, whatever the caller's own
+/// deadline. The reads are dropped, which cancels them, as the token the store's reader takes
+/// would.
 ///
 /// `Clone` copies a pointer: every clone shares the services and their connections.
 #[derive(Debug, Clone)]
@@ -222,55 +252,20 @@ impl JobsReader {
         Ok(Self { services })
     }
 
-    /// Every service with every job its store holds state of, and each job's newest run.
+    /// Every service with every job its store holds state of, and each job's newest run, each
+    /// service read within `read_budget`.
     ///
-    /// One listing per service and one read per job, all concurrent, the reads a bounded number
-    /// at a time. Never fails as a whole: a service whose store cannot be reached or listed is
-    /// that service's error, and a newest run that cannot be read is that job's.
-    pub async fn read_overview(&self, cancel: &CancellationToken) -> Vec<ServiceJobs> {
-        let listed_services = join_all(self.services.iter().map(|service| service.list_jobs(cancel))).await;
-
-        let mut jobs_by_service: Vec<Result<Vec<JobSummary>, String>> = Vec::with_capacity(listed_services.len());
-        // Built up front for the reason `catalog::read::load_manifests` gives.
-        let mut newest_reads = Vec::new();
-        for (service_index, listed) in listed_services.into_iter().enumerate() {
-            match listed {
-                Ok((store, job_listings)) => {
-                    jobs_by_service.push(Ok(Vec::with_capacity(job_listings.len())));
-                    newest_reads.extend(
-                        job_listings
-                            .into_iter()
-                            .map(|listing| summarize_job(service_index, store, listing, cancel)),
-                    );
-                }
-                Err(error) => jobs_by_service.push(Err(error.to_string())),
-            }
-        }
-
-        let summaries: Vec<(usize, JobSummary)> = futures::stream::iter(newest_reads)
-            .buffered(RUN_READ_CONCURRENCY)
-            .collect()
-            .await;
-        // `buffered` keeps the order the reads were built in, so each service's jobs stay in the
-        // order of their codes.
-        for (service_index, summary) in summaries {
-            if let Some(Ok(jobs)) = jobs_by_service.get_mut(service_index) {
-                jobs.push(summary);
-            }
-        }
-
-        self.services
-            .iter()
-            .zip(jobs_by_service)
-            .map(|(service, jobs)| ServiceJobs {
-                label: service.config.label.clone(),
-                jobs,
-            })
-            .collect()
+    /// One listing per service and one read per job, every service concurrently, each service's
+    /// reads a bounded number at a time once its listing is in. Never fails as a whole: a service
+    /// whose store cannot be reached or listed in time is that service's error, and a newest run
+    /// that cannot be read in time is that job's.
+    pub async fn read_overview(&self, read_budget: Duration, cancel: &CancellationToken) -> Vec<ServiceJobs> {
+        let deadline = Instant::now() + read_budget;
+        join_all(self.services.iter().map(|service| service.summarize_jobs(deadline, cancel))).await
     }
 
     /// The job `code` of the service labelled `service`: every iteration its store keeps, and the
-    /// newest of them read.
+    /// newest of them read, within `read_budget`.
     ///
     /// One listing of the job and one read.
     ///
@@ -278,23 +273,29 @@ impl JobsReader {
     ///
     /// [`ConsoleError::NotFound`] when no service has that label, or its store keeps no state of
     /// the job; [`ConsoleError::JobState`] when the store cannot be reached, listed or read, or
-    /// the newest run does not decode.
+    /// the newest run does not decode; [`ConsoleError::TimedOut`] when `read_budget` runs out.
     pub async fn read_job(
         &self,
         service: &str,
         code: &JobCode,
+        read_budget: Duration,
         cancel: &CancellationToken,
     ) -> Result<JobHistory, ConsoleError> {
-        let kept = self.find_service(service)?.list_kept_iterations(code, cancel).await?;
-        let newest = kept.store.read_iteration(code, &kept.newest, cancel).await?;
-        Ok(JobHistory {
-            code: code.clone(),
-            iterations: kept.iterations,
-            newest,
+        let service = self.find_service(service)?;
+        read_until(Instant::now() + read_budget, async {
+            let kept = service.list_kept_iterations(code, cancel).await?;
+            let newest = kept.store.read_iteration(code, &kept.newest, cancel).await?;
+            Ok(JobHistory {
+                code: code.clone(),
+                iterations: kept.iterations,
+                newest,
+            })
         })
+        .await
     }
 
-    /// Run `iter_num` of the job `code` of the service labelled `service`.
+    /// Run `iter_num` of the job `code` of the service labelled `service`, read within
+    /// `read_budget`.
     ///
     /// One listing of the job, and one read when the listing names the run. A run the store no
     /// longer keeps, including one deleted between the listing and the read, is
@@ -305,52 +306,70 @@ impl JobsReader {
     /// [`ConsoleError::NotFound`] when no service has that label, its store keeps no state of the
     /// job, or `iter_num` is newer than the newest run it keeps - a run that was never written
     /// cannot have been cleaned up; [`ConsoleError::JobState`] when the store cannot be reached,
-    /// listed or read, or the run does not decode.
+    /// listed or read, or the run does not decode; [`ConsoleError::TimedOut`] when `read_budget`
+    /// runs out.
     pub async fn read_run(
         &self,
         service: &str,
         code: &JobCode,
         iter_num: u64,
+        read_budget: Duration,
         cancel: &CancellationToken,
     ) -> Result<RunDetail, ConsoleError> {
-        let kept = self.find_service(service)?.list_kept_iterations(code, cancel).await?;
-        let newest_iter = kept.newest.iter_num();
-        let Some(iteration) = kept.iterations.iter().find(|iteration| iteration.iter_num() == iter_num) else {
-            if iter_num > newest_iter {
-                return Err(ConsoleError::NotFound {
-                    what: format!("run #{iter_num} of job {code}"),
-                });
-            }
-            return Ok(RunDetail::NoLongerKept { newest_iter });
-        };
-        Ok(kept
-            .store
-            .read_iteration(code, iteration, cancel)
-            .await?
-            .map_or(RunDetail::NoLongerKept { newest_iter }, RunDetail::Kept))
+        let service = self.find_service(service)?;
+        read_until(Instant::now() + read_budget, async {
+            let kept = service.list_kept_iterations(code, cancel).await?;
+            let newest_iter = kept.newest.iter_num();
+            let Some(iteration) = kept.iterations.iter().find(|iteration| iteration.iter_num() == iter_num) else {
+                if iter_num > newest_iter {
+                    return Err(ConsoleError::NotFound {
+                        what: format!("run #{iter_num} of job {code}"),
+                    });
+                }
+                return Ok(RunDetail::NoLongerKept { newest_iter });
+            };
+            Ok(kept
+                .store
+                .read_iteration(code, iteration, cancel)
+                .await?
+                .map_or(RunDetail::NoLongerKept { newest_iter }, RunDetail::Kept))
+        })
+        .await
     }
 
     /// Where the newest run of the job `code` is: in the first service, in configuration order,
     /// whose store keeps state of it.
     ///
-    /// One listing of the job per service, all concurrent. A service whose store cannot be
-    /// reached or listed does not hide the job when another service keeps it.
+    /// One listing of the job per service, all concurrent, each within `read_budget`. The answer
+    /// comes as soon as the services before the first that keeps the job have answered: the
+    /// services after it are not waited for. A service whose store cannot be reached or listed
+    /// does not hide the job when another service keeps it.
     ///
     /// # Errors
     ///
     /// [`ConsoleError::NotFound`] when no store keeps state of the job. When none does but a
-    /// store could not be reached or listed, the first such failure instead, since that store may
-    /// be the one keeping it.
+    /// store could not be reached or listed in time, the first such failure instead, since that
+    /// store may be the one keeping it.
     pub async fn find_newest_run(
         &self,
         code: &JobCode,
+        read_budget: Duration,
         cancel: &CancellationToken,
     ) -> Result<RunLocation<'_>, ConsoleError> {
-        let listings = join_all(self.services.iter().map(|service| service.list_kept_iterations(code, cancel))).await;
+        let deadline = Instant::now() + read_budget;
+        // Polled together, answered in the order they were pushed: the configuration's.
+        let mut listings: FuturesOrdered<_> = self
+            .services
+            .iter()
+            .map(|service| async move {
+                let listing = read_until(deadline, service.list_kept_iterations(code, cancel)).await;
+                (service, listing)
+            })
+            .collect();
         let mut first_failure = None;
-        // `join_all` keeps the input order, so the first service listed is the first configured.
-        for (service, listing) in self.services.iter().zip(listings) {
+        while let Some((service, listing)) = listings.next().await {
             match listing {
+                // Returning drops the listings still running, which cancels them.
                 Ok(kept_iterations) => {
                     return Ok(RunLocation {
                         service: &service.config.label,
@@ -407,19 +426,35 @@ where
     Ok(store.get_or_init(|| connected))
 }
 
-/// The overview's summary of the job `listing` names, tagged with its service's place in the
-/// configuration: the listing and the newest iteration, read from `store`.
+/// The overview's summary of the job `listing` names: the listing and the newest iteration, read
+/// from `store` by `deadline`.
 async fn summarize_job(
-    service_index: usize,
     store: &JobStateReader,
     listing: JobListing,
+    deadline: Instant,
     cancel: &CancellationToken,
-) -> (usize, JobSummary) {
-    let newest = store
-        .read_iteration(listing.code(), listing.newest(), cancel)
-        .await
-        .map_err(|error| ConsoleError::from(error).to_string());
-    (service_index, JobSummary { listing, newest })
+) -> JobSummary {
+    let newest_read = async { Ok(store.read_iteration(listing.code(), listing.newest(), cancel).await?) };
+    let newest = read_until(deadline, newest_read).await.map_err(|error| error.to_string());
+    JobSummary { listing, newest }
+}
+
+/// The outcome of `read`, given up at `deadline`.
+///
+/// # Errors
+///
+/// The error of `read`, or [`ConsoleError::TimedOut`] once `deadline` passes, naming how long the
+/// read had from its start.
+async fn read_until<T>(
+    deadline: Instant,
+    read: impl Future<Output = Result<T, ConsoleError>>,
+) -> Result<T, ConsoleError> {
+    let started = Instant::now();
+    tokio::time::timeout_at(deadline, read).await.unwrap_or_else(|_elapsed| {
+        Err(ConsoleError::TimedOut {
+            after: deadline.saturating_duration_since(started),
+        })
+    })
 }
 
 #[cfg(test)]
@@ -430,7 +465,7 @@ mod tests {
     use icegate_common::jobs_storage::JobsStorageConfig;
     use tokio::time::Instant;
 
-    use super::{JobsReader, load_or_connect_store};
+    use super::{JobsReader, load_or_connect_store, read_until};
     use crate::config::{JobServiceConfig, JobsConfig};
     use crate::error::ConsoleError;
 
@@ -497,6 +532,25 @@ mod tests {
         assert_eq!(faster, Ok(&1));
         assert_eq!(slower, Ok(&1));
         assert_eq!(later, Ok(&1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_not_done_by_its_deadline_is_given_up_as_timed_out() {
+        let started = Instant::now();
+
+        let unanswered = read_until(
+            started + CONNECT_TIME,
+            std::future::pending::<Result<u32, ConsoleError>>(),
+        )
+        .await;
+        let answered = read_until(started + CONNECT_TIME, async { Ok::<u32, ConsoleError>(7) }).await;
+
+        assert!(
+            matches!(unanswered, Err(ConsoleError::TimedOut { after }) if after == CONNECT_TIME),
+            "got {unanswered:?}"
+        );
+        assert_eq!(started.elapsed(), CONNECT_TIME, "given up at the deadline, not later");
+        assert!(matches!(answered, Ok(7)), "got {answered:?}");
     }
 
     #[tokio::test]

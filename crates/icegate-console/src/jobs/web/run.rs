@@ -13,7 +13,8 @@ use maud::{Markup, html};
 
 use super::{
     ID_MAX_CHARS, LAST_ERROR_COLUMN, TRACE_COLUMN, build_job_url, build_page, build_run_url, build_task_anchor,
-    find_section, format_run_number, render_condition_badge, render_id, render_last_error, render_trace_link,
+    find_section, format_run_number, measure_read_budget, render_condition_badge, render_id, render_last_error,
+    render_trace_link,
 };
 use crate::catalog::web::{build_table_url, render_snapshot_link};
 use crate::jobs::{RunDetail, TaskWork, describe_task_work, measure_execution};
@@ -79,7 +80,10 @@ pub async fn show_run(
     let page = build_page(&state, spec.title.clone());
     let run_read = async {
         let section = find_section(&state)?;
-        let detail = section.reader.read_run(&service, &code, iteration, &state.shutdown).await?;
+        let detail = section
+            .reader
+            .read_run(&service, &code, iteration, measure_read_budget(&state), &state.shutdown)
+            .await?;
         Ok((section, detail))
     };
     let (section, run) = match run_read.await {
