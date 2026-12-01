@@ -32,14 +32,17 @@ use crate::{
 const PLAN_ROW_GROUPS_TO_BLOCKING_THREAD: usize = 64;
 const DEFAULT_PLAN_SEGMENT_READ_PARALLELISM: usize = 8;
 
-/// A segment returned by the object store listing, carrying both its identity
-/// and the file size reported by the listing (no extra HEAD request needed).
+/// A segment returned by the object store listing, carrying its identity, the
+/// file size and the write time reported by the listing (no extra HEAD request
+/// needed).
 #[derive(Debug, Clone)]
 pub struct ListedSegment {
     /// Parsed segment identity (topic + offset).
     pub id: SegmentId,
     /// File size in bytes, as reported by the object store listing.
     pub size: u64,
+    /// Time the object store last modified the segment, as reported by the listing.
+    pub last_modified: chrono::DateTime<chrono::Utc>,
 }
 
 /// Resolved segment file with its object store path and size.
@@ -234,7 +237,7 @@ impl ParquetQueueReader {
     /// listing reaches down to `start_offset`, nor that it holds every offset in
     /// between. A caller that needs the contiguous run — an empty listing or an
     /// unbroken one starting exactly at `start_offset` — must use
-    /// [`Self::list_segment_files`], which checks for the segments retention
+    /// [`Self::list_segment_run`], which checks for the segments retention
     /// cleanup deleted and reports them
     /// ([`QueueError::SegmentsGone`], [`QueueError::SegmentMissing`]). This
     /// method silently returns the shorter list instead.
@@ -314,7 +317,11 @@ impl ParquetQueueReader {
                     match SegmentId::from_relative_path(&relative_path_obj) {
                         Ok(id) => {
                             debug!("list_segments_from: parsed segment {:?}", id);
-                            Some(ListedSegment { id, size: meta.size })
+                            Some(ListedSegment {
+                                id,
+                                size: meta.size,
+                                last_modified: meta.last_modified,
+                            })
                         }
                         Err(e) => {
                             debug!(
@@ -336,11 +343,8 @@ impl ParquetQueueReader {
         Ok(segments)
     }
 
-    /// Lists segment files for a topic with their sizes, from `start_offset`
-    /// upwards and ordered by offset ascending.
-    ///
-    /// File sizes are obtained directly from the object store listing,
-    /// avoiding extra HEAD requests.
+    /// Lists the segments of a topic from `start_offset` upwards, ordered by
+    /// offset ascending, with the size and write time of each.
     ///
     /// The result is either EMPTY — the topic holds nothing at or above
     /// `start_offset`, which is a queue its consumer has caught up with — or it
@@ -353,25 +357,41 @@ impl ParquetQueueReader {
     /// Returns [`QueueError::SegmentsGone`] when the lowest surviving segment is
     /// above `start_offset`, [`QueueError::SegmentMissing`] when a segment
     /// inside the range is gone, or an error if the segment listing fails.
+    pub async fn list_segment_run(
+        &self,
+        topic: &Topic,
+        start_offset: u64,
+        cancel_token: &CancellationToken,
+    ) -> Result<Vec<ListedSegment>> {
+        let segments = self.list_segments(topic, start_offset, cancel_token).await?;
+        Self::verify_listing_continuity(topic, start_offset, &segments)?;
+        Ok(segments)
+    }
+
+    /// Lists segment files for a topic with their sizes, from `start_offset`
+    /// upwards and ordered by offset ascending.
+    ///
+    /// File sizes are obtained directly from the object store listing,
+    /// avoiding extra HEAD requests. The result obeys the contract of
+    /// [`Self::list_segment_run`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::list_segment_run`].
     pub async fn list_segment_files(
         &self,
         topic: &Topic,
         start_offset: u64,
         cancel_token: &CancellationToken,
     ) -> Result<Vec<SegmentFile>> {
-        let segments = self.list_segments(topic, start_offset, cancel_token).await?;
-        Self::verify_listing_continuity(topic, start_offset, &segments)?;
-        let files = segments
+        let run = self.list_segment_run(topic, start_offset, cancel_token).await?;
+        Ok(run
             .into_iter()
-            .map(|seg| {
-                let path = self.segment_path(&seg.id);
-                SegmentFile {
-                    path: path.to_string(),
-                    size: seg.size,
-                }
+            .map(|segment| SegmentFile {
+                path: self.segment_path(&segment.id).to_string(),
+                size: segment.size,
             })
-            .collect();
-        Ok(files)
+            .collect())
     }
 
     /// Whether a listing covers everything the caller asked for.
@@ -769,8 +789,10 @@ impl ParquetQueueReader {
         }
     }
 
-    /// Builds the full path for a segment, handling empty `base_path`.
-    fn segment_path(&self, segment_id: &SegmentId) -> Path {
+    /// Builds the full object store path of a segment, including `base_path`
+    /// when one is configured.
+    #[must_use]
+    pub fn segment_path(&self, segment_id: &SegmentId) -> Path {
         let relative = format!("{}/{:0>20}.parquet", segment_id.topic, segment_id.offset);
         if self.base_path.is_empty() {
             Path::from(relative)
@@ -877,6 +899,7 @@ mod tests {
             .map(|&offset| ListedSegment {
                 id: SegmentId::new(TOPIC, offset),
                 size: SEGMENT_SIZE,
+                last_modified: chrono::DateTime::UNIX_EPOCH,
             })
             .collect()
     }
@@ -947,5 +970,86 @@ mod tests {
                 (expected, actual) => panic!("{case}: expected {expected:?}, got {actual:?}"),
             }
         }
+    }
+
+    /// Reader over an in-memory store holding one `logs` segment per offset,
+    /// each with a payload whose length is its offset plus one so sizes differ.
+    async fn reader_with_segments(offsets: &[u64]) -> (ParquetQueueReader, Arc<dyn ObjectStore>) {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        for &offset in offsets {
+            let path = Path::from(format!("{TOPIC}/{offset:0>20}.parquet"));
+            let payload = vec![0_u8; usize::try_from(offset).unwrap() + 1];
+            store.put(&path, payload.into()).await.unwrap();
+        }
+        let reader = ParquetQueueReader::new("", Arc::clone(&store), 1).unwrap();
+        (reader, store)
+    }
+
+    #[tokio::test]
+    async fn list_segments_carries_last_modified() {
+        let (reader, store) = reader_with_segments(&[0, 1, 3]).await;
+
+        let listed = reader
+            .list_segments(&TOPIC.to_string(), 0, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(listed.len(), 3);
+        for segment in listed {
+            let head = store.head(&reader.segment_path(&segment.id)).await.unwrap();
+            assert_eq!(
+                segment.last_modified, head.last_modified,
+                "offset {}",
+                segment.id.offset
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_segment_run_returns_identities_from_start() {
+        let (reader, _store) = reader_with_segments(&[0, 1, 3]).await;
+        let topic = TOPIC.to_string();
+        let cancel_token = CancellationToken::new();
+
+        let broken = reader.list_segment_run(&topic, 0, &cancel_token).await;
+        assert!(
+            matches!(broken, Err(QueueError::SegmentMissing { missing_offset: 2, .. })),
+            "got {broken:?}"
+        );
+
+        let run = reader.list_segment_run(&topic, 3, &cancel_token).await.unwrap();
+        let observed: Vec<(u64, u64)> = run.iter().map(|segment| (segment.id.offset, segment.size)).collect();
+        assert_eq!(observed, vec![(3, 4)]);
+    }
+
+    #[tokio::test]
+    async fn list_segment_run_reports_gone_below_lowest() {
+        let (reader, _store) = reader_with_segments(&[5, 6]).await;
+
+        let result = reader.list_segment_run(&TOPIC.to_string(), 2, &CancellationToken::new()).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(QueueError::SegmentsGone {
+                    requested_offset: 2,
+                    lowest_offset: 5,
+                    ..
+                })
+            ),
+            "got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_segment_run_is_empty_above_newest() {
+        let (reader, _store) = reader_with_segments(&[5, 6]).await;
+
+        let run = reader
+            .list_segment_run(&TOPIC.to_string(), 7, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(run.is_empty());
     }
 }

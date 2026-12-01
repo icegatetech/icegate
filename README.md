@@ -135,6 +135,9 @@ Whose tenant a read serves is decided by the query `tenant` policy, the same sha
 #### Visualization
 - **Grafana**: `http://localhost:3000` - Dashboard and visualization (no login required)
 
+#### Console
+- **Console**: `http://localhost:8282` - read-only view of the catalog, WAL and shift
+
 #### Infrastructure
 - **RustFS Console**: `http://localhost:9001` - Object storage web interface (login: rustfsadmin/rustfsadmin)
 - **RustFS API**: `http://localhost:9000` - S3-compatible object storage API

@@ -1,6 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
+use icegate_common::next_offset_to_shift;
 use icegate_queue::{QueueReader, SegmentsPlan, Topic};
 use jobmanager::{Error, TaskCode, TaskContext, TaskDefinition, TaskRef};
 use tokio_util::sync::CancellationToken;
@@ -152,11 +153,7 @@ where
             Err(_) if cancel_token.is_cancelled() => return Ok(QueuePlan::Cancelled { start_offset: None }),
             Err(err) => return Err(Error::Other(format!("failed to read committed offset: {err}"))),
         };
-        // Mirror the query side (`extract_wal_offset` caller) exactly: a
-        // saturating step keeps the WAL/Iceberg boundary identical on both
-        // sides and avoids wrapping a near-`u64::MAX` offset back to 0, which
-        // would re-shift the whole queue.
-        let start_offset = committed_offset.map_or(0, |offset| offset.saturating_add(1));
+        let start_offset = next_offset_to_shift(committed_offset);
 
         info!("plan: topic '{}' starting from offset {}", self.topic, start_offset);
 

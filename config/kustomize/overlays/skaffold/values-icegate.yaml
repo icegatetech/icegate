@@ -86,6 +86,14 @@ query:
       cpu: "4"
       memory: 4Gi
 
+## Console component (read-only web UI)
+console:
+  enabled: true
+  tracing:
+    enabled: true
+    otlpEndpoint: http://otel-collector.observability.svc.cluster.local.:4317
+    sampleRatio: 1.0
+
 ## Ingest component
 ingest:
   enabled: true

@@ -206,6 +206,57 @@ services:
       retries: 5
       start_period: 15s
 
+  # Read-only web console over the catalog, the WAL and the shift state
+  # (`console run`). Serves http://localhost:8282.
+  console:
+    build:
+      context: ../..
+      dockerfile: config/docker/Dockerfile
+      args:
+        BINARY: console
+        PROFILE: ${PROFILE:-release}
+    command: ["/usr/local/bin/console", "run", "--config", "/etc/icegate/console.yaml"]
+    ports:
+      - "8282:8282"
+    volumes:
+      - ./console.yaml:/etc/icegate/console.yaml:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      AWS_ACCESS_KEY_ID: rustfsadmin
+      AWS_SECRET_ACCESS_KEY: rustfsadmin
+      AWS_REGION: us-east-1
+      RUST_LOG: "info,icegate_console=debug,icegate_common=debug,aws_sdk_s3=warn,aws_smithy_runtime=warn"
+      OTEL_SERVICE_NAME: icegate-console
+    # No healthcheck of its own: see the `console-probe` service.
+    develop:
+      watch:
+        - action: rebuild
+          path: ../../crates
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: 1
+    logging: *fluentd-logging
+
+  # A probe sidecar; see `catalog-probe` for what these are for.
+  console-probe:
+    image: busybox:1.38.0
+    network_mode: "service:console"
+    command: ["sleep", "infinity"]
+    init: true
+    depends_on:
+      console:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8282/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
   query:
     build:
       context: ../..

@@ -1,0 +1,158 @@
+@import "tailwindcss" source(none);
+/* Utilities come from the console's own markup only; Basecoat's class names are plain CSS. */
+@source "../src";
+@import "../bin/basecoat/package/dist/basecoat.css";
+
+@layer components {
+  /* Tailwind's reset makes a link look like the text around it, so a text link in a panel
+     is underlined to be found without hovering. Links that are a Basecoat component's own
+     (buttons, the breadcrumb, tabs) and the sidebar's keep the component's look. */
+  main a:not(.btn, .breadcrumb a, .tabs > nav > a) {
+    @apply underline decoration-muted-foreground underline-offset-[3px] hover:decoration-foreground;
+  }
+
+  /* A link's focus ring: Basecoat's comes from the browser default, one pixel wide. */
+  a:not(.btn):focus-visible {
+    @apply rounded-xs outline-2 outline-offset-2 outline-ring;
+  }
+
+  /* htmx sets `htmx-request` on the Refresh button while its request runs (see `render_panel`). */
+  .refresh-busy,
+  .htmx-request > .refresh-idle {
+    @apply hidden;
+  }
+
+  .htmx-request > .refresh-busy {
+    @apply inline;
+  }
+
+  .btn.htmx-request {
+    @apply cursor-progress;
+  }
+
+  /* A wide table whose first column names the row (`data-pin-first-column`) keeps that column
+     in view while the rest scrolls under it, so the cell is opaque and drawn with a divider. The
+     divider is a shadow: a collapsed table border would scroll away from the pinned cell. A
+     hovered row mixes Basecoat's row tint into that cell too, so the row still highlights as one. */
+  .table-container[data-pin-first-column] > .table :is(th, td):first-child {
+    @apply sticky left-0 z-10 bg-card;
+    box-shadow: inset -1px 0 0 var(--border);
+  }
+
+  .table-container[data-pin-first-column] > .table tbody tr:hover > td:first-child {
+    background-color: color-mix(in oklab, var(--muted) 50%, var(--card));
+  }
+
+  /* A table whose row describes one item (`data-stack-rows`) lays each row out as a block below
+     `sm`, cell under cell: several columns of facts do not fit a phone side by side, and a row
+     read top to bottom needs no sideways scroll. The table head is hidden at that width, so the
+     markup opens each cell with its column's label, shown below `sm` only. */
+  .table-container[data-stack-rows] > .table,
+  .table-container[data-stack-rows] > .table :is(tbody, tr, td) {
+    @apply max-sm:block;
+  }
+
+  .table-container[data-stack-rows] > .table thead {
+    @apply max-sm:hidden;
+  }
+
+  .table-container[data-stack-rows] > .table tr {
+    @apply max-sm:py-2;
+  }
+
+  .table-container[data-stack-rows] > .table td {
+    @apply max-sm:px-0 max-sm:py-1 max-sm:whitespace-normal;
+  }
+
+  /* A field list (`FIELD_LIST_CLASS`) sets each label beside its value from `sm` up. Below it a
+     label column as wide as the longest label (snapshot summary keys run past 20 characters)
+     leaves a phone too little room for the values, so each label sits above its value, muted so
+     the two still read as a pair. The label column's floor fits every fixed label the console
+     writes, so the values of two lists on one page start at the same line. */
+  .field-list {
+    @apply grid grid-cols-1 text-sm sm:grid-cols-[minmax(10rem,max-content)_1fr] sm:gap-x-6 sm:gap-y-1;
+  }
+
+  .field-list > dt {
+    @apply max-sm:text-muted-foreground max-sm:not-first:mt-2;
+  }
+
+  /* Basecoat's buttons have no copied state: after a copy, `copy.js` sets `data-copied` on the
+     copy button (`render_copy_button`) for a moment and its check icon stands in for its copy
+     icon. */
+  [data-copy] > svg:last-child,
+  [data-copy][data-copied] > svg:first-child {
+    @apply hidden;
+  }
+
+  [data-copy][data-copied] > svg:last-child {
+    @apply inline;
+  }
+
+  /* Digits of one width, so offsets, counts, sizes and times line up down a column. */
+  .table,
+  .field-list {
+    @apply tabular-nums;
+  }
+
+  /* The pipeline draws each shift as an arrow from the WAL topic to its table, the state badge
+     sitting on the line (`render_shift_arrow`). The line repeats the badge's severity so a
+     glance down the column finds the signal that needs attention: thin and grey when settled,
+     heavy while segments wait, red, broken and without a head on a fault, since nothing reaches
+     the table then. Colour is kept for faults alone. The line is two pseudo-elements, which
+     assistive technology skips; the badge says the same in words. Stacked rows below `sm` read
+     top to bottom, so the sideways line is dropped there. */
+  .shift-arrow {
+    --shift-line-width: 1px;
+    --shift-line-color: var(--muted-foreground);
+    @apply flex items-center gap-2;
+  }
+
+  .shift-arrow::before,
+  .shift-arrow::after {
+    content: "";
+    height: var(--shift-line-width);
+    background-color: var(--shift-line-color);
+    @apply min-w-6 flex-1 max-sm:hidden;
+  }
+
+  /* The line after the badge ends in the head: the element is as tall as the head, and the
+     clip path keeps a shaft of the line's width along its middle and a triangle at its end. */
+  .shift-arrow::after {
+    --shift-head-length: 0.5rem;
+    height: calc(var(--shift-line-width) + 0.5rem);
+    clip-path: polygon(
+      0 calc(50% - var(--shift-line-width) / 2),
+      calc(100% - var(--shift-head-length)) calc(50% - var(--shift-line-width) / 2),
+      calc(100% - var(--shift-head-length)) 0,
+      100% 50%,
+      calc(100% - var(--shift-head-length)) 100%,
+      calc(100% - var(--shift-head-length)) calc(50% + var(--shift-line-width) / 2),
+      0 calc(50% + var(--shift-line-width) / 2)
+    );
+  }
+
+  .shift-arrow[data-severity="waiting"] {
+    --shift-line-width: 3px;
+    --shift-line-color: var(--foreground);
+  }
+
+  .shift-arrow[data-severity="fault"] {
+    --shift-line-width: 2px;
+  }
+
+  .shift-arrow[data-severity="fault"]::before,
+  .shift-arrow[data-severity="fault"]::after {
+    height: var(--shift-line-width);
+    clip-path: none;
+    background: repeating-linear-gradient(to right, var(--destructive) 0 0.375rem, transparent 0.375rem 0.625rem);
+  }
+}
+
+/* Basecoat draws focus rings in `--ring` at half opacity: about 1.5:1 against the background,
+   under the 3:1 WCAG 1.4.11 asks of a focus indicator. In the text colour the same rings clear
+   it in both themes. */
+:root,
+.dark {
+  --ring: var(--foreground);
+}

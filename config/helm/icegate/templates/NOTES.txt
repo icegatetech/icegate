@@ -52,3 +52,12 @@ Long-running Parquet compaction (rewrites small data files into larger ones,
 scanning every {{ .Values.maintain.compaction.jobsmanager.scanIntervalSecs }}s). It has no API; follow its progress with:
   kubectl logs -n {{ .Release.Namespace }} -l app.kubernetes.io/component=maintain -f
 {{- end }}
+
+{{- if .Values.console.enabled }}
+
+=== Console ===
+
+Read-only web UI over the catalog, the WAL and the shift progress. It has no
+authentication, so reach it through a port-forward or your own proxy:
+  kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "icegate.componentName" (dict "context" . "component" "console") }} {{ .Values.console.http.port }}:{{ .Values.console.http.port }}
+{{- end }}

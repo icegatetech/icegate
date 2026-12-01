@@ -11,7 +11,7 @@ variable "BUILD_DATE" {
 }
 
 group "default" {
-  targets = ["query", "ingest", "maintain", "catalog"]
+  targets = ["query", "ingest", "maintain", "catalog", "console"]
 }
 
 target "_common" {
@@ -64,6 +64,17 @@ target "catalog" {
   args = {
     BINARY      = "catalog"
     DESCRIPTION = "Read-only Iceberg REST Catalog API for IceGate"
+    VERSION     = VERSION
+    REVISION    = REVISION
+    BUILD_DATE  = BUILD_DATE
+  }
+}
+
+target "console" {
+  inherits = ["_common"]
+  args = {
+    BINARY      = "console"
+    DESCRIPTION = "Read-only internal web console for IceGate"
     VERSION     = VERSION
     REVISION    = REVISION
     BUILD_DATE  = BUILD_DATE

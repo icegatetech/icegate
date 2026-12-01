@@ -15,3 +15,7 @@ config/kustomize/**/charts
 __pycache__/
 # Built by `make install-deps` for the Python chart checks in scripts/.
 .venv/
+
+# Console asset build output (see crates/icegate-console/scripts/build-assets.sh).
+crates/icegate-console/bin/
+crates/icegate-console/static/

@@ -142,7 +142,8 @@ crates/
 ├── icegate-queue/      # Queue service
 ├── icegate-query/      # Query APIs + CLI
 ├── icegate-ingest/     # OTLP receivers
-└── icegate-maintain/   # Maintenance operations + CLI
+├── icegate-maintain/   # Maintenance operations + CLI
+└── icegate-console/    # Read-only web console
 ```
 
 See `AGENTS.md` for detailed architecture documentation.

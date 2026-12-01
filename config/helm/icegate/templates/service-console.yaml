@@ -1,0 +1,25 @@
+{{- if .Values.console.enabled -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "icegate.componentName" (dict "context" . "component" "console") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "icegate.componentLabels" (dict "context" . "component" "console") | nindent 4 }}
+  {{- with .Values.console.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.console.service.type }}
+  selector:
+    {{- include "icegate.selectorLabels" (dict "context" . "component" "console") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.console.http.port }}
+      targetPort: http
+      protocol: TCP
+      {{- with include "icegate.appProtocol" (dict "service" .Values.console.service "port" "http") }}
+      {{ . }}
+      {{- end }}
+{{- end }}

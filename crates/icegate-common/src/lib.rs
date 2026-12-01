@@ -91,6 +91,37 @@ pub const METRICS_TOPIC: &str = "metrics";
 /// Topic name for operations in the WAL queue.
 pub const OPERATIONS_TOPIC: &str = "operations";
 
+/// A WAL topic paired with the Iceberg table the shift moves it into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalSignal {
+    /// WAL topic name.
+    pub topic: &'static str,
+    /// Iceberg table the topic shifts into.
+    pub table: &'static str,
+}
+
+/// Every WAL topic the shift moves into an Iceberg table, and that table.
+///
+/// Tables absent here (e.g. `events`) have no WAL topic.
+pub const WAL_SIGNALS: [WalSignal; 4] = [
+    WalSignal {
+        topic: LOGS_TOPIC,
+        table: LOGS_TABLE,
+    },
+    WalSignal {
+        topic: SPANS_TOPIC,
+        table: SPANS_TABLE,
+    },
+    WalSignal {
+        topic: METRICS_TOPIC,
+        table: METRICS_TABLE,
+    },
+    WalSignal {
+        topic: OPERATIONS_TOPIC,
+        table: OPERATIONS_TABLE,
+    },
+];
+
 /// Iceberg snapshot summary key for the last committed WAL queue offset.
 ///
 /// Written by the Shifter after each WAL-to-Iceberg commit and read by the
@@ -191,7 +222,7 @@ pub use tracing::{
     TracingConfig, TracingGuard, add_span_link, add_span_links, extract_current_trace_context, init_tracing,
     traceparent_to_context,
 };
-pub use wal_offset::resolve_committed_offset;
+pub use wal_offset::{next_offset_to_shift, resolve_committed_offset};
 
 #[cfg(test)]
 mod operations_const_tests {

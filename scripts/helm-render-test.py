@@ -132,6 +132,7 @@ APP_PROTOCOL_PORTS = (  # (component, values key, rendered port name, service te
     ("query", "metrics", "metrics", "templates/service-query.yaml"),
     ("maintain", "metrics", "metrics", "templates/service-maintain.yaml"),
     ("catalogServer", "http", "http", "templates/service-catalog.yaml"),
+    ("console", "http", "http", "templates/service-console.yaml"),
 )
 
 # The `--set` flags under which all four Services render every port of
@@ -147,6 +148,8 @@ SERVICE_PORT_ARGS = (
     "catalogServer.enabled=true",
     "--set",
     "catalog.backend=s3",
+    "--set",
+    "console.enabled=true",
     "--set",
     "query.flightSql.enabled=true",
     "--set",
@@ -167,6 +170,7 @@ IMAGE_DIGEST_KEYS = (
     ("migrate.image", "migrate", "migrate", "ghcr.io/icegatetech/icegate-maintain"),
     ("maintain.image", "maintain", "maintain", "ghcr.io/icegatetech/icegate-maintain"),
     ("catalogServer.image", "catalog", "catalog", "ghcr.io/icegatetech/icegate-catalog"),
+    ("console.image", "console", "console", "ghcr.io/icegatetech/icegate-console"),
     ("ingest.waitForDependencies.image", "ingest", "wait-for-deps", "busybox"),
     ("ingest.waitForDependencies.awsCliImage", "ingest", "wait-for-buckets", "amazon/aws-cli"),
     ("query.waitForDependencies.image", "query", "wait-for-deps", "busybox"),
@@ -441,6 +445,7 @@ def all_workloads_args() -> tuple[str, ...]:
         "maintain.tracing.otlpEndpoint=http://otel:4317",
         "catalogServer.enabled=true",
         "catalog.backend=s3",
+        "console.enabled=true",
         "storage.s3.endpoint=http://s3:9000",
     ]
     for component in ("ingest", "query", "migrate", "maintain"):

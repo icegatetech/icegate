@@ -1,7 +1,7 @@
 .PHONY: dev debug test check fmt fmt-fix clippy clippy-fix audit install install-deps ci bench down \
-       helm-lint helm-template helm-catalog-test helm-rest-uri-test helm-render-test catalog-rest-check catalog-rest-test catalog-rest-clippy \
+       helm-lint helm-template helm-catalog-test helm-console-test helm-rest-uri-test helm-render-test catalog-rest-check catalog-rest-test catalog-rest-clippy \
        envoy-config-test authproxy-test \
-       sanitize sanitize-address sanitize-leak sanitize-memory
+       sanitize sanitize-address sanitize-leak sanitize-memory console-assets
 
 # The chart checks in scripts/ are Python and need PyYAML. `install-deps` puts it
 # in a virtualenv here rather than in the interpreter, because a Homebrew or
@@ -69,6 +69,11 @@ catalog-rest-test:
 catalog-rest-clippy:
 	cargo clippy -p icegate-catalog-s3 --all-targets --features rest -- -D warnings
 
+# Builds the console's CSS and scripts into crates/icegate-console/static. Not part of `ci`:
+# it downloads pinned assets, and the image build does the same itself.
+console-assets:
+	crates/icegate-console/scripts/build-assets.sh
+
 audit:
 	cargo audit
 
@@ -91,7 +96,7 @@ helm-lint:
 helm-template:
 	helm template icegate config/helm/icegate > /dev/null
 
-ci: check fmt clippy test audit helm-lint helm-template helm-catalog-test helm-rest-uri-test helm-render-test helm-metadata-test catalog-rest-check catalog-rest-test catalog-rest-clippy
+ci: check fmt clippy test audit helm-lint helm-template helm-catalog-test helm-console-test helm-rest-uri-test helm-render-test helm-metadata-test catalog-rest-check catalog-rest-test catalog-rest-clippy
 
 # Every render the default one does not cover: the tenant policy, the OTLP bind
 # addresses, the Service ports and the NOTES an operator reads first. Each is a
@@ -158,6 +163,17 @@ helm-catalog-test:
 		echo "an explicit pathStyleAccess must reach the catalog server config"; \
 		exit 1; \
 	}
+
+# The console is off by default, so the default render never covers its
+# templates. Enabling it must produce a complete deployable unit.
+helm-console-test:
+	@rendered=$$(helm template icegate config/helm/icegate --set console.enabled=true) || exit 1; \
+	for resource in "kind: Deployment" "kind: Service" "kind: ConfigMap"; do \
+		printf '%s\n' "$$rendered" | grep -F -A 3 "$$resource" | grep -F "name: icegate-console" > /dev/null || { \
+			echo "console render is missing $$resource"; \
+			exit 1; \
+		}; \
+	done
 
 # A REST backend names an external catalog service this chart does not deploy.
 # Without a default there is nothing to inherit, so the render must fail loudly

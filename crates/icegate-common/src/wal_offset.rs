@@ -28,6 +28,20 @@ use crate::error::{CommonError, Result};
 /// unexpectedly deep but acyclic history.
 const MAX_SNAPSHOT_WALK: u32 = 1000;
 
+/// The WAL offset the shift reads next, given the offset the table records as committed.
+///
+/// `None` (a table never shifted to) starts at the first offset. The step saturates so a
+/// committed offset of `u64::MAX` cannot wrap back to 0 and re-shift the whole queue. This
+/// is the one resume rule: the query engine's WAL/Iceberg boundary and the Shifter's plan
+/// both use it, so the two sides cannot disagree.
+#[must_use]
+pub const fn next_offset_to_shift(committed_offset: Option<u64>) -> u64 {
+    match committed_offset {
+        Some(offset) => offset.saturating_add(1),
+        None => 0,
+    }
+}
+
 /// Resolve the WAL offset the table's current snapshot records as committed.
 ///
 /// Starts at the current snapshot and follows `parent_snapshot_id` links,
@@ -161,8 +175,20 @@ mod tests {
         TableMetadataBuilder, Type, UnboundPartitionSpec,
     };
 
-    use super::resolve_committed_offset;
+    use super::{next_offset_to_shift, resolve_committed_offset};
     use crate::WAL_OFFSET_PROPERTY;
+
+    #[test]
+    fn next_offset_to_shift_resumes_after_the_committed_offset() {
+        let cases = [(None, 0), (Some(0), 1), (Some(41), 42), (Some(u64::MAX), u64::MAX)];
+        for (committed_offset, expected) in cases {
+            assert_eq!(
+                next_offset_to_shift(committed_offset),
+                expected,
+                "committed {committed_offset:?}"
+            );
+        }
+    }
 
     const TEST_LOCATION: &str = "s3://bucket/test/location";
     const MAIN_BRANCH: &str = "main";

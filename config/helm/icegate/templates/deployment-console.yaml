@@ -1,0 +1,86 @@
+{{- if .Values.console.enabled -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "icegate.componentName" (dict "context" . "component" "console") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "icegate.componentLabels" (dict "context" . "component" "console") | nindent 4 }}
+spec:
+  replicas: {{ .Values.console.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "icegate.selectorLabels" (dict "context" . "component" "console") | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-console.yaml") . | sha256sum }}
+      labels:
+        {{- include "icegate.componentLabels" (dict "context" . "component" "console") | nindent 8 }}
+    spec:
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "icegate.serviceAccountName" . }}
+      securityContext:
+        {{- include "icegate.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: console
+          image: {{ include "icegate.image" (dict "image" .Values.console.image "tag" .Chart.AppVersion "key" "console.image") }}
+          imagePullPolicy: {{ .Values.console.image.pullPolicy }}
+          command:
+            - /usr/local/bin/entrypoint
+            - run
+            - --config
+            - /etc/icegate/console.yaml
+          securityContext:
+            {{- include "icegate.containerSecurityContext" . | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.console.http.port }}
+              protocol: TCP
+          env:
+            {{- include "icegate.awsEnv" . | nindent 12 }}
+            - name: RUST_LOG
+              value: {{ .Values.console.rustLog | quote }}
+            - name: OTEL_SERVICE_NAME
+              value: icegate-console
+            {{- with .Values.console.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.console.livenessProbe }}
+          livenessProbe:
+            {{- include "icegate.probe" (dict "probe" . "isTlsEnabled" false) | nindent 12 }}
+          {{- end }}
+          {{- with .Values.console.readinessProbe }}
+          readinessProbe:
+            {{- include "icegate.probe" (dict "probe" . "isTlsEnabled" false) | nindent 12 }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.console.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/icegate
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "icegate.componentName" (dict "context" . "component" "console") }}
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.console.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.console.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.console.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

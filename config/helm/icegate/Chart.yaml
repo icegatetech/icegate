@@ -61,6 +61,11 @@ annotations:
       platforms:
         - linux/amd64
         - linux/arm64
+    - name: console
+      image: ghcr.io/icegatetech/icegate-console:0.2.0
+      platforms:
+        - linux/amd64
+        - linux/arm64
   # A curated changelog for chart consumers, maintained by hand and covering only the
   # version being released. Deliberately not generated from git log: the GitHub release
   # notes already carry the full commit list, so this lists only what changes the
@@ -74,6 +79,8 @@ annotations:
       description: Maintain component running compaction, snapshot expiry, orphan-file GC and WAL cleanup
     - kind: added
       description: Optional read-only Iceberg REST catalog server, off by default
+    - kind: added
+      description: Optional read-only internal web console, off by default
     - kind: added
       description: Values schema, so chart values are browsable and validated on install
     - kind: added

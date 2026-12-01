@@ -90,6 +90,9 @@ jobs:
       - name: Template catalog server
         run: make helm-catalog-test
 
+      - name: Template console
+        run: make helm-console-test
+
       - name: Template REST backend guard
         run: make helm-rest-uri-test
 

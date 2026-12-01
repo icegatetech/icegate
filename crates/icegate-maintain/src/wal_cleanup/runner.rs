@@ -199,8 +199,33 @@ fn map_job_error<E: std::fmt::Display>(error: E) -> MaintainError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use icegate_common::WAL_SIGNALS;
+
     use super::enabled_wal_topics;
     use crate::wal_cleanup::config::WalCleanupConfig;
+
+    /// Cleanup jobs and `WAL_SIGNALS` are two lists of the same pairs; with every toggle on
+    /// they must match, so a new signal cannot be left without a cleanup job.
+    #[test]
+    fn wal_cleanup_covers_every_wal_signal() {
+        let config = WalCleanupConfig {
+            logs_enabled: true,
+            spans_enabled: true,
+            metrics_enabled: true,
+            operations_enabled: true,
+            ..WalCleanupConfig::default()
+        };
+
+        let specs = enabled_wal_topics(&config);
+
+        let from_specs: BTreeSet<(&str, &str)> = specs.iter().map(|spec| (spec.topic, spec.table)).collect();
+        let from_signals: BTreeSet<(&str, &str)> =
+            WAL_SIGNALS.iter().map(|signal| (signal.topic, signal.table)).collect();
+        assert_eq!(from_specs, from_signals);
+        assert_eq!(specs.len(), WAL_SIGNALS.len());
+    }
 
     /// The four WAL topics, and only those: `events` is a table without a WAL
     /// topic, so a fifth job here would clean a prefix that never exists.
