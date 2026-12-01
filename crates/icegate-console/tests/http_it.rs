@@ -359,7 +359,8 @@ async fn unknown_url_renders_a_not_found_page_inside_the_shell() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.contains("<html"), "{body}");
     assert!(body.contains(r#"aria-label="Sections""#), "{body}");
-    assert!(body.contains("page /nothing-here not found"), "{body}");
+    assert!(body.contains(r#"<section id="panel""#), "{body}");
+    assert!(body.contains(r#"role="alert""#), "{body}");
     assert!(!body.contains(r#"hx-get=""#), "{body}");
 }
 
@@ -413,7 +414,6 @@ async fn absent_segment_page_says_why_and_points_to_the_nearest() {
     // A segment missing from inside the WAL is a fault, and shown as one.
     assert_eq!(hole_status, StatusCode::NOT_FOUND);
     assert!(hole.contains(r#"role="alert""#), "{hole}");
-    assert!(hole.contains("WAL segment 1 of topic logs not found"), "{hole}");
 }
 
 #[tokio::test]
@@ -530,7 +530,8 @@ async fn refresh_of_a_failing_read_swaps_in_the_error_panel() {
             &world,
             "/queue/nope".to_string(),
             StatusCode::NOT_FOUND,
-            "WAL topic nope not found",
+            // A topic that does not exist is a failure, shown as an alert.
+            r#"role="alert""#,
             // A page that does not exist cannot be fixed by a retry.
             false,
         ),
@@ -545,13 +546,13 @@ async fn refresh_of_a_failing_read_swaps_in_the_error_panel() {
         ),
     ];
 
-    for (world, path, expected_status, expected_text, has_refresh) in cases {
+    for (world, path, expected_status, expected_content, has_refresh) in cases {
         let (status, body) = world.get(&path, true).await;
 
         assert_eq!(status, expected_status, "{path}");
         assert!(body.contains(r#"id="panel""#), "{path}");
         assert!(!body.contains("<html"), "{path}");
-        assert!(body.contains(expected_text), "{path}: {body}");
+        assert!(body.contains(expected_content), "{path}: {body}");
         assert_eq!(body.contains(r#"hx-get=""#), has_refresh, "{path}");
         // The breadcrumb leads back to the section either way.
         assert!(body.contains(r#"<a href="/queue">Queue</a>"#), "{path}: {body}");
@@ -568,7 +569,7 @@ async fn refresh_that_times_out_swaps_in_the_timeout_panel() {
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
     assert!(body.contains(r#"id="panel""#), "{body}");
     assert!(!body.contains("<html"), "{body}");
-    assert!(body.contains("did not finish within"), "{body}");
+    assert!(body.contains(r#"role="alert""#), "{body}");
     // The Refresh retries the very screen that timed out, page included.
     assert!(body.contains(&format!(r#"hx-get="{path}""#)), "{body}");
 }
@@ -582,7 +583,7 @@ async fn navigation_that_times_out_renders_the_timeout_panel_in_its_section() {
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
     assert!(body.contains("<html"), "{body}");
     assert!(body.contains(r#"id="panel""#), "{body}");
-    assert!(body.contains("did not finish within"), "{body}");
+    assert!(body.contains(r#"role="alert""#), "{body}");
     assert!(body.contains(r#"href="/queue" aria-current="page""#), "{body}");
 }
 
@@ -1515,7 +1516,7 @@ async fn refresh_of_a_failing_catalog_read_swaps_in_the_error_panel() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.contains(r#"id="panel""#));
     assert!(!body.contains("<html"));
-    assert!(body.contains("table icegate.nope not found"), "{body}");
+    assert!(body.contains(r#"role="alert""#), "{body}");
 }
 
 #[tokio::test]

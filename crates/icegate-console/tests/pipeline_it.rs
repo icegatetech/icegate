@@ -39,7 +39,10 @@ fn logs_signal() -> WalSignal {
 /// Readers over a fresh catalog fixture and an empty WAL.
 struct World {
     catalog: support::CatalogFixture,
+    /// Where fixtures write segments, around the readers' count of listings.
     store: Arc<InMemory>,
+    /// The store the readers read the WAL through, counting their listings.
+    listings: Arc<support::ListingCountingStore>,
     wal: WalReader,
     pipeline: PipelineReader,
 }
@@ -48,14 +51,18 @@ impl World {
     async fn start() -> Self {
         let catalog = support::build_catalog().await.expect("catalog fixture");
         let store = Arc::new(InMemory::new());
+        let listings = Arc::new(support::ListingCountingStore::new(
+            Arc::clone(&store) as Arc<dyn ObjectStore>
+        ));
+        let wal_store = Arc::clone(&listings) as Arc<dyn ObjectStore>;
         let queue_reader =
-            ParquetQueueReader::new("", Arc::clone(&store) as Arc<dyn ObjectStore>, READER_ROW_GROUP_SIZE)
-                .expect("queue reader");
-        let wal = WalReader::new(Arc::new(queue_reader), Arc::clone(&store) as Arc<dyn ObjectStore>);
+            ParquetQueueReader::new("", Arc::clone(&wal_store), READER_ROW_GROUP_SIZE).expect("queue reader");
+        let wal = WalReader::new(Arc::new(queue_reader), wal_store);
         let pipeline = PipelineReader::new(Arc::clone(&catalog.catalog), wal.clone());
         Self {
             catalog,
             store,
+            listings,
             wal,
             pipeline,
         }
@@ -258,9 +265,16 @@ async fn committed_offset_is_read_without_the_rest_of_the_signal() {
     let logs = committed_offset_of(world.pipeline.read_shift_record(logs_signal()).await);
     let spans = committed_offset_of(world.pipeline.read_shift_record(find_signal(SPANS_TABLE)).await);
     let operations = committed_offset_of(world.pipeline.read_shift_record(find_signal(OPERATIONS_TABLE)).await);
+    let listings_by_offset_reads = world.listings.count_listings();
+    let full = world.read_logs().await;
 
     assert_eq!(logs, Ok(Some(2)));
-    assert!(matches!(world.read_logs().await.shift, ShiftState::Gap { .. }));
+    assert_eq!(listings_by_offset_reads, 0, "the offset-only reads list no WAL");
+    assert!(matches!(full.shift, ShiftState::Gap { .. }));
+    assert!(
+        world.listings.count_listings() > listings_by_offset_reads,
+        "the full reading lists the pending run"
+    );
     assert_eq!(spans, Ok(None), "a table never shifted to has nothing committed");
     assert!(
         operations.is_err(),
