@@ -18,7 +18,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{TimeDelta, Utc};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use http_body_util::BodyExt;
 use icegate_common::job_payload::{CommitInput, SegmentToRead, ShiftInput, ShiftOutput};
 use icegate_common::jobs_storage::JobsStorageConfig;
@@ -253,6 +253,48 @@ async fn read_newest_run(storage: &JobsStorageConfig, job: &str) -> Option<JobRu
         .read_iteration(&code, newest_iteration, &cancel)
         .await
         .expect("the run reads")
+}
+
+/// Rewrites the one state object `store` keeps under `job_prefix` so that its tasks coded in
+/// `leading_codes` come first, in that order, ahead of the rest.
+///
+/// [`JobRun::tasks`] gives a run's tasks in the order its state object holds them, which no pool
+/// fixes; a case whose outcome must not hang on that order sets it here, and asserts the order it
+/// reads back. The cases' pools write JSON, the codec [`JobsStorageConfig::with_default_prefix`]
+/// picks.
+async fn reorder_stored_tasks(store: &JobStore, job_prefix: &str, leading_codes: &[&str]) {
+    let object_store = store.object_store();
+    let keys: Vec<StorePath> = object_store
+        .list(Some(&StorePath::from(job_prefix)))
+        .map_ok(|object| object.location)
+        .try_collect()
+        .await
+        .expect("the job's state objects list");
+    let [key] = keys.as_slice() else {
+        panic!("one state object under {job_prefix}, got {keys:?}");
+    };
+    let state_bytes = object_store
+        .get(key)
+        .await
+        .expect("the state object reads")
+        .bytes()
+        .await
+        .expect("the state object's body reads");
+    let mut state: serde_json::Value = serde_json::from_slice(&state_bytes).expect("the state object is JSON");
+    state["tasks"]
+        .as_array_mut()
+        .expect("the state holds its tasks")
+        .sort_by_key(|task| {
+            leading_codes
+                .iter()
+                .position(|code| task["code"] == *code)
+                .unwrap_or(leading_codes.len())
+        });
+    let reordered_state = serde_json::to_vec(&state).expect("the state serializes");
+    object_store
+        .put(key, reordered_state.into())
+        .await
+        .expect("the reordered state is written back");
 }
 
 /// Waits until the newest run of `job` under `storage` is one `is_ready` accepts, and returns it.
@@ -1349,15 +1391,16 @@ async fn culprit_without_trouble_is_the_slowest_started_task() {
     assert_eq!(culprit, Some("slow"));
 }
 
-/// How many tasks of [`culprit_among_one_trouble_is_the_task_started_first`] start after the
-/// first refusal: the more there are, the less a ranking by the run's own order of its tasks,
-/// which the store does not fix, could pick the first refusal by chance.
-const LATER_REFUSAL_COUNT: usize = 4;
+/// The refusals of [`culprit_among_one_trouble_is_the_task_started_first`] that start only once
+/// `first` has refused for good.
+const LATER_REFUSALS: [&str; 2] = ["later_0", "later_1"];
 
 #[tokio::test]
 async fn culprit_among_one_trouble_is_the_task_started_first() {
     // One worker runs `first` alone; `gate` survives its refusal and only then lets the later
-    // refusals start, so `first` started before every other task refused for good.
+    // refusals start, so `first` started before every other task refused for good. The stored run
+    // is rewritten to hold `first` between the later refusals: a tie settled by the run's order
+    // then picks a later refusal, from either end of the run.
     let store = JobStore::start().await;
     let storage = store.storage("maintain-state");
     let pool = start_pool(&storage, 1, Arc::new(NoopMetrics), |builder| {
@@ -1374,9 +1417,9 @@ async fn culprit_among_one_trouble_is_the_task_started_first() {
                 complete_at_once(),
             );
             job.depends_on(gate, &[first_refusal]);
-            for position in 0..LATER_REFUSAL_COUNT {
+            for code in LATER_REFUSALS {
                 let later_refusal = job.add_task(
-                    TaskDefinition::new(format!("later_{position}"), TASK_TIMEOUT).with_max_attempts(1),
+                    TaskDefinition::new(code, TASK_TIMEOUT).with_max_attempts(1),
                     refuse_every_time(),
                 );
                 job.depends_on(later_refusal, &[gate]);
@@ -1387,6 +1430,9 @@ async fn culprit_among_one_trouble_is_the_task_started_first() {
     .await;
     wait_for_job(&pool, "refusals").await;
     pool.shutdown().await.expect("pool stops");
+    let [refusal_before_first, refusal_after_first] = LATER_REFUSALS;
+    let refusals_in_stored_order = [refusal_before_first, "first", refusal_after_first];
+    reorder_stored_tasks(&store, "maintain-state/refusals", &refusals_in_stored_order).await;
     let run = read_newest_run(&storage, "refusals").await.expect("the run is stored");
     let read_at = Utc::now();
     let first_started_at = find_task(&run, "first").started_at().expect("first started");
@@ -1398,7 +1444,11 @@ async fn culprit_among_one_trouble_is_the_task_started_first() {
         .iter()
         .filter(|task| task.condition(read_at) == TaskCondition::FailedForGood)
         .collect();
-    assert_eq!(refusals.len(), LATER_REFUSAL_COUNT + 1, "every refusal is final");
+    let refusal_codes: Vec<&str> = refusals.iter().map(|task| task.code().as_str()).collect();
+    assert_eq!(
+        refusal_codes, refusals_in_stored_order,
+        "every refusal is final, held in the order the run was rewritten to"
+    );
     assert!(
         refusals
             .iter()
