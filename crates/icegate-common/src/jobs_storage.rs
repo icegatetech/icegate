@@ -98,8 +98,6 @@ impl fmt::Debug for JobsStorageConfig {
 ///
 /// The list of settings is written once, below, for both. What a struct does with an unknown key
 /// is fixed when serde derives its reader, so the lenient and the strict read need a struct each.
-/// One struct with a `#[serde(flatten)]` catch-all map could tell the unknown keys apart instead;
-/// read that way, a block fails the strict read's number-like-text and error-place tests below.
 macro_rules! declare_jobs_storage_fields {
     ($($setting:ident: $value:ty),+ $(,)?) => {
         /// The settings of a config block as written: any of them may be absent, and a key that
