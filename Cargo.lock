@@ -5784,8 +5784,8 @@ dependencies = [
 
 [[package]]
 name = "jobmanager"
-version = "0.1.0"
-source = "git+https://github.com/icegatetech/jobmanager?rev=24c0926d91d5ddd328a3b57e444f1fe688cf6c99#24c0926d91d5ddd328a3b57e444f1fe688cf6c99"
+version = "0.2.0"
+source = "git+https://github.com/icegatetech/jobmanager?rev=6eec50e88e056737024f824f6697a65ee5a6164d#6eec50e88e056737024f824f6697a65ee5a6164d"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -5804,6 +5804,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-opentelemetry",
  "uuid",
 ]
 
