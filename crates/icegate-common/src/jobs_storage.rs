@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::storage::REDACTED;
@@ -138,8 +139,33 @@ impl JobsStorageConfig {
         D: Deserializer<'de>,
     {
         let fields = JobsStorageFields::deserialize(deserializer)?;
+        Ok(Self::from_fields(fields, default_prefix))
+    }
+
+    /// Read a config block that must name its `prefix`, taking every other setting the block
+    /// omits from [`Self::with_default_prefix`].
+    ///
+    /// For a reader of another service's job state: it has no prefix of its own to fall back
+    /// to, and a guessed one would read the wrong service's state.
+    ///
+    /// # Errors
+    ///
+    /// Returns the deserializer's error when the block is not a map of the settings, or
+    /// when it has no `prefix`.
+    pub fn deserialize_requiring_prefix<'de, D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let fields = JobsStorageFields::deserialize(deserializer)?;
+        let prefix = fields.prefix.clone().ok_or_else(|| D::Error::missing_field("prefix"))?;
+        Ok(Self::from_fields(fields, &prefix))
+    }
+
+    /// Complete the settings a block wrote with the defaults, keeping job state under
+    /// `default_prefix` when the block names no prefix.
+    fn from_fields(fields: JobsStorageFields, default_prefix: &str) -> Self {
         let defaults = Self::with_default_prefix(default_prefix);
-        Ok(Self {
+        Self {
             endpoint: fields.endpoint,
             bucket: fields.bucket.unwrap_or(defaults.bucket),
             prefix: fields.prefix.unwrap_or(defaults.prefix),
@@ -148,7 +174,7 @@ impl JobsStorageConfig {
             request_timeout_secs: fields.request_timeout_secs.unwrap_or(defaults.request_timeout_secs),
             access_key_id: fields.access_key_id,
             secret_access_key: fields.secret_access_key,
-        })
+        }
     }
 
     /// Validate the values.
@@ -268,6 +294,26 @@ mod tests {
         assert_eq!(storage.request_timeout_secs, 5);
         assert_eq!(storage.job_state_codec, JobStateCodec::Json);
         assert_eq!(storage.endpoint, None);
+    }
+
+    /// A reader of another service's state has no prefix to fall back to.
+    #[test]
+    fn a_block_read_requiring_a_prefix_rejects_one_without() {
+        #[derive(Deserialize)]
+        struct Reader {
+            #[serde(deserialize_with = "JobsStorageConfig::deserialize_requiring_prefix")]
+            storage: JobsStorageConfig,
+        }
+
+        let error = serde_yaml::from_str::<Reader>("storage:\n  bucket: jobs\n")
+            .err()
+            .expect("a block without a prefix is rejected");
+        assert!(error.to_string().contains("prefix"), "got {error}");
+
+        let reader = serde_yaml::from_str::<Reader>("storage:\n  bucket: jobs\n  prefix: own\n")
+            .expect("a block with a prefix is read");
+        assert_eq!(reader.storage.prefix, "own");
+        assert_eq!(reader.storage.region, "us-east-1");
     }
 
     #[test]

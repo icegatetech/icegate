@@ -19,7 +19,7 @@ name = "console"
 path = "src/main.rs"
 
 [dependencies]
-icegate-common = { workspace = true }
+icegate-common = { workspace = true, features = ["jobs"] }
 icegate-queue = { workspace = true }
 
 # Read paths the console wraps in `ConsoleError`

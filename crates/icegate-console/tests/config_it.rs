@@ -77,3 +77,118 @@ fn config_rejects_empty_http_host() {
 
     assert!(matches!(error, ConsoleError::Config(_)), "got {error:?}");
 }
+
+const QUEUE_BODY: &str = "queue:\n  common:\n    base_path: s3://wal/queue\n";
+
+/// The five services the shipped stacks list, each under its own prefix in one bucket.
+const JOBS_BODY: &str = r"
+jobs:
+  trace_link_template: http://grafana/explore?trace={trace_id}
+  services:
+    - label: shift
+      storage: { endpoint: 'http://s3:9000', bucket: jobs, prefix: shifter }
+    - label: compaction
+      storage: { endpoint: 'http://s3:9000', bucket: jobs, prefix: compactor }
+    - label: GC
+      storage: { endpoint: 'http://s3:9000', bucket: jobs, prefix: gc }
+    - label: WAL cleanup
+      storage: { endpoint: 'http://s3:9000', bucket: jobs, prefix: wal_cleanup }
+    - label: pricing
+      storage: { endpoint: 'http://s3:9000', bucket: jobs, prefix: pricing }
+";
+
+fn load_with_jobs(jobs_body: &str) -> Result<ConsoleConfig, ConsoleError> {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = write_config(&dir, &format!("{VALID_BODY}{QUEUE_BODY}{jobs_body}"));
+    ConsoleConfig::from_file(&path)
+}
+
+fn expect_config_error(jobs_body: &str, needle: &str) {
+    let error = load_with_jobs(jobs_body).expect_err("the block is rejected");
+
+    assert!(
+        matches!(&error, ConsoleError::Config(message) if message.contains(needle)),
+        "want a config error naming {needle:?}, got {error:?}"
+    );
+}
+
+#[test]
+fn jobs_block_loads_with_every_service() {
+    let config = load_with_jobs(JOBS_BODY).expect("the jobs block loads");
+
+    let jobs = config.jobs.expect("the block is kept");
+    let services: Vec<_> = jobs
+        .services
+        .iter()
+        .map(|service| (service.label.as_str(), service.storage.prefix.as_str()))
+        .collect();
+    assert_eq!(
+        services,
+        [
+            ("shift", "shifter"),
+            ("compaction", "compactor"),
+            ("GC", "gc"),
+            ("WAL cleanup", "wal_cleanup"),
+            ("pricing", "pricing"),
+        ]
+    );
+    assert_eq!(
+        jobs.trace_link_template.as_deref(),
+        Some("http://grafana/explore?trace={trace_id}")
+    );
+}
+
+#[test]
+fn jobs_block_rejects_a_template_without_trace_id() {
+    let body = JOBS_BODY.replace("{trace_id}", "trace");
+
+    expect_config_error(&body, "trace_id");
+}
+
+#[test]
+fn jobs_block_rejects_duplicate_labels() {
+    let body = JOBS_BODY.replace("label: GC", "label: shift");
+
+    expect_config_error(&body, "shift");
+}
+
+#[test]
+fn jobs_block_rejects_empty_services() {
+    expect_config_error("jobs:\n  services: []\n", "jobs.services");
+}
+
+#[test]
+fn jobs_block_rejects_a_blank_label() {
+    let body = JOBS_BODY.replace("label: GC", "label: ' '");
+
+    expect_config_error(&body, "label");
+}
+
+/// The console reads other services' state, so a missing prefix must not fall back to a guess.
+#[test]
+fn jobs_block_rejects_a_service_without_a_prefix() {
+    let body = JOBS_BODY.replace(", prefix: gc", "");
+
+    expect_config_error(&body, "prefix");
+}
+
+#[test]
+fn jobs_block_names_the_service_whose_storage_is_invalid() {
+    let body = JOBS_BODY.replace("bucket: jobs, prefix: gc", "bucket: '', prefix: gc");
+
+    expect_config_error(&body, "jobs.services[2].storage.bucket");
+}
+
+#[test]
+fn jobs_block_rejects_unknown_fields() {
+    let body = format!("{JOBS_BODY}  extra: 1\n");
+
+    expect_config_error(&body, "extra");
+}
+
+#[test]
+fn console_runs_without_a_jobs_block() {
+    let config = load_with_jobs("").expect("a config without jobs loads");
+
+    assert!(config.jobs.is_none());
+}
