@@ -170,9 +170,10 @@ catalogServer:
 ## ---------------------------------------------------------------------------
 ## Console component
 ## ---------------------------------------------------------------------------
-## Read-only web UI over the catalog, the WAL and the shift progress. It never
-## writes to any of them, and it has no authentication: reach it through
-## `kubectl port-forward` or put it behind your own proxy.
+## Read-only web UI over the catalog, the WAL, the shift progress and the
+## services' jobs. It never writes to any of them, and it has no
+## authentication: reach it through `kubectl port-forward` or put it behind
+## your own proxy.
 console:
   enabled: false
   replicaCount: 1

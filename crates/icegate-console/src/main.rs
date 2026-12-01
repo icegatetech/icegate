@@ -1,6 +1,6 @@
 //! `IceGate` console binary
 //!
-//! Read-only web UI over the catalog, the WAL queue, and the shift status.
+//! Read-only web UI over the catalog, the WAL queue, the shift status, and the services' jobs.
 
 #![allow(clippy::print_stderr)]
 

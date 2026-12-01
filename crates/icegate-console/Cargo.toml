@@ -1,6 +1,6 @@
 [package]
 name = "icegate-console"
-description = "Read-only web console for the IceGate Iceberg catalog, WAL queue, and shift status"
+description = "Read-only web console for the IceGate Iceberg catalog, WAL queue, shift status, and the services' jobs"
 readme = "../../README.md"
 keywords = ["iceberg", "observability", "console"]
 categories = ["database"]

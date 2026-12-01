@@ -57,7 +57,8 @@ scanning every {{ .Values.maintain.compaction.jobsmanager.scanIntervalSecs }}s).
 
 === Console ===
 
-Read-only web UI over the catalog, the WAL and the shift progress. It has no
-authentication, so reach it through a port-forward or your own proxy:
+Read-only web UI over the catalog, the WAL, the shift progress and the
+services' jobs. It has no authentication, so reach it through a port-forward or
+your own proxy:
   kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "icegate.componentName" (dict "context" . "component" "console") }} {{ .Values.console.http.port }}:{{ .Values.console.http.port }}
 {{- end }}

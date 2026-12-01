@@ -1,5 +1,5 @@
 //! Read-only web console for `IceGate`: the Iceberg catalog down to Parquet footers, the WAL
-//! queue, and the shift status inferred from both.
+//! queue, the shift status inferred from both, and the services' jobs.
 
 /// Read access to the Iceberg catalog, down to a data file's Parquet footer.
 pub mod catalog;
