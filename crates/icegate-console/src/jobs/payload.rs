@@ -53,14 +53,17 @@ pub enum TaskWork {
 /// Describes what a task worked on from its stored input and output.
 ///
 /// Never fails: bytes that are not the payload the task's code promises become
-/// [`TaskWork::Raw`] as lossy UTF-8 text, so a non-empty payload of a code it knows is never
-/// hidden. Of a code it does not know only the input is shown: an output beside an empty input
-/// gives [`TaskWork::Nothing`].
+/// [`TaskWork::Raw`] as lossy UTF-8 text. A non-empty payload is not always shown: `Raw` holds
+/// one payload and leaves the other out, and of the decoded results only a shift task's reads the
+/// output.
 ///
 /// - An empty input and an empty output give [`TaskWork::Nothing`] for every code.
 /// - For a known code, an empty input with a non-empty output shows the output as `Raw`, and an
-///   input that does not decode shows the input as `Raw`.
-/// - A shift task whose input decoded but whose non-empty output did not shows the output as `Raw`.
+///   input that does not decode shows the input as `Raw`; the output beside it is not shown.
+/// - A shift task whose input decoded shows its segments, with the files of its output; a
+///   non-empty output that does not decode is shown as `Raw` instead, and the segments are not.
+/// - A commit or compaction task whose input decoded shows what the input names; the output is
+///   not looked at.
 /// - For a code this function does not know, a non-empty input is shown as `Raw` and an empty one
 ///   gives `Nothing`; the output is not looked at.
 #[must_use]
