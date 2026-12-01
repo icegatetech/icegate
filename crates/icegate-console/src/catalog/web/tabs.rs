@@ -36,7 +36,9 @@ use crate::web::panel::{FIELD_LIST_CLASS, PANEL_ID, SECTION_HEADING_CLASS, rende
 /// bar, so the panel's Refresh and the Back button follow the tab. Basecoat's `tabs.js` moves
 /// between tabs with the arrow keys by selecting and focusing the next one, so focus loads a tab
 /// too; the shown tab is marked `data-shown`, so focusing it, as Tab into the list does, loads
-/// nothing. Only the shown tab's panel has content: the others fill when their tab loads.
+/// nothing. A tab load syncs on the panel, as the panel's Refresh does (`render_panel`), and
+/// `replace`s any load in flight there, so the tab chosen last is the one shown. Only the shown
+/// tab's panel has content: the others fill when their tab loads.
 pub(super) fn render_tabs(current: Tab, table_url: &str, body: &Markup) -> Markup {
     html! {
         div class="tabs" {
@@ -51,7 +53,8 @@ pub(super) fn render_tabs(current: Tab, table_url: &str, body: &Markup) -> Marku
                     a role="tab" id={ "tab-" (tab.slug()) } href=(url) aria-controls={ "tab-panel-" (tab.slug()) }
                         aria-selected=(is_current) tabindex=(if is_current { "0" } else { "-1" }) data-shown[is_current]
                         hx-get=(url) hx-target={ "#" (PANEL_ID) } hx-swap="outerHTML" hx-push-url="true"
-                        hx-trigger="click, focus[!this.hasAttribute('data-shown')]" hx-sync="closest [role=tablist]:drop" {
+                        hx-trigger="click, focus[!this.hasAttribute('data-shown')]"
+                        hx-sync={ "#" (PANEL_ID) ":replace" } {
                         (tab.label())
                     }
                 }
@@ -550,6 +553,13 @@ mod tests {
             rendered
                 .matches(r##"hx-target="#panel" hx-swap="outerHTML" hx-push-url="true""##)
                 .count(),
+            Tab::ALL.len(),
+            "{rendered}"
+        );
+        // A tab shares the panel's sync point with Refresh and replaces whatever load the panel
+        // is waiting for, so the last tab chosen is the one shown.
+        assert_eq!(
+            rendered.matches(r##"hx-sync="#panel:replace""##).count(),
             Tab::ALL.len(),
             "{rendered}"
         );

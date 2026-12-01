@@ -106,13 +106,13 @@ pub struct PageSpec {
 /// which has no content. A Refresh that fails therefore replaces the panel with the failure,
 /// never leaves the old data standing.
 ///
-/// No history cache: going Back to a URL a table tab pushed re-requests it ([`respond`] answers
-/// that with the full page), so the console never shows stored data, as it never does. A cached
-/// copy would also be wrong: it is taken after Basecoat's `tabs.js` has already selected the
-/// clicked tab, and it carries the components' set-up marks, which stop Basecoat setting them up
-/// again.
-const HTMX_CONFIG: &str =
-    r#"{"responseHandling":[{"code":"204","swap":false},{"code":"...","swap":true}],"historyCacheSize":0}"#;
+/// No history cache, and a miss reloads: with nothing cached every Back is a miss, so going
+/// Back to a URL a table tab pushed is a full page load. The console never shows stored data,
+/// as it never does, and a read that fails there shows its error panel under its status, as
+/// any navigation does. A cached copy would also be wrong: it is taken after Basecoat's
+/// `tabs.js` has already selected the clicked tab, and it carries the components' set-up
+/// marks, which stop Basecoat setting them up again.
+const HTMX_CONFIG: &str = r#"{"responseHandling":[{"code":"204","swap":false},{"code":"...","swap":true}],"historyCacheSize":0,"refreshOnHistoryMiss":true}"#;
 
 /// The id of the sidebar, which the menu button opens below `md`.
 const SIDEBAR_ID: &str = "sidebar";
@@ -211,23 +211,14 @@ pub fn render_page(page: &PageSpec, panel: Markup) -> Markup {
 /// Builds the response for a screen: the panel alone for an htmx request, the full page
 /// otherwise.
 ///
-/// An htmx request that restores history (going Back to a URL a tab pushed, when htmx no longer
-/// has the page cached) gets the full page, as a navigation would. `Vary` names both headers so
-/// a shared cache never serves a fragment to a browser navigation, or the reverse.
+/// htmx never asks to restore history here: [`HTMX_CONFIG`] reloads the page instead, so every
+/// htmx request is for a panel. `Vary` names the header so a shared cache never serves a
+/// fragment to a browser navigation, or the reverse.
 #[must_use]
 pub fn respond(headers: &HeaderMap, status: StatusCode, page: &PageSpec, panel: Markup) -> Response {
-    let is_flag_set = |name: &str| headers.get(name).is_some_and(|value| value.as_bytes() == b"true");
-    let is_fragment = is_flag_set("hx-request") && !is_flag_set("hx-history-restore-request");
+    let is_fragment = headers.get("hx-request").is_some_and(|value| value.as_bytes() == b"true");
     let body = if is_fragment { panel } else { render_page(page, panel) };
-    (
-        status,
-        [(
-            header::VARY,
-            HeaderValue::from_static("HX-Request, HX-History-Restore-Request"),
-        )],
-        body,
-    )
-        .into_response()
+    (status, [(header::VARY, HeaderValue::from_static("HX-Request"))], body).into_response()
 }
 
 /// Builds the response for a screen whose read failed: `error`'s own status, with the failure
@@ -307,11 +298,11 @@ mod tests {
     }
 
     #[test]
-    fn page_configures_htmx_to_swap_error_responses() {
+    fn page_configures_htmx_to_swap_error_responses_and_reload_on_back() {
         let rendered = render_page(&page(), html! { "x" }).into_string();
 
         assert!(rendered.contains(
-            r#"<meta name="htmx-config" content='{"responseHandling":[{"code":"204","swap":false},{"code":"...","swap":true}],"historyCacheSize":0}'>"#
+            r#"<meta name="htmx-config" content='{"responseHandling":[{"code":"204","swap":false},{"code":"...","swap":true}],"historyCacheSize":0,"refreshOnHistoryMiss":true}'>"#
         ));
     }
 
@@ -423,20 +414,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_restore_gets_the_full_page() {
-        let mut restore = HeaderMap::new();
-        restore.insert(HeaderName::from_static("hx-request"), HeaderValue::from_static("true"));
-        restore.insert(
-            HeaderName::from_static("hx-history-restore-request"),
-            HeaderValue::from_static("true"),
-        );
-
-        let response = respond(&restore, StatusCode::OK, &page(), html! { section id="panel" {} });
-
-        assert!(body_text(response).await.contains("<html"));
-    }
-
-    #[tokio::test]
     async fn respond_returns_only_the_panel_to_htmx() {
         let mut htmx = HeaderMap::new();
         htmx.insert(HeaderName::from_static("hx-request"), HeaderValue::from_static("true"));
@@ -449,14 +426,8 @@ mod tests {
             html! { section id="panel" {} },
         );
 
-        assert_eq!(
-            fragment.headers()[header::VARY],
-            "HX-Request, HX-History-Restore-Request"
-        );
-        assert_eq!(
-            document.headers()[header::VARY],
-            "HX-Request, HX-History-Restore-Request"
-        );
+        assert_eq!(fragment.headers()[header::VARY], "HX-Request");
+        assert_eq!(document.headers()[header::VARY], "HX-Request");
         assert_eq!(document.status(), StatusCode::BAD_GATEWAY);
         let fragment = body_text(fragment).await;
         let document = body_text(document).await;

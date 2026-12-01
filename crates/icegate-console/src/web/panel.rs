@@ -81,9 +81,12 @@ pub struct PanelSpec {
 ///
 /// Refresh re-fetches `refresh_url` with `HX-Request: true` and swaps the whole panel
 /// (`outerHTML`), so the same handler serves both the page and the refresh. While the request
-/// runs the button reads "Refreshing…" (styled off htmx's `htmx-request` class) and further
-/// clicks are dropped. The button is not disabled: disabling it would drop its focus before
-/// the swap could hand focus to its successor.
+/// runs the button reads "Refreshing…" (styled off htmx's `htmx-request` class).
+///
+/// Every request that loads the panel, Refresh and a table tab alike, syncs on the panel
+/// itself, so two loads never race to swap it. Refresh `drop`s: a click while the panel loads
+/// is ignored. The button is not disabled: disabling it would drop its focus before the swap
+/// could hand focus to its successor.
 #[must_use]
 pub fn render_panel(spec: &PanelSpec, body: Markup) -> Markup {
     render_card(spec, spec.refresh_url.as_deref(), body)
@@ -125,7 +128,7 @@ fn render_card(spec: &PanelSpec, refresh_url: Option<&str>, body: Markup) -> Mar
                             // label reads as a disabled control.
                             button id=(REFRESH_BUTTON_ID) type="button" class="btn text-foreground" data-size="sm"
                                 data-variant="outline" hx-get=(url) hx-target={ "#" (PANEL_ID) }
-                                hx-swap="outerHTML" hx-sync="this:drop" {
+                                hx-swap="outerHTML" hx-sync={ "#" (PANEL_ID) ":drop" } {
                                 span class="refresh-idle" { "Refresh" }
                                 span class="refresh-busy" { "Refreshing…" }
                             }
@@ -187,10 +190,11 @@ mod tests {
         assert!(with.contains(r#"hx-swap="outerHTML""#));
         assert!(with.contains("read 09:05:07 UTC"));
         assert!(with.contains(r#"<h1 class="text-lg leading-normal font-semibold">Queue</h1>"#));
-        // A stable id lets htmx return keyboard focus to the new button after the swap, and a
-        // click while a refresh runs is dropped instead of queued.
+        // A stable id lets htmx return keyboard focus to the new button after the swap. The
+        // panel is the sync point Refresh shares with the table tabs: a click while the panel
+        // loads is dropped instead of queued.
         assert!(with.contains(r#"<button id="panel-refresh""#));
-        assert!(with.contains(r#"hx-sync="this:drop""#));
+        assert!(with.contains(r##"hx-sync="#panel:drop""##));
         assert!(!with.contains("disabled"));
         assert!(with.contains(r#"<span class="refresh-busy">Refreshing…</span>"#));
         assert!(!without.contains("hx-get"));
