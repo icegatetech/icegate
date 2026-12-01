@@ -35,6 +35,8 @@ services:
       - "9091"
   ingest:
     logging: !reset null
+  console:
+    logging: !reset null
   grafana:
     logging: !reset null
     # versions.spec.ts mounts a copy of the provisioning directory whose OpenSearch datasources
