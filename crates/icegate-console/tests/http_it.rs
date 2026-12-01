@@ -5,6 +5,7 @@
 
 mod support;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +16,7 @@ use icegate_common::{
     ICEGATE_NAMESPACE, LOGS_TABLE, LOGS_TOPIC, OPERATIONS_TABLE, SPANS_TABLE, WAL_OFFSET_PROPERTY, WAL_SIGNALS,
     icegate_table_ident,
 };
+use icegate_console::catalog::CatalogReader;
 use icegate_console::queue::read::WAL_LINK_CHECK_TIMEOUT;
 use icegate_console::server::{REQUEST_TIMEOUT, build_router};
 use icegate_console::web::format::format_count;
@@ -1183,6 +1185,99 @@ async fn snapshot_page_lists_every_data_file_marked_extracted() {
             "entry {entry_index}: {snapshot}"
         );
     }
+}
+
+/// Commits a full page of `logs` files, one partition each, then a single file, and returns
+/// the second snapshot: it lists the first commit's manifest, then its own.
+///
+/// Asserts that the manifest list counts every manifest's entries, so a data-file page can be
+/// located without reading a manifest, and that the first page holds the first manifest alone.
+async fn commit_a_page_of_files_then_one(world: &World) -> i64 {
+    let tenants: Vec<String> = (0..PAGE_SIZE).map(|tenant| format!("tenant-{tenant:03}")).collect();
+    let rows: Vec<(&str, usize)> = tenants.iter().map(|tenant| (tenant.as_str(), 1)).collect();
+    support::append_logs_rows(&world.catalog.catalog, &rows, HashMap::new())
+        .await
+        .expect("commit a page of files");
+    let snapshot_id = support::commit_logs_without_offset(&world.catalog.catalog)
+        .await
+        .expect("commit one file");
+    let reader = CatalogReader::new(Arc::clone(&world.catalog.catalog));
+    let table = reader.load_table(&icegate_table_ident(LOGS_TABLE)).await.expect("load logs");
+    let (_, manifest_list) = reader
+        .load_snapshot_manifests(&table, snapshot_id)
+        .await
+        .expect("manifest list");
+    let page_size = u32::try_from(PAGE_SIZE).expect("page size fits");
+    assert_eq!(
+        manifest_list
+            .entries()
+            .iter()
+            .map(|manifest| (
+                manifest.added_files_count,
+                manifest.existing_files_count,
+                manifest.deleted_files_count
+            ))
+            .collect::<Vec<_>>(),
+        [(Some(page_size), Some(0), Some(0)), (Some(1), Some(0), Some(0))]
+    );
+    snapshot_id
+}
+
+/// The snapshot page's data-file list, from its heading on.
+fn select_data_files(body: &str) -> &str {
+    body.split_once(r#"id="data-files""#).expect("the data-file list stands").1
+}
+
+#[tokio::test]
+async fn snapshot_page_reads_only_the_manifests_its_data_file_page_reaches() {
+    let world = World::start().await;
+    let snapshot_id = commit_a_page_of_files_then_one(&world).await;
+    // A read of the second manifest would now fail, so a page that reads it shows why.
+    support::delete_logs_manifest(&world.catalog.catalog, snapshot_id, 1)
+        .await
+        .expect("delete the second manifest");
+    let snapshot_url = format!("{}/snapshots/{snapshot_id}", logs_url());
+
+    let (first_status, first) = world.get(&snapshot_url, false).await;
+    let (second_status, second) = world.get(&format!("{snapshot_url}?page=2"), false).await;
+
+    assert_eq!(first_status, StatusCode::OK, "{first}");
+    let first_files = select_data_files(&first);
+    assert!(!first_files.contains(r#"role="alert""#), "{first_files}");
+    assert!(
+        first_files.contains(&format!(
+            "Entries gathered from every manifest above: {}.",
+            PAGE_SIZE + 1
+        )),
+        "{first_files}"
+    );
+    assert_eq!(
+        first_files
+            .matches(&format!(r#"<td><a href="{snapshot_url}/manifests/0">0</a></td>"#))
+            .count(),
+        PAGE_SIZE,
+        "{first_files}"
+    );
+    assert_eq!(second_status, StatusCode::OK, "{second}");
+    assert!(select_data_files(&second).contains(r#"role="alert""#), "{second}");
+}
+
+#[tokio::test]
+async fn snapshot_page_refuses_a_manifest_that_holds_other_than_its_listed_count() {
+    let world = World::start().await;
+    let snapshot_id = commit_a_page_of_files_then_one(&world).await;
+    // The first manifest's path now holds the second's single entry, while the list still
+    // counts a full page there.
+    support::copy_logs_manifest(&world.catalog.catalog, snapshot_id, 1, 0)
+        .await
+        .expect("overwrite the first manifest");
+
+    let (status, body) = world.get(&format!("{}/snapshots/{snapshot_id}", logs_url()), false).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let data_files = select_data_files(&body);
+    assert!(data_files.contains(r#"role="alert""#), "{data_files}");
+    assert!(!data_files.contains("<tbody>"), "{data_files}");
 }
 
 #[tokio::test]

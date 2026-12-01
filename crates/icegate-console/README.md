@@ -28,7 +28,7 @@ The console is an operator tool for one deployment.
 | Catalog | `/catalog` | Every namespace's tables. A table whose metadata cannot be read shows the reason in its own row, and the other tables still render. A failure to list the namespaces or their tables leaves no complete list, so the whole panel shows that error instead. |
 | Namespace | `/catalog/{namespace}` | The namespace's properties and its tables, listed as the catalog lists them. |
 | Table | `/catalog/{namespace}/{table}` | Tabs: Overview, Schema, Partitioning, Sort order, Properties, Snapshots, Metadata log. Overview leads with the current snapshot, the WAL topic that feeds the table and its last shift commit, and the records, data files and size the current snapshot's summary records; the metadata file's identity follows. Only Snapshots paginates. |
-| Snapshot | `.../snapshots/{snapshot_id}` | The snapshot's summary (for a shift commit, the run of WAL segments it moved), its manifest list with each manifest's per-partition-field bounds, then every entry of every manifest as one paginated list, marked `extracted`: the console gathers it by reading each manifest, it is not a field of the snapshot. |
+| Snapshot | `.../snapshots/{snapshot_id}` | The snapshot's summary (for a shift commit, the run of WAL segments it moved), its manifest list with each manifest's per-partition-field bounds, then every entry of every manifest as one paginated list, marked `extracted`: the console gathers it from the manifests, it is not a field of the snapshot. |
 | Metadata log entry | `.../metadata-log/{index}` | What an earlier metadata file of the table, entry `index` of its metadata log, held, compared with the table as it is now. |
 | Manifest | `.../manifests/{manifest_index}` | The manifest's entries, paginated. |
 | Data file | `.../entries/{entry_index}` | One data file as the manifest records it, then its Parquet footer; when the file is gone or its footer unreadable, the record still shows and the footer's section says why. How the footer shows column statistics, including a bound the file does not record as exact, is documented on `render_statistic` in [`src/parquet_footer/view.rs`](src/parquet_footer/view.rs). |
@@ -101,7 +101,14 @@ Every request reads storage; the costs differ by screen.
   WAL this is a full listing on each load and each Refresh. Use the overview when you only need to
   know whether the shift is keeping up. The page size is in
   [`src/web/pagination.rs`](src/web/pagination.rs).
+- **Snapshot** reads its manifest list and, for the page of its data-file list asked for, only
+  the manifests that page reaches, located by the entry counts the list records. A list that
+  leaves a count out, as a v1 one may, has every manifest read.
 - **Segment and data file** read one object's footer.
+- The snapshot page and the Snapshots tab also check the WAL, but only to decide which offsets
+  link to their segments. Those checks are bounded by `WAL_LINK_CHECK_TIMEOUT` in
+  [`src/queue/read.rs`](src/queue/read.rs); one that runs out leaves the offsets unlinked rather
+  than holding the page.
 - **Catalog** loads every table's metadata, so its cost grows with the number of tables.
 
 ## Assets

@@ -118,13 +118,16 @@ const MANIFEST_READ_CONCURRENCY: usize = 8;
 ///
 /// [`ConsoleError::Catalog`] when a manifest cannot be read; the manifests read before it are
 /// dropped, as a list missing one manifest's files would look complete.
-pub async fn load_manifests(table: &Table, manifest_files: &[ManifestFile]) -> Result<Vec<Manifest>, ConsoleError> {
+pub async fn load_manifests<'a>(
+    table: &Table,
+    manifest_files: impl IntoIterator<Item = &'a ManifestFile>,
+) -> Result<Vec<Manifest>, ConsoleError> {
     let file_io = table.file_io();
     // The reads are built up front and run as the stream polls them; a closure inside the stream
     // would leave its future's lifetime for the compiler to prove general enough for an axum
     // handler, which it cannot.
     let reads: Vec<_> = manifest_files
-        .iter()
+        .into_iter()
         .map(|manifest_file| manifest_file.load_manifest(file_io))
         .collect();
     Ok(futures::stream::iter(reads)

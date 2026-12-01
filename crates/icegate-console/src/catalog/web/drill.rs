@@ -7,12 +7,12 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use chrono::Utc;
-use iceberg::TableIdent;
 use iceberg::spec::{
     DataContentType, Datum, FieldSummary, Manifest, ManifestContentType, ManifestEntryRef, ManifestFile,
     ManifestStatus, PartitionSpec, SnapshotRef, Struct, StructType, TableMetadata, Type,
 };
 use iceberg::table::Table;
+use iceberg::{ErrorKind, TableIdent};
 use icegate_common::WAL_OFFSET_PROPERTY;
 use maud::{Markup, html};
 
@@ -35,7 +35,7 @@ use crate::web::format::{
     ABSENT_VALUE, OptionalValue, format_bytes, format_count, format_hex, format_offset, format_signed_bytes,
     format_timestamp, render_copy_button, render_file_link, render_long_value, render_raw_badge,
 };
-use crate::web::pagination::{PageQuery, paginate, render_pager, render_pager_to_anchor};
+use crate::web::pagination::{PageQuery, Pager, paginate, render_pager, render_pager_to_anchor};
 use crate::web::panel::{
     Ancestor, FIELD_LIST_CLASS, PanelSpec, SECTION_HEADING_CLASS, render_alert, render_empty, render_panel,
 };
@@ -64,22 +64,21 @@ pub async fn show_snapshot(
         let table = state.catalog.load_table(&ident).await?;
         let (snapshot, manifest_list) = state.catalog.load_snapshot_manifests(&table, snapshot_id).await?;
         // The WAL checks and the manifest reads are independent, so they run concurrently.
-        let (wal, manifests) = futures::join!(
+        let (wal, data_file_page) = futures::join!(
             read_snapshot_wal(&state.wal, &ident, table.metadata(), &snapshot),
-            load_manifests(&table, manifest_list.entries())
+            load_data_file_page(&table, manifest_list.entries(), query.page)
         );
         let snapshot_url = build_snapshot_url(&table_url, snapshot_id);
         let data_files = DataFileListing {
             table_metadata: table.metadata(),
             table_url: &table_url,
             snapshot_url: &snapshot_url,
-            requested_page: query.page,
         };
         Ok::<_, ConsoleError>(html! {
             (render_snapshot_summary(&snapshot, table.metadata(), &table_url, wal.as_ref()))
             h2 class=(SECTION_HEADING_CLASS) { "Manifests" }
             (render_manifest_list(manifest_list.entries(), &table, &table_url, &snapshot_url))
-            (render_extracted_data_files(&manifests, &data_files))
+            (render_extracted_data_files(&data_file_page, &data_files))
         })
     }
     .await;
@@ -778,7 +777,7 @@ fn render_entry_cells(index: usize, entry: &ManifestEntryRef, context: &EntryRow
 /// The fragment id of the snapshot page's data-file list, where its pager's links land.
 const DATA_FILES_ANCHOR: &str = "data-files";
 
-/// What the snapshot page's data-file list is rendered with besides the manifests.
+/// What the snapshot page's data-file list is rendered with besides its page of entries.
 struct DataFileListing<'a> {
     /// The table's metadata, which says whether an entry's snapshot can still be linked.
     table_metadata: &'a TableMetadata,
@@ -786,24 +785,134 @@ struct DataFileListing<'a> {
     table_url: &'a str,
     /// The snapshot's page URL, which each manifest's page URL and the pager extend.
     snapshot_url: &'a str,
-    /// The page of the list the request asked for.
-    requested_page: Option<usize>,
 }
 
-/// Renders every entry of every manifest of a snapshot as one list, manifest by manifest and each
-/// in its own order, paginated, under a heading marked `extracted`.
+/// One page of the snapshot's data-file list: where it sits in the list, and the manifests it
+/// reaches.
+struct DataFilePage {
+    /// The page's position among the list's pages.
+    pager: Pager,
+    /// Entries across every manifest of the snapshot.
+    total_entries: usize,
+    /// Each manifest the page reaches, in list order: its index in the manifest list, the range
+    /// of its own entries on the page, and the manifest as read.
+    sections: Vec<(usize, Range<usize>, Manifest)>,
+}
+
+/// Each manifest's entry count as `manifest_files`, a manifest list, records it: its added,
+/// existing and deleted files. `None` when any manifest leaves a count out, which the spec
+/// allows of a v1 manifest list.
+fn count_listed_entries(manifest_files: &[ManifestFile]) -> Option<Vec<usize>> {
+    manifest_files
+        .iter()
+        .map(|manifest| {
+            let files = u64::from(manifest.added_files_count?)
+                + u64::from(manifest.existing_files_count?)
+                + u64::from(manifest.deleted_files_count?);
+            usize::try_from(files).ok()
+        })
+        .collect()
+}
+
+/// Where page `requested_page` falls in a list of manifests holding `entry_counts` entries each:
+/// the page's position, the list's total, and the manifests the page reaches with their ranges,
+/// as [`locate_page_entries`] gives them.
+fn locate_data_file_page(
+    entry_counts: &[usize],
+    requested_page: Option<usize>,
+) -> (Pager, usize, Vec<(usize, Range<usize>)>) {
+    let total_entries = entry_counts.iter().sum();
+    let (pager, range) = paginate(total_entries, requested_page);
+    (
+        pager,
+        total_entries,
+        locate_page_entries(entry_counts.iter().copied(), range),
+    )
+}
+
+/// The `manifests` that `located`, ascending by index as [`locate_page_entries`] gives it,
+/// names, each with its index and the range of its entries on the page.
+fn select_located_manifests<M>(
+    manifests: impl IntoIterator<Item = M>,
+    located: Vec<(usize, Range<usize>)>,
+) -> Vec<(usize, Range<usize>, M)> {
+    // Both run in list order, so each located manifest is met in turn.
+    let mut located = located.into_iter().peekable();
+    manifests
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, manifest)| {
+            located
+                .next_if(|(located_index, _)| *located_index == index)
+                .map(|(_, range)| (index, range, manifest))
+        })
+        .collect()
+}
+
+/// Read page `requested_page` of the entries of `manifest_files`, taken in list order.
 ///
-/// The snapshot stores no such list: the console gathered it from the `manifests` it read, so
-/// the mark keeps it from being taken for a field of the snapshot. When a manifest could not be
-/// read the list is replaced by why, and the rest of the page stands.
-fn render_extracted_data_files(
-    manifests: &Result<Vec<Manifest>, ConsoleError>,
-    listing: &DataFileListing<'_>,
-) -> Markup {
-    let list = manifests
+/// When the list counts every manifest's entries, the page is located from those counts and
+/// only the manifests it reaches are read, so a page costs its own manifests, not the
+/// snapshot's. When any count is absent, every manifest is read to count its entries.
+///
+/// # Errors
+///
+/// [`ConsoleError::Catalog`] when a manifest the page needs cannot be read, or holds another
+/// number of entries than the list counts for it: a page located by a wrong count would show
+/// the wrong entries.
+async fn load_data_file_page(
+    table: &Table,
+    manifest_files: &[ManifestFile],
+    requested_page: Option<usize>,
+) -> Result<DataFilePage, ConsoleError> {
+    let Some(entry_counts) = count_listed_entries(manifest_files) else {
+        let manifests = load_manifests(table, manifest_files).await?;
+        let entry_counts: Vec<usize> = manifests.iter().map(|manifest| manifest.entries().len()).collect();
+        let (pager, total_entries, located) = locate_data_file_page(&entry_counts, requested_page);
+        return Ok(DataFilePage {
+            pager,
+            total_entries,
+            sections: select_located_manifests(manifests, located),
+        });
+    };
+    let (pager, total_entries, located) = locate_data_file_page(&entry_counts, requested_page);
+    let manifests = load_manifests(table, located.iter().map(|(index, _)| &manifest_files[*index])).await?;
+    let sections = located
+        .into_iter()
+        .zip(manifests)
+        .map(|((index, range), manifest)| {
+            let listed = entry_counts[index];
+            if manifest.entries().len() == listed {
+                Ok((index, range, manifest))
+            } else {
+                Err(ConsoleError::Catalog(iceberg::Error::new(
+                    ErrorKind::DataInvalid,
+                    format!(
+                        "manifest {index} holds {} entries, the manifest list counts {listed}",
+                        manifest.entries().len()
+                    ),
+                )))
+            }
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(DataFilePage {
+        pager,
+        total_entries,
+        sections,
+    })
+}
+
+/// Renders the snapshot's data-file list, one page of every entry of every manifest, manifest
+/// by manifest and each in its own order, under a heading marked `extracted`.
+///
+/// The snapshot stores no such list: the console gathers it from the manifests, so the mark
+/// keeps it from being taken for a field of the snapshot. When a manifest the page needs could
+/// not be read the list is replaced by why, and the rest of the page stands.
+fn render_extracted_data_files(page: &Result<DataFilePage, ConsoleError>, listing: &DataFileListing<'_>) -> Markup {
+    let list = page
         .as_ref()
         .map_err(ToString::to_string)
-        .and_then(|manifests| render_data_file_list(manifests, listing).map_err(|error| error.to_string()));
+        .and_then(|page| render_data_file_list(page, listing).map_err(|error| error.to_string()));
     html! {
         h2 class=(SECTION_HEADING_CLASS) id=(DATA_FILES_ANCHOR) {
             "Data files "
@@ -818,28 +927,24 @@ fn render_extracted_data_files(
     }
 }
 
-/// Renders the requested page of the entries of `manifests`, each row led by its manifest.
+/// Renders `page` of the snapshot's data-file list, each row led by its manifest.
 ///
 /// # Errors
 ///
 /// [`iceberg::Error`] when a manifest on the page names a partition spec its own schema cannot
 /// type, as the manifest's page reports it.
-fn render_data_file_list(manifests: &[Manifest], listing: &DataFileListing<'_>) -> Result<Markup, iceberg::Error> {
-    let total_entries = manifests.iter().map(|manifest| manifest.entries().len()).sum();
-    let (pager, range) = paginate(total_entries, listing.requested_page);
-    let mut sections = Vec::new();
-    for (manifest_index, entry_range) in
-        locate_page_entries(manifests.iter().map(|manifest| manifest.entries().len()), range)
-    {
-        let metadata = manifests[manifest_index].metadata();
+fn render_data_file_list(page: &DataFilePage, listing: &DataFileListing<'_>) -> Result<Markup, iceberg::Error> {
+    let mut sections = Vec::with_capacity(page.sections.len());
+    for (manifest_index, entry_range, manifest) in &page.sections {
+        let metadata = manifest.metadata();
         let partition_type = metadata.partition_spec().partition_type(metadata.schema())?;
-        sections.push((manifest_index, entry_range, partition_type));
+        sections.push((*manifest_index, entry_range, manifest, partition_type));
     }
     Ok(html! {
         p class="mb-2 text-sm text-muted-foreground" {
-            "Entries gathered from every manifest above: " (format_count(total_entries as u64)) "."
+            "Entries gathered from every manifest above: " (format_count(page.total_entries as u64)) "."
         }
-        @if total_entries == 0 {
+        @if page.total_entries == 0 {
             (render_empty("no entries"))
         } @else {
             div class="table-container" data-pin-first-column {
@@ -848,8 +953,7 @@ fn render_data_file_list(manifests: &[Manifest], listing: &DataFileListing<'_>) 
                         tr { th { "Manifest" } (render_entry_headings()) }
                     }
                     tbody {
-                        @for (manifest_index, entry_range, partition_type) in &sections {
-                            @let manifest = &manifests[*manifest_index];
+                        @for (manifest_index, entry_range, manifest, partition_type) in &sections {
                             @let manifest_url = build_manifest_url(listing.snapshot_url, *manifest_index);
                             @let context = EntryRowContext {
                                 table_metadata: listing.table_metadata,
@@ -858,7 +962,7 @@ fn render_data_file_list(manifests: &[Manifest], listing: &DataFileListing<'_>) 
                                 partition_type,
                                 manifest_url: &manifest_url,
                             };
-                            @for index in entry_range.clone() {
+                            @for index in (*entry_range).clone() {
                                 tr {
                                     td { a href=(manifest_url) { (manifest_index) } }
                                     (render_entry_cells(index, &manifest.entries()[index], &context))
@@ -868,7 +972,7 @@ fn render_data_file_list(manifests: &[Manifest], listing: &DataFileListing<'_>) 
                     }
                 }
             }
-            (render_pager_to_anchor(&pager, listing.snapshot_url, DATA_FILES_ANCHOR))
+            (render_pager_to_anchor(&page.pager, listing.snapshot_url, DATA_FILES_ANCHOR))
         }
     })
 }
@@ -1072,6 +1176,62 @@ mod tests {
         let located = locate_page_entries([3, 0, 4].into_iter(), 2..6);
 
         assert_eq!(located, vec![(0, 2..3), (2, 0..3)]);
+    }
+
+    fn build_manifest_file(counts: (Option<u32>, Option<u32>, Option<u32>)) -> ManifestFile {
+        let (added_files_count, existing_files_count, deleted_files_count) = counts;
+        ManifestFile {
+            manifest_path: "s3://warehouse/logs/metadata/m0.avro".to_string(),
+            manifest_length: 0,
+            partition_spec_id: 0,
+            content: ManifestContentType::Data,
+            sequence_number: 1,
+            min_sequence_number: 1,
+            added_snapshot_id: 1,
+            added_files_count,
+            existing_files_count,
+            deleted_files_count,
+            added_rows_count: None,
+            existing_rows_count: None,
+            deleted_rows_count: None,
+            partitions: None,
+            key_metadata: None,
+            first_row_id: None,
+        }
+    }
+
+    #[test]
+    fn listed_entries_count_every_status_of_file() {
+        let manifests = [
+            build_manifest_file((Some(3), Some(4), Some(5))),
+            build_manifest_file((Some(0), Some(0), Some(0))),
+        ];
+
+        assert_eq!(count_listed_entries(&manifests), Some(vec![12, 0]));
+    }
+
+    #[test]
+    fn listed_entries_are_not_counted_when_any_count_is_absent() {
+        // Each count left out on its own: any one of them leaves the list uncounted.
+        for counts in [
+            (None, Some(0), Some(0)),
+            (Some(0), None, Some(0)),
+            (Some(0), Some(0), None),
+        ] {
+            let manifests = [
+                build_manifest_file((Some(1), Some(1), Some(1))),
+                build_manifest_file(counts),
+            ];
+
+            assert_eq!(count_listed_entries(&manifests), None, "{counts:?}");
+        }
+    }
+
+    #[test]
+    fn located_manifests_are_kept_with_their_ranges_and_the_rest_dropped() {
+        let selected = select_located_manifests(["a", "b", "c", "d"], vec![(1, 2..3), (3, 0..4)]);
+
+        assert_eq!(selected, vec![(1, 2..3, "b"), (3, 0..4, "d")]);
     }
 
     #[test]

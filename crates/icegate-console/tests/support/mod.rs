@@ -281,6 +281,60 @@ pub async fn delete_logs_data_file(
     Ok(path)
 }
 
+/// Deletes the file of manifest `manifest_index` of the `logs` snapshot `snapshot_id` names,
+/// leaving the manifest list's record of it in place; returns the deleted path.
+///
+/// # Errors
+///
+/// Returns an error when the table or the manifest list cannot be read, the list has no such
+/// manifest, or the file cannot be deleted.
+pub async fn delete_logs_manifest(
+    catalog: &Arc<dyn Catalog>,
+    snapshot_id: i64,
+    manifest_index: usize,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let reader = CatalogReader::new(Arc::clone(catalog));
+    let table = reader.load_table(&icegate_table_ident(LOGS_TABLE)).await?;
+    let (_, manifests) = reader.load_snapshot_manifests(&table, snapshot_id).await?;
+    let path = manifests
+        .entries()
+        .get(manifest_index)
+        .ok_or("the manifest list has no such manifest")?
+        .manifest_path
+        .clone();
+    table.file_io().delete(&path).await?;
+    Ok(path)
+}
+
+/// Overwrites the file of manifest `to_index` of the `logs` snapshot `snapshot_id` names with
+/// the bytes of manifest `from_index`, so the list's counts for `to_index` no longer describe
+/// the file at its path.
+///
+/// # Errors
+///
+/// Returns an error when the table or the manifest list cannot be read, the list has no such
+/// manifest, or a file cannot be read or written.
+pub async fn copy_logs_manifest(
+    catalog: &Arc<dyn Catalog>,
+    snapshot_id: i64,
+    from_index: usize,
+    to_index: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let reader = CatalogReader::new(Arc::clone(catalog));
+    let table = reader.load_table(&icegate_table_ident(LOGS_TABLE)).await?;
+    let (_, manifests) = reader.load_snapshot_manifests(&table, snapshot_id).await?;
+    let path_of = |index: usize| {
+        manifests
+            .entries()
+            .get(index)
+            .map(|manifest| manifest.manifest_path.clone())
+            .ok_or("the manifest list has no such manifest")
+    };
+    let bytes = table.file_io().new_input(path_of(from_index)?)?.read().await?;
+    table.file_io().new_output(path_of(to_index)?)?.write(bytes).await?;
+    Ok(())
+}
+
 /// Writes one WAL segment of `topic` at `offset` straight into `store`, holding
 /// [`SEGMENT_ROWS`] logs rows.
 ///
