@@ -12,6 +12,7 @@ client-shaped requests; they make no claim about a client.
 
 | Project | File | Client |
 |---|---|---|
+| `compose` | `compose.spec.ts` | None: the stand's Compose model, read without building or starting the stand, so a wrong stand fails in seconds |
 | `osd` | `osd.spec.ts` | OpenSearch Dashboards: boot and migration, saved objects, index patterns, Discover, a dashboard, Query Workbench, Discover PPL, Observability Logs (also PPL over the ss4o logs), the tenant header, Trace Analytics (the span views, the Traces table, a trace's detail page and its associated logs), Observability Metrics (a histogram's bins) |
 | `grafana` | `grafana.spec.ts` | Grafana with the OpenSearch datasource plugin, through the stand's three OpenSearch datasources: health, Lucene and PPL logs, variables, ad-hoc filters, the metrics editor, traces, trace-to-logs |
 | `versions` | `versions.spec.ts` | The version IceGate reports: an OSD upgrade, a strict-mode OSD, a refused pre-release version, Grafana at another canonical version. Each case resets the stand and starts the variant it needs, so the project runs alone and last: `npx playwright test --project=versions` |
@@ -29,6 +30,7 @@ Docker is required, with a Compose that reads the `!reset` tag
 ```bash
 npm --prefix scripts/opensearch-e2e ci
 npx --prefix scripts/opensearch-e2e playwright install chromium
+(cd scripts/opensearch-e2e && npx playwright test --project=compose)
 PROFILE=debug docker compose -f config/docker/docker-compose.yml -f config/docker/docker-compose.e2e.yml up -d --build
 scripts/opensearch-e2e/seed.sh
 cd scripts/opensearch-e2e && npx playwright test --project=osd --project=grafana
@@ -48,7 +50,10 @@ requests and IceGate's answers. Reset the stand between full runs with
 
 - Container logs use Docker's json-file driver instead of the bundled collector. The collector
   would write every service's logs into `demo`, the tenant the cases count rows in, and
-  `docker compose logs` must work when a run fails.
+  `docker compose logs` must work when a run fails. The override resets each service the suite
+  starts by name, so a service added to the stand needs its own entry; the `compose` case
+  "every service the suite starts logs to docker instead of the collector" fails until it has
+  one.
 - `ICEGATE_E2E_QUERY_CONFIG`, when set, is the path of the query document the `query` service
   mounts; `versions.spec.ts` points it at a copy of `config/docker/query.yaml` with one
   `opensearch.version` line set.

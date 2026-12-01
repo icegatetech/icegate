@@ -17,6 +17,7 @@ import {
   OSD_URL,
   REPO_ROOT,
   TENANT,
+  VARIANT_PROFILES,
   exploreUrl,
   icegateJson,
   listenerPort,
@@ -31,8 +32,6 @@ import {
 } from './stand';
 
 const VARIANT_DIR = path.join(__dirname, '.stand', 'variants');
-/** The profiles of the Dashboards variants: `down` and `logs` must see those services too. */
-const VARIANT_PROFILES = ['--profile', 'upgrade', '--profile', 'strict'];
 
 /**
  * The version IceGate reports with the stand's own query document, read from `GET /` in

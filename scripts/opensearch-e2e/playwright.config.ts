@@ -22,6 +22,12 @@ export default defineConfig({
   },
   projects: [
     {
+      // Reads the stand's Compose model only: no browser, no built image, no running stand, so
+      // CI runs it before it builds the stand.
+      name: 'compose',
+      testMatch: 'compose.spec.ts',
+    },
+    {
       name: 'osd',
       testMatch: 'osd.spec.ts',
       use: { baseURL: OSD_URL, testIdAttribute: 'data-test-subj' },
