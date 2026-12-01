@@ -151,11 +151,11 @@ impl ServiceReader {
     }
 
     /// The overview's group of this service: every job its store holds state of, each with its
-    /// newest run, read [`RUN_READ_CONCURRENCY`] at a time; every read ends by `deadline`.
-    async fn summarize_jobs(&self, deadline: Instant, cancel: &CancellationToken) -> ServiceJobs {
-        let jobs = match read_until(deadline, self.list_jobs(cancel)).await {
+    /// newest run, read [`RUN_READ_CONCURRENCY`] at a time; every read ends when `budget` runs out.
+    async fn summarize_jobs(&self, budget: ReadBudget, cancel: &CancellationToken) -> ServiceJobs {
+        let jobs = match read_within(budget, self.list_jobs(cancel)).await {
             Ok((store, job_listings)) => Ok(futures::stream::iter(job_listings)
-                .map(|listing| summarize_job(store, listing, deadline, cancel))
+                .map(|listing| summarize_job(store, listing, budget, cancel))
                 // `buffered` keeps the listing's order, which is the order of the jobs' codes.
                 .buffered(RUN_READ_CONCURRENCY)
                 .collect()
@@ -260,8 +260,8 @@ impl JobsReader {
     /// whose store cannot be reached or listed in time is that service's error, and a newest run
     /// that cannot be read in time is that job's.
     pub async fn read_overview(&self, read_budget: Duration, cancel: &CancellationToken) -> Vec<ServiceJobs> {
-        let deadline = Instant::now() + read_budget;
-        join_all(self.services.iter().map(|service| service.summarize_jobs(deadline, cancel))).await
+        let budget = ReadBudget::new(read_budget);
+        join_all(self.services.iter().map(|service| service.summarize_jobs(budget, cancel))).await
     }
 
     /// The job `code` of the service labelled `service`: every iteration its store keeps, and the
@@ -282,7 +282,7 @@ impl JobsReader {
         cancel: &CancellationToken,
     ) -> Result<JobHistory, ConsoleError> {
         let service = self.find_service(service)?;
-        read_until(Instant::now() + read_budget, async {
+        read_within(ReadBudget::new(read_budget), async {
             let kept_iterations = service.list_kept_iterations(code, cancel).await?;
             let newest_run = kept_iterations
                 .store
@@ -320,7 +320,7 @@ impl JobsReader {
         cancel: &CancellationToken,
     ) -> Result<RunDetail, ConsoleError> {
         let service = self.find_service(service)?;
-        read_until(Instant::now() + read_budget, async {
+        read_within(ReadBudget::new(read_budget), async {
             let kept_iterations = service.list_kept_iterations(code, cancel).await?;
             let newest_iter = kept_iterations.newest.iter_num();
             let Some(iteration) = kept_iterations
@@ -363,13 +363,13 @@ impl JobsReader {
         read_budget: Duration,
         cancel: &CancellationToken,
     ) -> Result<RunLocation<'_>, ConsoleError> {
-        let deadline = Instant::now() + read_budget;
+        let budget = ReadBudget::new(read_budget);
         // Polled together, answered in the order they were pushed: the configuration's.
         let mut listings: FuturesOrdered<_> = self
             .services
             .iter()
             .map(|service| async move {
-                let listing = read_until(deadline, service.list_kept_iterations(code, cancel)).await;
+                let listing = read_within(budget, service.list_kept_iterations(code, cancel)).await;
                 (service, listing)
             })
             .collect();
@@ -434,37 +434,55 @@ where
 }
 
 /// The overview's summary of the job `listing` names: the listing and the newest iteration, read
-/// from `store` by `deadline`.
+/// from `store` before `budget` runs out.
 async fn summarize_job(
     store: &JobStateReader,
     listing: JobListing,
-    deadline: Instant,
+    budget: ReadBudget,
     cancel: &CancellationToken,
 ) -> JobSummary {
     let newest_read = async { Ok(store.read_iteration(listing.code(), listing.newest(), cancel).await?) };
-    let newest_run = read_until(deadline, newest_read).await.map_err(|error| error.to_string());
+    let newest_run = read_within(budget, newest_read).await.map_err(|error| error.to_string());
     JobSummary {
         listing,
         newest: newest_run,
     }
 }
 
-/// The outcome of `read`, given up at `deadline`.
+/// A read budget and the moment it runs out, fixed when the budget is given: every read under it
+/// ends by that moment, however late it starts.
+#[derive(Debug, Clone, Copy)]
+struct ReadBudget {
+    /// How long the reads were given, which is what a read given up reports.
+    duration: Duration,
+    /// When the reads are given up.
+    deadline: Instant,
+}
+
+impl ReadBudget {
+    /// A budget of `duration`, running from now.
+    fn new(duration: Duration) -> Self {
+        Self {
+            duration,
+            deadline: Instant::now() + duration,
+        }
+    }
+}
+
+/// The outcome of `read`, given up when `budget` runs out.
 ///
 /// # Errors
 ///
-/// The error of `read`, or [`ConsoleError::TimedOut`] once `deadline` passes, naming how long the
-/// read had from its start.
-async fn read_until<T>(
-    deadline: Instant,
+/// The error of `read`, or [`ConsoleError::TimedOut`] once `budget` runs out, naming the whole
+/// budget: a read that starts late under a budget it shares names what the reads were given, not
+/// the remainder it had.
+async fn read_within<T>(
+    budget: ReadBudget,
     read: impl Future<Output = Result<T, ConsoleError>>,
 ) -> Result<T, ConsoleError> {
-    let started = Instant::now();
-    tokio::time::timeout_at(deadline, read).await.unwrap_or_else(|_elapsed| {
-        Err(ConsoleError::TimedOut {
-            after: deadline.saturating_duration_since(started),
-        })
-    })
+    tokio::time::timeout_at(budget.deadline, read)
+        .await
+        .unwrap_or_else(|_elapsed| Err(ConsoleError::TimedOut { after: budget.duration }))
 }
 
 #[cfg(test)]
@@ -475,12 +493,15 @@ mod tests {
     use icegate_common::jobs_storage::JobsStorageConfig;
     use tokio::time::Instant;
 
-    use super::{JobsReader, load_or_connect_store, read_until};
+    use super::{JobsReader, ReadBudget, load_or_connect_store, read_within};
     use crate::config::{JobServiceConfig, JobsConfig};
     use crate::error::ConsoleError;
 
     /// How long each fake connection below takes, on the paused clock.
     const CONNECT_TIME: Duration = Duration::from_secs(10);
+
+    /// The budget the reads below are given, on the paused clock.
+    const READ_BUDGET: Duration = Duration::from_secs(10);
 
     /// A connection that takes [`CONNECT_TIME`] and then fails, like one to a store that does not
     /// answer within its request timeouts.
@@ -545,24 +566,46 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn read_not_done_by_its_deadline_is_given_up_as_timed_out() {
-        let started = Instant::now();
+    async fn read_not_done_within_its_budget_is_given_up_as_timed_out() {
+        let read_start = Instant::now();
+        let budget = ReadBudget::new(READ_BUDGET);
 
-        let unanswered_read = read_until(
-            started + CONNECT_TIME,
-            std::future::pending::<Result<u32, ConsoleError>>(),
-        )
-        .await;
-        let ready_read = read_until(started + CONNECT_TIME, async { Ok::<u32, ConsoleError>(7) }).await;
+        let unanswered_read = read_within(budget, std::future::pending::<Result<u32, ConsoleError>>()).await;
+        let ready_read = read_within(budget, async { Ok::<u32, ConsoleError>(7) }).await;
 
         assert!(
-            matches!(unanswered_read, Err(ConsoleError::TimedOut { after }) if after == CONNECT_TIME),
+            matches!(unanswered_read, Err(ConsoleError::TimedOut { after }) if after == READ_BUDGET),
             "got {unanswered_read:?}"
         );
-        assert_eq!(started.elapsed(), CONNECT_TIME, "given up at the deadline, not later");
+        assert_eq!(
+            read_start.elapsed(),
+            READ_BUDGET,
+            "given up when the budget runs out, not later"
+        );
         assert!(
             matches!(ready_read, Ok(7)),
-            "a read ready when the deadline has passed is kept: got {ready_read:?}"
+            "a read ready when the budget has run out is kept: got {ready_read:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_started_late_in_its_budget_reports_the_whole_budget() {
+        // The overview gives a service's listing and each job's read one budget, so a job's read
+        // can start with a second of it left: it must name the budget, not "within 1 s".
+        let budget = ReadBudget::new(READ_BUDGET);
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        let late_read_start = Instant::now();
+
+        let late_read = read_within(budget, std::future::pending::<Result<u32, ConsoleError>>()).await;
+
+        assert!(
+            matches!(late_read, Err(ConsoleError::TimedOut { after }) if after == READ_BUDGET),
+            "got {late_read:?}"
+        );
+        assert_eq!(
+            late_read_start.elapsed(),
+            Duration::from_secs(1),
+            "given up when the shared budget runs out"
         );
     }
 

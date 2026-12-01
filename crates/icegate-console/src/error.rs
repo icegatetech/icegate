@@ -47,10 +47,12 @@ pub enum ConsoleError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// A screen's reads did not finish within the request timeout and were abandoned.
+    /// Reads did not finish within the time they were given and were abandoned: a screen's within
+    /// the request timeout, or a service's job-state reads within the budget the screen gave them.
     #[error("the read did not finish within {} s; storage did not answer in time", after.as_secs())]
     TimedOut {
-        /// The timeout the reads ran into.
+        /// The whole time the reads were given, never the part of it left when one of them
+        /// started.
         after: std::time::Duration,
     },
 }
