@@ -129,11 +129,10 @@ pub(crate) fn build_newest_run_url(code: &str) -> String {
 /// The URL that leads to task `task_id` of run `iter_num` of the job `code`, in whichever service
 /// keeps the job ([`show_run_resolver`]): for a page that knows a task but not its service, such as
 /// a snapshot's, which names the task that wrote it in its summary properties.
-pub(crate) fn build_run_resolver_url(code: &str, iter_num: u64, task_id: &str) -> String {
+pub(crate) fn build_run_resolver_url(code: &str, iter_num: u64, task_id: Uuid) -> String {
     format!(
-        "{JOBS_PATH}/run?job={}&iteration={iter_num}&task={}",
-        encode_path_segment(code),
-        encode_path_segment(task_id)
+        "{JOBS_PATH}/run?job={}&iteration={iter_num}&task={task_id}",
+        encode_path_segment(code)
     )
 }
 
@@ -340,9 +339,10 @@ mod tests {
             "/jobs/WAL%20cleanup/clean_wal_logs/runs/12"
         );
         assert_eq!(build_newest_run_url("shift_logs"), "/jobs/newest-run?job=shift_logs");
+        let task_id = Uuid::parse_str("0192f3a4-7b1c-7d2e-9a10-5c3b8e4f6a21").expect("a UUID");
         assert_eq!(
-            build_run_resolver_url("shift_logs", 12, "0192f3a4"),
-            "/jobs/run?job=shift_logs&iteration=12&task=0192f3a4"
+            build_run_resolver_url("shift_logs", 12, task_id),
+            "/jobs/run?job=shift_logs&iteration=12&task=0192f3a4-7b1c-7d2e-9a10-5c3b8e4f6a21"
         );
     }
 }

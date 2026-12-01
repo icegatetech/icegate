@@ -943,12 +943,20 @@ const LAST_SHIFT_OFFSET: u64 = 104;
 
 /// The shift commit task every seeded snapshot names, as a Shifter commit names itself.
 fn shift_writer() -> TaskIdentity {
-    TaskIdentity::new("shift_logs", 7, "0193a5b4-7c1e-7d2a-9f3e-5b6c7d8e9f01")
+    TaskIdentity::new(
+        "shift_logs",
+        7,
+        Uuid::parse_str("0193a5b4-7c1e-7d2a-9f3e-5b6c7d8e9f01").expect("a UUID"),
+    )
 }
 
 /// The task a test that drives an executor directly, with no job running, names as the writer.
 fn executor_writer() -> TaskIdentity {
-    TaskIdentity::new(COMPACT_LOGS_JOB, 1, "0193a5b4-7c1e-7d2a-9f3e-5b6c7d8e9f02")
+    TaskIdentity::new(
+        COMPACT_LOGS_JOB,
+        1,
+        Uuid::parse_str("0193a5b4-7c1e-7d2a-9f3e-5b6c7d8e9f02").expect("a UUID"),
+    )
 }
 
 /// A compaction iteration of `logs` over snapshots the Shifter wrote, run until one of its tasks

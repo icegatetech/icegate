@@ -789,7 +789,7 @@ mod tests {
                 Vec::new(),
                 LOGS_TOPIC,
                 7,
-                &TaskIdentity::new("shift_logs", 1, "commit"),
+                &TaskIdentity::new("shift_logs", 1, Uuid::nil()),
                 &CancellationToken::new(),
             )
             .await

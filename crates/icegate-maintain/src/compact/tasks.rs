@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use iceberg::Catalog;
 use icegate_common::icegate_table_ident;
 use icegate_common::job_baggage::{
-    SNAPSHOT_ID_KEY, TABLE_KEY, TaskIdentity, insert_baggage_entry, record_execution_baggage,
+    SNAPSHOT_ID_KEY, TABLE_KEY, TaskIdentity, format_snapshot_id, insert_baggage_entry, record_execution_baggage,
 };
 use icegate_common::job_payload::{
     COMPACT_FILES_TASK_CODE, COMPACT_MANIFEST_TASK_CODE, ManifestCompactInput, RewriteInput,
@@ -255,7 +255,7 @@ impl CompactFilesRunner {
                 snapshot_id,
                 ..
             } => {
-                record_execution_baggage(ctx, SNAPSHOT_ID_KEY, &snapshot_id.to_string());
+                record_execution_baggage(ctx, SNAPSHOT_ID_KEY, &format_snapshot_id(snapshot_id));
                 info!(
                     "compact files: table '{}' replaced {} file(s) with {} file(s) holding {} row(s) in snapshot {}",
                     self.table, input_files, output_files, rows, snapshot_id
@@ -327,7 +327,7 @@ impl CompactManifestRunner {
                 output_manifests,
                 snapshot_id,
             } => {
-                record_execution_baggage(ctx, SNAPSHOT_ID_KEY, &snapshot_id.to_string());
+                record_execution_baggage(ctx, SNAPSHOT_ID_KEY, &format_snapshot_id(snapshot_id));
                 info!(
                     "compact manifest: table '{}' repacked {} manifest(s) into {} in snapshot {}",
                     self.table, input_manifests, output_manifests, snapshot_id

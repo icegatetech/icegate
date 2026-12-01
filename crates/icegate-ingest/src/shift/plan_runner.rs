@@ -3,7 +3,10 @@ use std::{collections::HashMap, sync::Arc};
 use async_trait::async_trait;
 use icegate_common::{
     WAL_SIGNALS,
-    job_baggage::{OffsetRange, TABLE_KEY, WAL_OFFSETS_KEY, WAL_SEGMENTS_KEY, WAL_TOPIC_KEY, insert_baggage_entry},
+    job_baggage::{
+        OffsetRange, TABLE_KEY, WAL_OFFSETS_KEY, WAL_SEGMENTS_KEY, WAL_TOPIC_KEY, format_segment_count,
+        insert_baggage_entry,
+    },
     next_offset_to_shift,
 };
 use icegate_queue::{QueueReader, SegmentsPlan, Topic};
@@ -280,10 +283,10 @@ where
         let mut baggage = Baggage::new();
         insert_baggage_entry(&mut baggage, WAL_TOPIC_KEY, &self.topic);
         // A planned chunk holds at least one row group, so its segments always cover a range.
-        if let Some(offsets) = OffsetRange::covering(segments.iter().map(|segment| segment.segment_offset)) {
+        if let Some(offsets) = OffsetRange::from_offsets(segments.iter().map(|segment| segment.segment_offset)) {
             insert_baggage_entry(&mut baggage, WAL_OFFSETS_KEY, &offsets.format_baggage_value());
         }
-        insert_baggage_entry(&mut baggage, WAL_SEGMENTS_KEY, &segments_count.to_string());
+        insert_baggage_entry(&mut baggage, WAL_SEGMENTS_KEY, &format_segment_count(segments_count));
 
         let shift_input = ShiftInput { segments };
 

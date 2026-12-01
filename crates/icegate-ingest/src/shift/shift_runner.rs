@@ -1785,7 +1785,7 @@ mod tests {
                 data_files,
                 OPERATIONS_TABLE,
                 0,
-                &TaskIdentity::new("shift_operations", 1, "commit"),
+                &TaskIdentity::new("shift_operations", 1, uuid::Uuid::nil()),
                 &cancel,
             )
             .await

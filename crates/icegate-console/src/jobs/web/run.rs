@@ -11,6 +11,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use iceberg::table::Table;
 use icegate_common::job_baggage::{
     OffsetRange, SNAPSHOT_ID_KEY, TABLE_KEY, TRACE_ID_KEY, WAL_OFFSETS_KEY, WAL_SEGMENTS_KEY, WAL_TOPIC_KEY,
+    parse_segment_count, parse_snapshot_id,
 };
 use icegate_common::{WAL_SIGNALS, icegate_table_ident};
 use jobmanager::{JobCode, JobRun, TaskCode, TaskRun, Uuid};
@@ -190,7 +191,7 @@ impl TaskBaggage {
     fn from_entries(mut entries: BTreeMap<String, String>) -> Self {
         let trace_id = entries.remove(TRACE_ID_KEY);
         let table = entries.remove(TABLE_KEY);
-        let snapshot_id = take_parsed_value(&mut entries, SNAPSHOT_ID_KEY, |value| value.parse().ok());
+        let snapshot_id = take_parsed_value(&mut entries, SNAPSHOT_ID_KEY, parse_snapshot_id);
         let offsets = entries
             .get(WAL_OFFSETS_KEY)
             .and_then(|value| OffsetRange::parse_baggage_value(value).ok());
@@ -198,7 +199,7 @@ impl TaskBaggage {
         let wal = offsets.and_then(|offsets| {
             let topic = entries.remove(WAL_TOPIC_KEY)?;
             entries.remove(WAL_OFFSETS_KEY);
-            let segment_count = take_parsed_value(&mut entries, WAL_SEGMENTS_KEY, |value| value.parse().ok());
+            let segment_count = take_parsed_value(&mut entries, WAL_SEGMENTS_KEY, parse_segment_count);
             Some(WalRange {
                 topic,
                 offsets,
@@ -237,12 +238,12 @@ struct WalRange {
 
 /// Removes `key` from `entries` and returns its value as `parse` reads it; a value `parse`
 /// refuses stays in `entries`.
-fn take_parsed_value<T>(
+fn take_parsed_value<T, E>(
     entries: &mut BTreeMap<String, String>,
     key: &str,
-    parse: impl FnOnce(&str) -> Option<T>,
+    parse: impl FnOnce(&str) -> Result<T, E>,
 ) -> Option<T> {
-    let value = parse(entries.get(key)?)?;
+    let value = parse(entries.get(key)?).ok()?;
     entries.remove(key);
     Some(value)
 }
@@ -895,7 +896,7 @@ mod tests {
 
     #[test]
     fn baggage_keeps_an_entry_it_cannot_read_as_stored() {
-        let cases: [(&[(&str, &str)], &[(&str, &str)]); 6] = [
+        let cases: [(&[(&str, &str)], &[(&str, &str)]); 7] = [
             // Not a range, or one that ends before it starts: the topic has no range to name.
             (
                 &[("icegate.wal.topic", "logs"), ("icegate.wal.offsets", "7-x")],
@@ -913,6 +914,8 @@ mod tests {
                 &[("icegate.snapshot.id", "latest")],
                 &[("icegate.snapshot.id", "latest")],
             ),
+            // A sign the writers never put is not read as one.
+            (&[("icegate.snapshot.id", "+4242")], &[("icegate.snapshot.id", "+4242")]),
             (&[("x.custom", "v")], &[("x.custom", "v")]),
         ];
 
@@ -928,16 +931,19 @@ mod tests {
                 "{entries:?}"
             );
         }
-        let unreadable_count = build_baggage(&[
-            ("icegate.wal.topic", "logs"),
-            ("icegate.wal.offsets", "7-9"),
-            ("icegate.wal.segments", "three"),
-        ]);
-        assert_eq!(unreadable_count.wal.and_then(|wal| wal.segment_count), None);
-        assert_eq!(
-            unreadable_count.other_entries,
-            build_entries(&[("icegate.wal.segments", "three")])
-        );
+        for count in ["three", "+3"] {
+            let unreadable_count = build_baggage(&[
+                ("icegate.wal.topic", "logs"),
+                ("icegate.wal.offsets", "7-9"),
+                ("icegate.wal.segments", count),
+            ]);
+            assert_eq!(unreadable_count.wal.and_then(|wal| wal.segment_count), None, "{count}");
+            assert_eq!(
+                unreadable_count.other_entries,
+                build_entries(&[("icegate.wal.segments", count)]),
+                "{count}"
+            );
+        }
     }
 
     /// Links that found the WAL holding `held_offsets` of the logs topic.

@@ -4,7 +4,7 @@
 //! The services that write an entry and the console that reads it both name the key from here, so
 //! a key and its format are defined once.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, str::FromStr};
 
 #[cfg(feature = "jobs")]
 use jobmanager::{Baggage, StartingTask, TaskContext, TaskStartBaggage};
@@ -12,6 +12,7 @@ use jobmanager::{Baggage, StartingTask, TaskContext, TaskStartBaggage};
 use opentelemetry::trace::TraceContextExt as _;
 #[cfg(feature = "jobs")]
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+use uuid::Uuid;
 
 /// Baggage key of the W3C trace id of a task's execution, which `TraceStartBaggage` records when
 /// the execution starts.
@@ -24,15 +25,15 @@ pub const WAL_TOPIC_KEY: &str = "icegate.wal.topic";
 /// reads, or the run a shift commit task commits.
 pub const WAL_OFFSETS_KEY: &str = "icegate.wal.offsets";
 
-/// Baggage key of how many WAL segments a shift task reads, in decimal.
+/// Baggage key of how many WAL segments a shift task reads, as [`format_segment_count`] writes it.
 pub const WAL_SEGMENTS_KEY: &str = "icegate.wal.segments";
 
 /// Baggage key of the table a task commits to: a table name in
 /// [`ICEGATE_NAMESPACE`](crate::ICEGATE_NAMESPACE).
 pub const TABLE_KEY: &str = "icegate.table";
 
-/// Baggage key of the id of the snapshot a task committed, in decimal; present only once the
-/// commit succeeded.
+/// Baggage key of the id of the snapshot a task committed, as [`format_snapshot_id`] writes it;
+/// present only once the commit succeeded.
 pub const SNAPSHOT_ID_KEY: &str = "icegate.snapshot.id";
 
 /// Snapshot summary property: the code of the job whose task wrote the snapshot.
@@ -41,7 +42,7 @@ pub const JOB_CODE_PROPERTY: &str = "icegate.job.code";
 /// Snapshot summary property: the iteration of that job, in decimal.
 pub const JOB_ITERATION_PROPERTY: &str = "icegate.job.iteration";
 
-/// Snapshot summary property: the id of the task that wrote the snapshot.
+/// Snapshot summary property: the id of the task that wrote the snapshot, a UUID.
 pub const JOB_TASK_PROPERTY: &str = "icegate.job.task";
 
 /// A baggage or summary-property value that does not hold what its key defines.
@@ -63,6 +64,16 @@ pub enum BaggageValueError {
         value: String,
     },
 
+    /// A baggage value that holds a decimal number holds something else, or a number its type
+    /// cannot hold.
+    #[error("baggage entry '{key}' holds '{value}', which is not a decimal number")]
+    MalformedDecimalEntry {
+        /// The key of the entry.
+        key: &'static str,
+        /// Its refused value.
+        value: String,
+    },
+
     /// One task identity property is absent while another is present.
     #[error("snapshot summary property '{key}' is missing beside the other task identity properties")]
     MissingSummaryProperty {
@@ -76,6 +87,13 @@ pub enum BaggageValueError {
         /// The property.
         key: &'static str,
         /// Its refused value.
+        value: String,
+    },
+
+    /// A [`JOB_TASK_PROPERTY`] value that is not a UUID.
+    #[error("snapshot summary property '{JOB_TASK_PROPERTY}' holds '{value}', which is not a task id")]
+    MalformedTaskId {
+        /// The refused value.
         value: String,
     },
 }
@@ -102,7 +120,7 @@ impl OffsetRange {
 
     /// The smallest range holding every offset of `offsets`, in any order; `None` when there are
     /// none.
-    pub fn covering(offsets: impl IntoIterator<Item = u64>) -> Option<Self> {
+    pub fn from_offsets(offsets: impl IntoIterator<Item = u64>) -> Option<Self> {
         offsets.into_iter().fold(None, |range, offset| {
             Some(range.map_or(
                 Self {
@@ -151,29 +169,74 @@ impl OffsetRange {
     }
 }
 
+/// The [`SNAPSHOT_ID_KEY`] value of `snapshot_id`: its decimal digits, after a `-` when it is
+/// negative.
+pub fn format_snapshot_id(snapshot_id: i64) -> String {
+    snapshot_id.to_string()
+}
+
+/// Reads the form [`format_snapshot_id`] writes: one optional leading `-`, then decimal digits.
+///
+/// A snapshot id is an `i64`, so the sign of a negative one is read; a `+` is not, since no writer
+/// puts one.
+///
+/// # Errors
+///
+/// [`BaggageValueError::MalformedDecimalEntry`] naming [`SNAPSHOT_ID_KEY`] when `value` is in
+/// another form or past the range of an `i64`.
+pub fn parse_snapshot_id(value: &str) -> Result<i64, BaggageValueError> {
+    if is_decimal_digits(value.strip_prefix('-').unwrap_or(value))
+        && let Ok(snapshot_id) = value.parse()
+    {
+        return Ok(snapshot_id);
+    }
+    Err(BaggageValueError::MalformedDecimalEntry {
+        key: SNAPSHOT_ID_KEY,
+        value: value.to_string(),
+    })
+}
+
+/// The [`WAL_SEGMENTS_KEY`] value of `segment_count`: its decimal digits.
+pub fn format_segment_count(segment_count: usize) -> String {
+    segment_count.to_string()
+}
+
+/// Reads the form [`format_segment_count`] writes: decimal digits only.
+///
+/// # Errors
+///
+/// [`BaggageValueError::MalformedDecimalEntry`] naming [`WAL_SEGMENTS_KEY`] when `value` is in
+/// another form or past the range of a `usize`.
+pub fn parse_segment_count(value: &str) -> Result<usize, BaggageValueError> {
+    parse_decimal(value).ok_or_else(|| BaggageValueError::MalformedDecimalEntry {
+        key: WAL_SEGMENTS_KEY,
+        value: value.to_string(),
+    })
+}
+
 /// The task that wrote a snapshot, as the snapshot's summary names it: a job, one iteration of
 /// it, and a task of that iteration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskIdentity {
     job_code: String,
     iter_num: u64,
-    task_id: String,
+    task_id: Uuid,
 }
 
 impl TaskIdentity {
     /// The task `task_id` of iteration `iter_num` of the job `job_code`.
-    pub fn new(job_code: impl Into<String>, iter_num: u64, task_id: impl Into<String>) -> Self {
+    pub fn new(job_code: impl Into<String>, iter_num: u64, task_id: Uuid) -> Self {
         Self {
             job_code: job_code.into(),
             iter_num,
-            task_id: task_id.into(),
+            task_id,
         }
     }
 
     /// The identity of the task `ctx` executes.
     #[cfg(feature = "jobs")]
     pub fn from_task_context(ctx: &TaskContext) -> Self {
-        Self::new(ctx.job_code().as_str(), ctx.iter_num(), ctx.id().to_string())
+        Self::new(ctx.job_code().as_str(), ctx.iter_num(), *ctx.id())
     }
 
     /// The code of the job.
@@ -187,8 +250,8 @@ impl TaskIdentity {
     }
 
     /// The id of the task within the iteration.
-    pub fn task_id(&self) -> &str {
-        &self.task_id
+    pub const fn task_id(&self) -> Uuid {
+        self.task_id
     }
 
     /// Writes the identity into `properties` as [`JOB_CODE_PROPERTY`], [`JOB_ITERATION_PROPERTY`]
@@ -197,7 +260,7 @@ impl TaskIdentity {
     pub fn write_summary_properties(&self, properties: &mut HashMap<String, String>) {
         properties.insert(JOB_CODE_PROPERTY.to_string(), self.job_code.clone());
         properties.insert(JOB_ITERATION_PROPERTY.to_string(), self.iter_num.to_string());
-        properties.insert(JOB_TASK_PROPERTY.to_string(), self.task_id.clone());
+        properties.insert(JOB_TASK_PROPERTY.to_string(), self.task_id.to_string());
     }
 
     /// Reads the identity [`Self::write_summary_properties`] writes. `None` when none of the three
@@ -206,8 +269,8 @@ impl TaskIdentity {
     /// # Errors
     ///
     /// [`BaggageValueError::MissingSummaryProperty`] naming an absent property when another is
-    /// present, and [`BaggageValueError::MalformedSummaryProperty`] when the iteration is not a
-    /// decimal number.
+    /// present, [`BaggageValueError::MalformedSummaryProperty`] when the iteration is not a
+    /// decimal number, and [`BaggageValueError::MalformedTaskId`] when the task id is not a UUID.
     pub fn read_summary_properties(properties: &HashMap<String, String>) -> Result<Option<Self>, BaggageValueError> {
         let job_code = properties.get(JOB_CODE_PROPERTY);
         let iteration = properties.get(JOB_ITERATION_PROPERTY);
@@ -225,16 +288,24 @@ impl TaskIdentity {
             key: JOB_ITERATION_PROPERTY,
             value: iteration.clone(),
         })?;
-        Ok(Some(Self::new(job_code.clone(), iter_num, task_id.clone())))
+        let task_id =
+            Uuid::parse_str(task_id).map_err(|_| BaggageValueError::MalformedTaskId { value: task_id.clone() })?;
+        Ok(Some(Self::new(job_code.clone(), iter_num, task_id)))
     }
 }
 
-/// Reads `text` as a decimal number of ASCII digits only; `None` for anything else.
+/// Whether `text` is one or more ASCII decimal digits and nothing else.
+fn is_decimal_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Reads `text` as a decimal number of ASCII digits only; `None` for anything else, or for a
+/// number `T` cannot hold.
 ///
-/// Stricter than `u64::from_str`, which also takes a leading `+`: the values here are written as
-/// bare digits, and a value in another form was not written by this module.
-fn parse_decimal(text: &str) -> Option<u64> {
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+/// Stricter than an integer's `FromStr`, which also takes a leading `+`: the values here are
+/// written as bare digits, and a value in another form was not written by this module.
+fn parse_decimal<T: FromStr>(text: &str) -> Option<T> {
+    if !is_decimal_digits(text) {
         return None;
     }
     text.parse().ok()
@@ -326,15 +397,68 @@ mod tests {
 
     #[test]
     fn offset_range_covers_scattered_offsets() {
-        let covering = OffsetRange::covering([9, 7, 120]);
+        let covering = OffsetRange::from_offsets([9, 7, 120]);
 
         assert_eq!(covering.map(|range| (range.first(), range.last())), Some((7, 120)));
-        assert_eq!(OffsetRange::covering([]), None);
+        assert_eq!(OffsetRange::from_offsets([]), None);
     }
 
     #[test]
+    fn snapshot_id_formats_and_parses() {
+        assert_eq!(format_snapshot_id(4242), "4242");
+        assert_eq!(format_snapshot_id(-4242), "-4242");
+        for snapshot_id in [0, 4242, -4242, i64::MAX, i64::MIN] {
+            assert_eq!(parse_snapshot_id(&format_snapshot_id(snapshot_id)), Ok(snapshot_id));
+        }
+    }
+
+    #[test]
+    fn snapshot_id_refuses_a_value_not_written_as_one() {
+        let past_max = format!("{}0", i64::MAX);
+        for value in ["+4242", "", "4a", "-", "--4242", " 4242", "4242 ", past_max.as_str()] {
+            assert_eq!(
+                parse_snapshot_id(value),
+                Err(BaggageValueError::MalformedDecimalEntry {
+                    key: SNAPSHOT_ID_KEY,
+                    value: value.to_string(),
+                }),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn segment_count_formats_and_parses() {
+        assert_eq!(format_segment_count(136), "136");
+        for segment_count in [0, 1, 136, usize::MAX] {
+            assert_eq!(
+                parse_segment_count(&format_segment_count(segment_count)),
+                Ok(segment_count)
+            );
+        }
+    }
+
+    #[test]
+    fn segment_count_refuses_a_value_not_written_as_one() {
+        let past_max = format!("{}0", usize::MAX);
+        for value in ["+3", "", "4a", "-3", " 3", past_max.as_str()] {
+            assert_eq!(
+                parse_segment_count(value),
+                Err(BaggageValueError::MalformedDecimalEntry {
+                    key: WAL_SEGMENTS_KEY,
+                    value: value.to_string(),
+                }),
+                "{value:?}"
+            );
+        }
+    }
+
+    /// A task id as a job store writes one.
+    const TASK_ID: &str = "0193a5b4-7c1e-7d2a-9f3e-5b6c7d8e9f01";
+
+    #[test]
     fn task_identity_round_trips_through_summary_properties() {
-        let identity = TaskIdentity::new("shift_logs", 42, "0193a5b4-7c1e-7d2a-9f3e-5b6c7d8e9f01");
+        let identity = TaskIdentity::new("shift_logs", 42, Uuid::parse_str(TASK_ID).expect("a UUID"));
         let mut properties = HashMap::new();
 
         identity.write_summary_properties(&mut properties);
@@ -342,10 +466,7 @@ mod tests {
         let expected = HashMap::from([
             (JOB_CODE_PROPERTY.to_string(), "shift_logs".to_string()),
             (JOB_ITERATION_PROPERTY.to_string(), "42".to_string()),
-            (
-                JOB_TASK_PROPERTY.to_string(),
-                "0193a5b4-7c1e-7d2a-9f3e-5b6c7d8e9f01".to_string(),
-            ),
+            (JOB_TASK_PROPERTY.to_string(), TASK_ID.to_string()),
         ]);
         assert_eq!(properties, expected);
         assert_eq!(TaskIdentity::read_summary_properties(&properties), Ok(Some(identity)));
@@ -364,7 +485,7 @@ mod tests {
         let malformed_iteration = HashMap::from([
             (JOB_CODE_PROPERTY.to_string(), "shift_logs".to_string()),
             (JOB_ITERATION_PROPERTY.to_string(), "abc".to_string()),
-            (JOB_TASK_PROPERTY.to_string(), "task".to_string()),
+            (JOB_TASK_PROPERTY.to_string(), TASK_ID.to_string()),
         ]);
 
         assert_eq!(
@@ -378,6 +499,23 @@ mod tests {
             Err(BaggageValueError::MalformedSummaryProperty {
                 key: JOB_ITERATION_PROPERTY,
                 value: "abc".to_string(),
+            })
+        );
+    }
+
+    /// The console links a task by its id, and only a UUID names a task there.
+    #[test]
+    fn task_identity_refuses_a_task_id_that_is_not_a_uuid() {
+        let properties = HashMap::from([
+            (JOB_CODE_PROPERTY.to_string(), "shift_logs".to_string()),
+            (JOB_ITERATION_PROPERTY.to_string(), "42".to_string()),
+            (JOB_TASK_PROPERTY.to_string(), "commit".to_string()),
+        ]);
+
+        assert_eq!(
+            TaskIdentity::read_summary_properties(&properties),
+            Err(BaggageValueError::MalformedTaskId {
+                value: "commit".to_string()
             })
         );
     }

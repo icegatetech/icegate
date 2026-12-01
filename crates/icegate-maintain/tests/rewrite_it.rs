@@ -78,7 +78,11 @@ const ENVIRONMENT_COLUMN: &str = "environment";
 
 /// The task the executor is driven as, with no job running, which the replace snapshot names.
 fn executor_writer() -> TaskIdentity {
-    TaskIdentity::new("compact_logs", 1, "0193a5b4-7c1e-7d2a-9f3e-5b6c7d8e9f02")
+    TaskIdentity::new(
+        "compact_logs",
+        1,
+        Uuid::parse_str("0193a5b4-7c1e-7d2a-9f3e-5b6c7d8e9f02").expect("a UUID"),
+    )
 }
 
 /// Create the namespace and `logs` table, returning the table identifier.
