@@ -1315,12 +1315,25 @@ async fn snapshot_page_links_the_task_that_wrote_it() {
         .await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.contains("<dt>Written by</dt>"), "{body}");
+    let Some((written_by, _)) = body
+        .split_once("<dt>Written by</dt>")
+        .and_then(|(_, rest)| rest.split_once("</dd>"))
+    else {
+        panic!("the page names the task that wrote the snapshot: {body}");
+    };
     assert!(
-        body.contains(&format!(
+        written_by.contains(&format!(
             r#"href="/jobs/run?job=shift_logs&amp;iteration=12&amp;task={task}""#
         )),
-        "{body}"
+        "{written_by}"
+    );
+    assert!(
+        written_by.contains(&format!(r#"title="{task}">0192f3…4f6a21</span>"#)),
+        "{written_by}"
+    );
+    assert!(
+        written_by.contains(&format!(r#"data-copy="{task}" aria-label="Copy task id""#)),
+        "{written_by}"
     );
 }
 

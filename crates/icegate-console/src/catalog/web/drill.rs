@@ -26,7 +26,7 @@ use super::{
 use crate::catalog::read::{DataFileDetail, MetadataVersion, load_manifests};
 use crate::catalog::summary::{SummaryMetric, classify_summary_property};
 use crate::error::ConsoleError;
-use crate::jobs::web::{build_run_resolver_url, format_run_number};
+use crate::jobs::web::{build_run_resolver_url, format_run_number, render_id};
 use crate::parquet_footer::render_footer;
 use crate::queue::WalReader;
 use crate::queue::read::LINK_CHECK_TIMEOUT;
@@ -392,7 +392,7 @@ fn render_snapshot_summary(
                     } @else {
                         (writer.job_code()) " run " (format_run_number(writer.iter_num()))
                     }
-                    ", task " span class="font-mono" { (writer.task_id()) }
+                    ", task " (render_id(writer.task_id(), "task id"))
                 }
             }
             @if let Some((wal, run)) = wal.and_then(|wal| wal.run.as_ref().map(|run| (wal, run))) {

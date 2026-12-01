@@ -969,11 +969,23 @@ async fn snapshot_page_names_the_writer_as_text_without_a_jobs_section() {
     let (status, body) = world.get(&snapshot_url, false).await;
 
     assert_eq!(status, StatusCode::OK);
+    let Some((written_by, _)) = body
+        .split_once("<dt>Written by</dt>")
+        .and_then(|(_, rest)| rest.split_once("</dd>"))
+    else {
+        panic!("the page names the task that wrote the snapshot: {body}");
+    };
+    // The task id is shortened like every id on the jobs screens, whole in its tooltip and its
+    // copy button.
     assert!(
-        body.contains(&format!(
-            r#"<dt>Written by</dt><dd class="break-all">shift_logs run #12, task <span class="font-mono">{task}</span></dd>"#
+        written_by.starts_with(&format!(
+            r#"<dd class="break-all">shift_logs run #12, task <span class="font-mono"><span class="wrap-anywhere" title="{task}">0192f3…4f6a21</span>"#
         )),
-        "{body}"
+        "{written_by}"
+    );
+    assert!(
+        written_by.contains(&format!(r#"data-copy="{task}" aria-label="Copy task id""#)),
+        "{written_by}"
     );
     assert!(!body.contains("/jobs/run"), "{body}");
 }
@@ -992,23 +1004,39 @@ async fn snapshot_without_a_task_identity_shows_no_writer() {
 #[tokio::test]
 async fn snapshot_with_a_malformed_task_identity_shows_no_writer() {
     let world = World::start().await;
-    let snapshot_url = commit_logs_with_properties(
-        &world,
-        &[
-            ("icegate.job.code", "shift_logs"),
-            ("icegate.job.iteration", "abc"),
-            ("icegate.job.task", "0192f3a4-7b1c-7d2e-9a10-5c3b8e4f6a21"),
-        ],
-    )
-    .await;
+    // A run that is not a number, and a task id the run resolver would refuse; each with the
+    // property row that shows the malformed value as recorded.
+    let cases = [
+        (
+            "abc",
+            "0192f3a4-7b1c-7d2e-9a10-5c3b8e4f6a21",
+            r#"<dt class="font-mono">icegate.job.iteration</dt><dd class="font-mono break-all">abc</dd>"#,
+        ),
+        (
+            "12",
+            "commit",
+            r#"<dt class="font-mono">icegate.job.task</dt><dd class="font-mono break-all">commit</dd>"#,
+        ),
+    ];
 
-    let (status, body) = world.get(&snapshot_url, false).await;
+    for (iteration, task, malformed_row) in cases {
+        let snapshot_url = commit_logs_with_properties(
+            &world,
+            &[
+                ("icegate.job.code", "shift_logs"),
+                ("icegate.job.iteration", iteration),
+                ("icegate.job.task", task),
+            ],
+        )
+        .await;
 
-    assert_eq!(status, StatusCode::OK);
-    assert!(!body.contains("Written by"), "{body}");
-    // The raw properties stay listed.
-    assert!(body.contains("icegate.job.iteration"), "{body}");
-    assert!(body.contains("abc"), "{body}");
+        let (status, body) = world.get(&snapshot_url, false).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("Written by"), "{body}");
+        // The raw properties stay listed.
+        assert!(body.contains(malformed_row), "{body}");
+    }
 }
 
 #[tokio::test]

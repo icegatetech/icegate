@@ -148,7 +148,7 @@ pub(crate) fn format_run_number(iter_num: u64) -> String {
 
 /// Renders a worker or task id, shortened to [`ID_MAX_CHARS`] with a button that copies it
 /// whole; `what` names it in the button's label.
-fn render_id(id: Uuid, what: &str) -> Markup {
+pub(crate) fn render_id(id: Uuid, what: &str) -> Markup {
     html! {
         span class="font-mono" { (render_shortened(&id.to_string(), ID_MAX_CHARS, None, what)) }
     }
