@@ -84,6 +84,7 @@ const QUEUE_BODY: &str = "queue:\n  common:\n    base_path: s3://wal/queue\n";
 const JOBS_BODY: &str = r"
 jobs:
   trace_link_template: http://grafana/explore?trace={trace_id}
+  shift_service: shift
   services:
     - label: shift
       storage: { endpoint: 'http://s3:9000', bucket: jobs, prefix: shifter }
@@ -136,6 +137,23 @@ fn jobs_block_loads_with_every_service() {
         jobs.trace_link_template.as_deref(),
         Some("http://grafana/explore?trace={trace_id}")
     );
+    assert_eq!(jobs.shift_service.as_deref(), Some("shift"));
+}
+
+/// The Pipeline links a signal's shift job into the shift service; a label no service carries
+/// would link into nothing.
+#[test]
+fn jobs_block_rejects_a_shift_service_it_does_not_list() {
+    let body = JOBS_BODY.replace("shift_service: shift", "shift_service: shifter");
+
+    expect_config_error(&body, "jobs.shift_service");
+}
+
+#[test]
+fn jobs_block_without_a_shift_service_loads() {
+    let config = load_with_jobs(&JOBS_BODY.replace("  shift_service: shift\n", "")).expect("the jobs block loads");
+
+    assert_eq!(config.jobs.expect("the block is kept").shift_service, None);
 }
 
 #[test]
@@ -232,6 +250,8 @@ fn compose_config_loads_with_its_job_services() {
     let jobs = config.jobs.expect("the Compose stack shows jobs");
     let labels: Vec<_> = jobs.services.iter().map(|service| service.label.as_str()).collect();
     assert_eq!(labels, writers.map(|(label, _, _)| label));
+    // The shift service is the one ingest's shift writes its jobs from.
+    assert_eq!(jobs.shift_service.as_deref(), Some("shift"));
     for ((label, file, block), service) in writers.iter().zip(&jobs.services) {
         let written = &read_compose_config(file)[*block]["jobsmanager"]["storage"];
         let read = &service.storage;

@@ -52,6 +52,9 @@ pub struct JobsSection {
     pub reader: JobsReader,
     /// Link to a trace, `{trace_id}` standing for its id; `None` links no trace.
     pub trace_link_template: Option<Arc<str>>,
+    /// Whether a service keeps ingest's shift jobs (`JobsConfig::shift_service`): the pipeline
+    /// links each signal's shift job only then, as the link could otherwise find no run.
+    pub has_shift_service: bool,
 }
 
 impl JobsSection {
@@ -64,6 +67,7 @@ impl JobsSection {
         Ok(Self {
             reader: JobsReader::connect(config).await?,
             trace_link_template: config.trace_link_template.as_deref().map(Arc::from),
+            has_shift_service: config.shift_service.is_some(),
         })
     }
 }

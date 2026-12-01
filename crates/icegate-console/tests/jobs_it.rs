@@ -290,8 +290,18 @@ async fn count_kept_runs(storage: &JobsStorageConfig, job: &str) -> usize {
         .len()
 }
 
-/// The jobs section over `services`, each `(label, storage)`.
+/// The jobs section over `services`, each `(label, storage)`, none of them the shift service.
 async fn connect_section(services: Vec<(&str, JobsStorageConfig)>, trace_link_template: Option<&str>) -> JobsSection {
+    connect_section_with_shift(services, trace_link_template, None).await
+}
+
+/// The jobs section over `services`, each `(label, storage)`, with `shift_service` the label of
+/// the one that keeps the signals' shift jobs.
+async fn connect_section_with_shift(
+    services: Vec<(&str, JobsStorageConfig)>,
+    trace_link_template: Option<&str>,
+    shift_service: Option<&str>,
+) -> JobsSection {
     let config = JobsConfig {
         services: services
             .into_iter()
@@ -301,6 +311,7 @@ async fn connect_section(services: Vec<(&str, JobsStorageConfig)>, trace_link_te
             })
             .collect(),
         trace_link_template: trace_link_template.map(str::to_string),
+        shift_service: shift_service.map(str::to_string),
     };
     JobsSection::connect(&config).await.expect("the section's config is valid")
 }
@@ -1140,7 +1151,10 @@ async fn pipeline_links_a_signal_to_its_shift_job() {
     let store = JobStore::start().await;
     let shift = store.storage("shift-state");
     run_completed_job(&shift, "shift_logs").await;
-    let console = Console::start(Some(connect_section(vec![("shift", shift)], None).await)).await;
+    let console = Console::start(Some(
+        connect_section_with_shift(vec![("shift", shift)], None, Some("shift")).await,
+    ))
+    .await;
 
     let (_, pipeline) = console.get("/").await;
     let newest = console.request("/jobs/newest-run?job=shift_logs").await;
@@ -1157,6 +1171,25 @@ async fn pipeline_links_a_signal_to_its_shift_job() {
     assert_eq!(newest.status(), StatusCode::SEE_OTHER);
     assert_eq!(newest.headers()[header::LOCATION], "/jobs/shift/shift_logs/runs/1");
     assert_eq!(missing_status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn pipeline_links_no_shift_job_without_a_shift_service() {
+    // Only maintain's services are listed, so no store keeps a shift job: a link would always
+    // land on "not found".
+    let store = JobStore::start().await;
+    let compaction = store.storage("compaction-state");
+    run_completed_job(&compaction, "compact_logs").await;
+    let console = Console::start(Some(connect_section(vec![("compaction", compaction)], None).await)).await;
+
+    let (status, pipeline) = console.get("/").await;
+
+    assert_eq!(status, StatusCode::OK, "{pipeline}");
+    assert!(
+        pipeline.contains(r#"href="/jobs""#),
+        "the Jobs section is shown: {pipeline}"
+    );
+    assert!(!pipeline.contains("/jobs/newest-run"), "{pipeline}");
 }
 
 /// The code of the task `find_culprit` picks in `run` at `now`.

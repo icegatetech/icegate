@@ -566,6 +566,7 @@ mod tests {
                 storage,
             }],
             trace_link_template: None,
+            shift_service: None,
         };
 
         let connected = JobsReader::connect(&config).await;

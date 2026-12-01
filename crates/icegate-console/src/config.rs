@@ -54,6 +54,10 @@ pub struct JobsConfig {
     /// console links no trace.
     #[serde(default)]
     pub trace_link_template: Option<String>,
+    /// Label of the service among `services` whose store keeps ingest's shift jobs. Absent means
+    /// none of them does.
+    #[serde(default)]
+    pub shift_service: Option<String>,
 }
 
 /// One service whose job state the console reads.
@@ -134,8 +138,8 @@ impl JobsConfig {
     /// The placeholder a trace link template must carry.
     const TRACE_ID_PLACEHOLDER: &'static str = "{trace_id}";
 
-    /// Check that there is a service to show, that each is named once, and that each storage
-    /// and the trace link template are usable.
+    /// Check that there is a service to show, that each is named once, that each storage and
+    /// the trace link template are usable, and that the shift service is one of the services.
     ///
     /// # Errors
     ///
@@ -161,6 +165,13 @@ impl JobsConfig {
                 .storage
                 .validate(&format!("jobs.services[{index}].storage"))
                 .map_err(into_config_error)?;
+        }
+        if let Some(shift_service) = &self.shift_service
+            && !labels.contains(shift_service.as_str())
+        {
+            return Err(ConsoleError::Config(format!(
+                "jobs.shift_service {shift_service:?} names no service of jobs.services"
+            )));
         }
         if let Some(template) = &self.trace_link_template
             && !template.contains(Self::TRACE_ID_PLACEHOLDER)

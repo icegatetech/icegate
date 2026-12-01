@@ -37,6 +37,9 @@ http:
 # reads with the `AWS_*` credentials of its Compose service. Keys and defaults:
 # `icegate_console::config::JobsConfig`.
 jobs:
+  # The service whose store keeps ingest's shift jobs: the Pipeline links each
+  # signal's shift job only when one is named.
+  shift_service: shift
   # A job's trace opens in Grafana Explore on the Jaeger datasource (`uid: jaeger`
   # in config/docker/grafana/provisioning/datasources/datasources.yaml), where
   # the services' own traces go (`tracing.otlp_endpoint` of the other configs).

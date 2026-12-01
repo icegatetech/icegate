@@ -39,7 +39,11 @@ pub async fn show_pipeline(State(state): State<AppState>, headers: HeaderMap) ->
             refresh_url: Some(PIPELINE_PATH.to_string()),
             ancestors: Vec::new(),
         },
-        render_signals(&readings, state.jobs.is_some(), now),
+        render_signals(
+            &readings,
+            state.jobs.as_ref().is_some_and(|section| section.has_shift_service),
+            now,
+        ),
     );
     respond(&headers, StatusCode::OK, &page, panel)
 }
@@ -60,9 +64,9 @@ const TABLE_COLUMN: &str = "Table";
 /// table. Below `sm` each signal is a block of stacked cells (`data-stack-rows` in
 /// `assets/app.css`) and the table head is hidden, so every cell opens with its column's label.
 ///
-/// When `is_jobs_shown`, the shift's state links to the newest run of the signal's shift job,
-/// found when the link is followed: the pipeline reads no job state itself.
-fn render_signals(readings: &[SignalReading], is_jobs_shown: bool, now: DateTime<Utc>) -> Markup {
+/// When `is_shift_job_linked`, the shift's state links to the newest run of the signal's shift
+/// job, found when the link is followed: the pipeline reads no job state itself.
+fn render_signals(readings: &[SignalReading], is_shift_job_linked: bool, now: DateTime<Utc>) -> Markup {
     html! {
         div class="table-container" data-stack-rows {
             table class="table" {
@@ -92,7 +96,7 @@ fn render_signals(readings: &[SignalReading], is_jobs_shown: bool, now: DateTime
                                     &reading.shift,
                                     reading.is_committed_segment_held,
                                 ))
-                                @if is_jobs_shown {
+                                @if is_shift_job_linked {
                                     p class="text-sm sm:text-center" {
                                         a href=(build_newest_run_url(reading.signal.shift_job)) {
                                             "newest run of " (reading.signal.shift_job)

@@ -22,7 +22,7 @@ The console is an operator tool for one deployment.
 
 | Screen | Path | Shows |
 |--------|------|-------|
-| Pipeline | `/` | One row per signal, left to right as the data flows: the WAL topic with what waits in it, the shift as an arrow from topic to table carrying the shift state, and the table led by the age of its last shift commit. A signal whose read fails shows the failure in its own row and leaves the others intact. With a `jobs` block, the shift also links to the newest run of the signal's shift job. |
+| Pipeline | `/` | One row per signal, left to right as the data flows: the WAL topic with what waits in it, the shift as an arrow from topic to table carrying the shift state, and the table led by the age of its last shift commit. A signal whose read fails shows the failure in its own row and leaves the others intact. When the `jobs` block names its `shift_service`, the shift also links to the newest run of the signal's shift job; the link is resolved when followed, and answers not found while no store keeps a run of that job. |
 | Queue | `/queue` | One summary per WAL topic. |
 | Topic | `/queue/{topic}` | The whole listing of one topic, newest first, paginated, and a link to the table it shifts into. Each segment is marked `shifted` or `pending` against the committed offset, and a shifted one names the snapshot that moved it while the table still records that. |
 | Segment | `/queue/{topic}/segments/{offset}` | The segment's object facts, whether it is shifted and by which snapshot, the segments beside it, and its Parquet footer. A segment below the oldest the WAL holds, or above the newest, gets a page saying so with a link to that segment; one missing from inside the WAL is shown as a failure. |

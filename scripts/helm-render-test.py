@@ -963,6 +963,29 @@ def check_console_job_services() -> None:
         ok("console invents no prefix for a job whose values have none")
 
 
+def check_console_shift_service() -> None:
+    """The console names shift its shift service exactly while ingest runs it.
+
+    The Pipeline links a signal's shift job only when a shift service is named, so a name
+    without ingest would link into a service the console does not list.
+    """
+    maintain_args = ("--set", "maintain.enabled=true", "--set", "maintain.tracing.otlpEndpoint=http://otel:4317")
+    for description, args, want in (
+        ("with ingest on", (), "shift"),
+        ("with ingest off and maintain on", ("--set", "ingest.enabled=false", *maintain_args), None),
+    ):
+        jobs = read_component_config(render_chart("--set", "console.enabled=true", *args), "console.yaml").get("jobs")
+        got = (jobs or {}).get("shift_service")
+        if jobs is None:
+            fail(f"console {description} must carry a jobs block, it carries none")
+        elif got != want:
+            fail(f"console shift_service {description} must be {want!r}, it is {got!r}")
+        elif want is not None and want not in [service["label"] for service in jobs["services"]]:
+            fail(f"console shift_service {description} names {want!r}, which no listed service carries")
+        else:
+            ok(f"console shift_service {description} is {want!r}")
+
+
 def check_console_trace_link_template() -> None:
     """The console's trace link is rendered when the values set one and left out otherwise."""
     template = "http://grafana/explore?trace={trace_id}"
@@ -1811,6 +1834,7 @@ check_notes()
 check_pod_extensions()
 check_jobs_storage_endpoint()
 check_console_job_services()
+check_console_shift_service()
 check_console_trace_link_template()
 check_image_digests()
 check_digest_format_refused()

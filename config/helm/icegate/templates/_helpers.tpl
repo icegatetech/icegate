@@ -246,7 +246,8 @@ Each service's storage is read from the values the service itself is configured 
 reads the state the service writes. A service is listed only when its component runs: shift
 with ingest, the maintain jobs with maintain, and gc, WAL cleanup and pricing only when their
 own switch is on. Nothing is rendered when no service runs, so the console starts without a
-jobs view.
+jobs view. Shift is named the shift service only while ingest runs it, so the console's
+Pipeline links a signal's shift job only then.
 
 A prefix a job's values leave out is rendered empty, not filled in: the console requires
 every prefix and refuses to start on a missing or empty one.
@@ -258,8 +259,10 @@ Usage: include "icegate.consoleJobsYaml" .
 {{- define "icegate.consoleJobsYaml" -}}
 {{- $values := .Values -}}
 {{- $services := list -}}
-{{- if (default dict $values.ingest).enabled -}}
-{{- $services = append $services (dict "label" "shift" "storage" $values.ingest.shift.jobsmanager.storage) -}}
+{{- $shiftLabel := "shift" -}}
+{{- $isShiftRun := (default dict $values.ingest).enabled -}}
+{{- if $isShiftRun -}}
+{{- $services = append $services (dict "label" $shiftLabel "storage" $values.ingest.shift.jobsmanager.storage) -}}
 {{- end -}}
 {{- if (default dict $values.maintain).enabled -}}
 {{- $services = append $services (dict "label" "compaction" "storage" $values.maintain.compaction.jobsmanager.storage) -}}
@@ -277,6 +280,9 @@ Usage: include "icegate.consoleJobsYaml" .
 jobs:
   {{- with (default dict (default dict $values.console).jobs).traceLinkTemplate }}
   trace_link_template: {{ . | quote }}
+  {{- end }}
+  {{- if $isShiftRun }}
+  shift_service: {{ $shiftLabel | quote }}
   {{- end }}
   services:
     {{- range $services }}
