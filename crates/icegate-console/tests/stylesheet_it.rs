@@ -78,18 +78,54 @@ fn collect_selectors(css: &str) -> Vec<String> {
     selectors
 }
 
+/// Whether `character` can continue a CSS identifier (CSS Syntax, "ident code point"; escapes
+/// are not read).
+fn is_name_char(character: char) -> bool {
+    character.is_ascii_alphanumeric() || character == '-' || character == '_' || !character.is_ascii()
+}
+
+/// Whether `name` opens with a CSS identifier (CSS Syntax, "would start an identifier"): a
+/// letter, `_` or non-ASCII character, or a `-` before one of those or before a second `-`.
+fn starts_identifier(name: &str) -> bool {
+    let is_name_start = |character: char| character.is_ascii_alphabetic() || character == '_' || !character.is_ascii();
+    let mut characters = name.chars();
+    match characters.next() {
+        Some('-') => characters.next().is_some_and(|second| second == '-' || is_name_start(second)),
+        Some(first) => is_name_start(first),
+        None => false,
+    }
+}
+
 /// The hooks `selector` selects on: each class, as `.name`, and each attribute, as its name.
+///
+/// A quoted attribute value is text: a `.` or `[` inside one names no hook.
 fn collect_hooks(selector: &str) -> BTreeSet<String> {
-    let is_name_char = |character: char| character.is_ascii_alphanumeric() || character == '-' || character == '_';
     let mut hooks = BTreeSet::new();
+    // The quote that opened the value being skipped, and whether the character before was a
+    // backslash, which keeps a quote it precedes from closing the value.
+    let mut open_quote: Option<char> = None;
+    let mut is_escaped = false;
     for (index, character) in selector.char_indices() {
-        let start = match character {
-            '.' | '[' => index + 1,
-            _ => continue,
-        };
-        let name: String = selector[start..].chars().take_while(|&next| is_name_char(next)).collect();
-        if name.chars().next().is_some_and(|first| first.is_ascii_alphabetic()) {
-            hooks.insert(if character == '.' { format!(".{name}") } else { name });
+        if let Some(quote) = open_quote {
+            if is_escaped {
+                is_escaped = false;
+            } else if character == '\\' {
+                is_escaped = true;
+            } else if character == quote {
+                open_quote = None;
+            }
+            continue;
+        }
+        match character {
+            '"' | '\'' => open_quote = Some(character),
+            '.' | '[' => {
+                let start = index + character.len_utf8();
+                let name: String = selector[start..].chars().take_while(|&next| is_name_char(next)).collect();
+                if starts_identifier(&name) {
+                    hooks.insert(if character == '.' { format!(".{name}") } else { name });
+                }
+            }
+            _ => {}
         }
     }
     hooks
@@ -119,7 +155,9 @@ fn stylesheet_selects_only_basecoat_htmx_and_documented_gap_hooks() {
 
 #[test]
 fn hooks_are_read_from_selectors_only() {
-    let css = "/* .commented */ .card > [data-x=\"1\"] .b, a:not(.c) { @apply mt-2 max-sm:block; color: red; }\n@layer components { .d::after {} }";
+    // A quoted attribute value is text, not a selector: `.example` and `[x]` inside one name
+    // nothing, while the class inside `:not(...)` is a hook.
+    let css = "/* .commented */ .card > [data-x=\"1\"] .b, a:not(.c) { @apply mt-2 max-sm:block; color: red; }\n@layer components { .d::after {} }\n[data-copy=\".example\"] [data-y='[x] .z'], [data-w=\"a\\\".v\"]:not(.e) {}";
 
     let hooks: BTreeSet<String> = collect_selectors(css)
         .iter()
@@ -128,6 +166,37 @@ fn hooks_are_read_from_selectors_only() {
 
     assert_eq!(
         hooks,
-        [".card", "data-x", ".b", ".c", ".d"].map(String::from).into_iter().collect()
+        [
+            ".card",
+            "data-x",
+            ".b",
+            ".c",
+            ".d",
+            "data-copy",
+            "data-y",
+            "data-w",
+            ".e"
+        ]
+        .map(String::from)
+        .into_iter()
+        .collect()
+    );
+}
+
+#[test]
+fn hooks_may_start_with_an_underscore_or_a_dash() {
+    // CSS identifiers may open with `_`, or with `-` before a letter or `_`; a class written
+    // so is a hook like any other, and is rejected when undocumented. A `-` before a digit
+    // starts no identifier.
+    let css = "._custom, .-lead, .-_x, .-9 {}";
+
+    let hooks: BTreeSet<String> = collect_selectors(css)
+        .iter()
+        .flat_map(|selector| collect_hooks(selector))
+        .collect();
+
+    assert_eq!(
+        hooks,
+        ["._custom", ".-lead", ".-_x"].map(String::from).into_iter().collect()
     );
 }
