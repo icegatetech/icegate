@@ -43,7 +43,8 @@ pub enum TaskWork {
         /// Table whose manifests are repacked.
         table: String,
     },
-    /// The task stored no input and no output, as a plan task does.
+    /// Nothing to show: the task stored no input and no output, as a plan task does, or its code
+    /// is one [`describe_task_work`] does not know and it stored no input, whatever its output.
     Nothing,
     /// A payload that did not decode, shown as text and marked `raw` by the page.
     Raw(String),
@@ -52,7 +53,9 @@ pub enum TaskWork {
 /// Describes what a task worked on from its stored input and output.
 ///
 /// Never fails: bytes that are not the payload the task's code promises become
-/// [`TaskWork::Raw`] as lossy UTF-8 text, so a non-empty payload is never hidden.
+/// [`TaskWork::Raw`] as lossy UTF-8 text, so a non-empty payload of a code it knows is never
+/// hidden. Of a code it does not know only the input is shown: an output beside an empty input
+/// gives [`TaskWork::Nothing`].
 ///
 /// - An empty input and an empty output give [`TaskWork::Nothing`] for every code.
 /// - For a known code, an empty input with a non-empty output shows the output as `Raw`, and an

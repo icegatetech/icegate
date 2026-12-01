@@ -660,11 +660,10 @@ async fn run_page_links_the_segments_the_wal_holds_and_the_commit_snapshot() {
 /// as the global subscriber, so the pool's executions record the trace this layer gives them.
 /// The tracer exports nothing.
 ///
-/// Global rather than the test thread's default: with one dispatcher registered, tracing-core
-/// decides whether a callsite is enabled by the default of whichever thread reaches it first, and
-/// the cases running beside this one reach the pool's callsites on threads without the layer,
-/// which disables them for this case as well. No other case reads a trace, so the layer changes
-/// nothing for them.
+/// Global rather than the test thread's default: installed as the thread's default, the layer left
+/// the pool's spans unrecorded whenever other cases ran beside this one - the executor read an
+/// all-zero trace id - while this case alone read a real one. No other case reads a trace, so the
+/// layer changes nothing for them.
 fn install_opentelemetry_layer() {
     use opentelemetry::trace::TracerProvider as _;
     use tracing_subscriber::layer::SubscriberExt as _;

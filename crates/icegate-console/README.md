@@ -109,21 +109,18 @@ that stops answering fails only its own rows.
 
 ### Health
 
-A job's health is judged from its newest run and the spacing of its runs, by `judge_health` in
-[`src/jobs/health.rs`](src/jobs/health.rs), which documents the rules and the order they win in.
-Red is kept for faults, as on the pipeline's arrow:
+A job's health is judged from its newest run and the spacing of its runs. When each label
+applies, and which wins when several do, is documented on `JobHealth`, `judge_health` and
+`QUIET_AFTER_GAPS` in [`src/jobs/health.rs`](src/jobs/health.rs). Red is kept for faults, as on
+the pipeline's arrow:
 
-| Health | Meaning for an operator | Severity |
-|--------|-------------------------|----------|
-| ok | The newest run completed, or runs with every lease live. | settled |
-| retrying | A task was refused and will be started again. Its last error says why. | waiting |
-| stuck | A task's lease ran out and no worker has taken it over, or a task outlived its maximum lifetime. | fault |
-| failed | The newest run failed. | fault |
-| quiet | No run was written for several times the job's own spacing between runs, and no task holds a live lease. The page says since when. | waiting |
-
-Quiet is never red: the console is not told which jobs should run, and a job switched off stops
-writing runs just as one whose service died does. The spacing is measured from the runs the store
-keeps, so a job with fewer than two runs is never quiet.
+| Health | Severity |
+|--------|----------|
+| ok | settled |
+| retrying | waiting |
+| stuck | fault |
+| failed | fault |
+| quiet | waiting |
 
 ### What a task worked on
 

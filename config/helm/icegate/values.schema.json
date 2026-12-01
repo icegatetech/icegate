@@ -104,7 +104,7 @@
     "console": {
       "type": ["object", "null"],
       "additionalProperties": true,
-      "description": "Read-only web UI over the catalog, the WAL and the shift progress.",
+      "description": "Read-only web UI over the catalog, the WAL, the shift progress and the services' jobs.",
       "properties": {
         "enabled": { "type": ["boolean", "null"], "description": "Deploy the console." },
         "replicaCount": { "type": ["integer", "null"], "description": "Number of replicas." },

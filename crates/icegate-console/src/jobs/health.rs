@@ -14,7 +14,9 @@ use jobmanager::{JobRun, JobStatus, TaskCondition, TaskRun};
 /// switched off on purpose, and storage cannot tell that from a service that died.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobHealth {
-    /// Settled: the newest run completed, or runs with every lease live.
+    /// Settled: none of the other variants applies. That is a newest run that completed, even
+    /// one where a dependent survived a task refused for good; one whose tasks hold live leases;
+    /// and a recent one where no task holds a lease, such as one between two tasks.
     Ok,
     /// Waiting: a task was refused and is to be started again.
     Retrying,
@@ -80,7 +82,9 @@ impl TaskTrouble {
 ///    ([`TaskCondition::Running`]): a task at work is the job running, not silent, however long
 ///    since the run was written. A job whose cadence cannot be measured - fewer than two runs
 ///    written, or no positive median gap between them - is never quiet.
-/// 5. [`JobHealth::Ok`] otherwise: a run that completed, or one running with live leases.
+/// 5. [`JobHealth::Ok`] when none of the above applies: a run that completed, even past a task
+///    refused for good that a dependent survived; one running with live leases; or a recent one
+///    where no task holds a lease.
 pub fn judge_health(
     status: &JobStatus,
     conditions: &[TaskCondition],
