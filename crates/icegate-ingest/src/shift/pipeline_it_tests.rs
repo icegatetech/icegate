@@ -53,7 +53,9 @@ use icegate_common::{
     testing::{S3TestContainer, create_s3_bucket, create_s3_object_store},
 };
 use icegate_queue::{ParquetQueueReader, PreparedWalRowGroup, QueueConfig, QueueWriter, WriteRequest, channel};
-use jobmanager::{JobCode, JobRun, JobStateReader, S3Config, TaskRun, TaskStatus};
+use jobmanager::{
+    Baggage, JobCode, JobRun, JobStateReader, JobsManager, S3Config, TaskDefinition, TaskRun, TaskStatus,
+};
 use opentelemetry_proto::tonic::{
     collector::{
         logs::v1::ExportLogsServiceRequest, metrics::v1::ExportMetricsServiceRequest,
@@ -73,10 +75,14 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    CURRENT_PLANNER_PARTITION_SPEC, IcebergStorage, SHIFT_COMMIT_TASK_CODE, ShiftConfig, ShiftJobSpec, Shifter,
-    ShifterHandle,
+    CURRENT_PLANNER_PARTITION_SPEC, CommitExecutor, CommitInput, IcebergStorage, SHIFT_COMMIT_TASK_CODE, ShiftConfig,
+    ShiftJobSpec, Shifter, ShifterHandle,
+    commit_runner::CommitTaskRunnerImpl,
     iceberg_storage::WriteTarget,
-    test_utils::{expected_row_bodies, log_sort_key_cmp, read_parquet_output_rows, two_tenant_ingest_batches},
+    test_utils::{
+        RecordingStorage, expected_row_bodies, generous_timeouts, log_sort_key_cmp, read_parquet_output_rows,
+        two_tenant_ingest_batches,
+    },
 };
 use crate::{
     infra::metrics::ShiftMetrics,
@@ -98,6 +104,9 @@ const COMMIT_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Interval between snapshot polls while waiting for the commit task to publish its snapshot.
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Highest WAL offset of the run a commit task commits when the table already carries it.
+const ALREADY_COMMITTED_OFFSET: u64 = 120;
 
 /// The shifted `logs` rows of one parquet file, in the physical order the file stores them.
 struct CommittedFile {
@@ -273,7 +282,7 @@ async fn wait_for_committed_offset(catalog: &Arc<dyn Catalog>, ident: &TableIden
 }
 
 /// The newest iteration of `job_code` the job state holds, `None` while it holds none.
-pub(super) async fn read_newest_run(reader: &JobStateReader, job_code: &JobCode) -> Option<JobRun> {
+async fn read_newest_run(reader: &JobStateReader, job_code: &JobCode) -> Option<JobRun> {
     let cancel_token = CancellationToken::new();
     let iterations = reader
         .list_iterations(job_code, &cancel_token)
@@ -495,6 +504,76 @@ async fn the_commit_snapshot_names_the_commit_task() {
     assert_eq!(baggage.get(WAL_TOPIC_KEY).map(String::as_str), Some("logs"));
     assert_eq!(baggage.get(WAL_OFFSETS_KEY).map(String::as_str), Some("0-1"));
     assert_eq!(baggage.get(TABLE_KEY).map(String::as_str), Some("logs"));
+}
+
+/// A commit task executed again after its snapshot landed finds its offset committed: it
+/// completes without committing, and records no snapshot id, since it wrote no snapshot.
+///
+/// The pool keeps its job state in object storage, the one place a task's stored baggage is read
+/// back from.
+#[tokio::test]
+async fn an_already_committed_offset_records_no_snapshot_and_succeeds() {
+    let object_storage = start_object_storage().await;
+    let jobs_config = shift_config(&object_storage, &format!("jobs-{}", Uuid::new_v4().simple())).jobsmanager;
+    let storage = Arc::new(RecordingStorage::with_committed_offset(ALREADY_COMMITTED_OFFSET));
+    let commit_runner = Arc::new(CommitTaskRunnerImpl::new(Arc::clone(&storage), LOGS_TOPIC));
+    let commit_input = serde_json::to_vec(&CommitInput {
+        last_offset: ALREADY_COMMITTED_OFFSET,
+        trace_context: None,
+    })
+    .expect("commit input");
+    let mut definition_baggage = Baggage::new();
+    definition_baggage
+        .insert(WAL_TOPIC_KEY, LOGS_TOPIC)
+        .expect("a topic fits the baggage");
+    let commit_timeout = generous_timeouts().commit_timeout(1).expect("commit timeout");
+    let job_code = JobCode::new("shift_logs");
+    let manager = JobsManager::builder()
+        .s3(jobs_config.to_s3_config().expect("job state storage"))
+        .workers(1)
+        .poll_interval(Duration::from_millis(50))
+        .job(job_code.clone(), move |job| {
+            job.max_iterations(1);
+            // One attempt only bounds the wait: a runner that missed the committed offset fails
+            // at its dependency guard on every attempt, so retries would end failed all the same.
+            job.add_task(
+                TaskDefinition::new(SHIFT_COMMIT_TASK_CODE, commit_timeout)
+                    .with_input(commit_input)
+                    .with_baggage(definition_baggage)
+                    .with_max_attempts(1),
+                Arc::new(CommitExecutor::new(commit_runner)),
+            );
+        })
+        .build()
+        .await
+        .expect("commit task pool must build");
+
+    let handle = manager.start().expect("worker pool must start");
+    let completion = tokio::time::timeout(COMMIT_TIMEOUT, handle.wait_for_job_completion(&job_code)).await;
+    handle.shutdown().await.expect("worker pool must shut down");
+    completion
+        .expect("the job must finish inside the bounded wait")
+        .expect("the iteration must reach a terminal state");
+
+    let reader = JobStateReader::s3(jobs_config.to_s3_config().expect("job state storage"))
+        .await
+        .expect("job state reader");
+    let job_run = read_newest_run(&reader, &job_code).await.expect("the iteration is stored");
+    let [commit_task] = job_run.tasks() else {
+        panic!("the job holds one commit task, got {}", job_run.tasks().len());
+    };
+    assert_eq!(commit_task.status(), &TaskStatus::Completed);
+    assert!(
+        storage.commits().await.is_empty(),
+        "an offset already committed must not be committed again"
+    );
+    let baggage = commit_task.baggage();
+    assert_eq!(
+        baggage.get(WAL_TOPIC_KEY).map(String::as_str),
+        Some(LOGS_TOPIC),
+        "the stored baggage must be read back"
+    );
+    assert_eq!(baggage.get(SNAPSHOT_ID_KEY), None);
 }
 
 /// String-valued OTLP attribute.
