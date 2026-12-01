@@ -31,6 +31,7 @@ use icegate_common::{
     WAL_OFFSET_PROPERTY,
     iceberg_write::{WriteConfig, write_record_batches_to_parquet},
     icegate_table_ident,
+    job_baggage::TaskIdentity,
     parquet_writer::ColumnEncoding,
     resolve_committed_offset,
     retrier::{Retrier, RetrierConfig},
@@ -43,6 +44,15 @@ use crate::error::{IngestError, Result};
 
 /// Stream of merge-ordered record batches written to Iceberg.
 pub type BoxRecordBatchStream = Pin<Box<dyn Stream<Item = Result<RecordBatch>> + Send>>;
+
+/// The snapshot a commit wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommittedSnapshot {
+    /// Rows the committed data files hold.
+    pub rows: usize,
+    /// Id of the snapshot, as the table the commit returned names its current one.
+    pub snapshot_id: i64,
+}
 
 /// The table one write attempt loads once: batches are brought to its schema and
 /// written into it, so the two can never come from different loads.
@@ -83,14 +93,21 @@ pub trait Storage: Send + Sync {
     async fn get_data_files(&self, parquet_paths: &[String], cancel_token: &CancellationToken)
     -> Result<Vec<DataFile>>;
 
-    /// Commit data files to Iceberg with the provided offset.
+    /// Commit data files to Iceberg with the provided offset, naming `writer` in the snapshot
+    /// summary, and answer the snapshot written.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there is no data file to commit, when the commit is refused, and when the table
+    /// the commit returns has no current snapshot: the snapshot id is never guessed.
     async fn commit(
         &self,
         data_files: Vec<DataFile>,
         record_type: &str,
         last_offset: u64,
+        writer: &TaskIdentity,
         cancel_token: &CancellationToken,
-    ) -> Result<usize>;
+    ) -> Result<CommittedSnapshot>;
 }
 
 /// Iceberg storage for shift operations.
@@ -225,22 +242,29 @@ impl IcebergStorage {
         Ok(write_record_batches_to_parquet(target.table, cfg, common_stream, cancel_token).await?)
     }
 
-    /// Commits parquet data files to Iceberg with offset tracking.
+    /// Commits parquet data files to Iceberg with offset tracking; see [`Storage::commit`].
     pub async fn commit(
         &self,
         data_files: Vec<DataFile>,
         record_type: &str,
         last_offset: u64,
+        writer: &TaskIdentity,
         cancel_token: &CancellationToken,
-    ) -> Result<usize> {
+    ) -> Result<CommittedSnapshot> {
         let data_files = Arc::new(data_files);
         let record_type = record_type.to_string();
         self.retry(cancel_token, || {
             let data_files = Arc::clone(&data_files);
             let record_type = record_type.clone();
             async move {
-                self.commit_data_files_once(data_files.as_ref().clone(), &record_type, last_offset, cancel_token)
-                    .await
+                self.commit_data_files_once(
+                    data_files.as_ref().clone(),
+                    &record_type,
+                    last_offset,
+                    writer,
+                    cancel_token,
+                )
+                .await
             }
         })
         .await
@@ -251,10 +275,13 @@ impl IcebergStorage {
         data_files: Vec<DataFile>,
         record_type: &str,
         last_offset: u64,
+        writer: &TaskIdentity,
         cancel_token: &CancellationToken,
-    ) -> Result<usize> {
+    ) -> Result<CommittedSnapshot> {
         if data_files.is_empty() {
-            return Ok(0);
+            return Err(IngestError::Shift(
+                "no data files to commit, so there is no snapshot to name".to_string(),
+            ));
         }
 
         let total_rows: u64 = data_files.iter().map(DataFile::record_count).sum();
@@ -275,6 +302,7 @@ impl IcebergStorage {
         let mut snapshot_props = HashMap::new();
         snapshot_props.insert(WAL_OFFSET_PROPERTY.to_string(), last_offset.to_string());
         tracing::debug!("Setting snapshot property: {}={}", WAL_OFFSET_PROPERTY, last_offset);
+        writer.write_summary_properties(&mut snapshot_props);
 
         let append_action = tx
             .fast_append()
@@ -294,15 +322,25 @@ impl IcebergStorage {
             Ok(_) => tracing::debug!("Transaction commit succeeded"),
             Err(e) => tracing::error!("Transaction commit failed: {e}"),
         }
-        commit_result?;
+        let committed_table = commit_result?;
+        // Not retryable: the append has landed, so running it again would duplicate its rows.
+        let snapshot_id = committed_table.metadata().current_snapshot_id().ok_or_else(|| {
+            IngestError::Shift(format!(
+                "the table returned by the commit of offset {last_offset} has no current snapshot"
+            ))
+        })?;
 
         tracing::info!(
-            "Committed {} rows to Iceberg table, offset updated to {}",
+            "Committed {} rows to Iceberg table in snapshot {}, offset updated to {}",
             total_rows,
+            snapshot_id,
             last_offset
         );
 
-        Ok(total_rows)
+        Ok(CommittedSnapshot {
+            rows: total_rows,
+            snapshot_id,
+        })
     }
 
     async fn retry<F, Fut, T>(&self, cancel_token: &CancellationToken, mut op: F) -> Result<T>
@@ -379,9 +417,10 @@ impl Storage for IcebergStorage {
         data_files: Vec<DataFile>,
         record_type: &str,
         last_offset: u64,
+        writer: &TaskIdentity,
         cancel_token: &CancellationToken,
-    ) -> Result<usize> {
-        self.commit(data_files, record_type, last_offset, cancel_token).await
+    ) -> Result<CommittedSnapshot> {
+        self.commit(data_files, record_type, last_offset, writer, cancel_token).await
     }
 }
 
@@ -467,7 +506,7 @@ mod tests {
 
     use iceberg::{ErrorKind, Namespace, NamespaceIdent, TableCommit, TableCreation};
     use icegate_common::{
-        ICEGATE_NAMESPACE, LOGS_TABLE,
+        ICEGATE_NAMESPACE, LOGS_TABLE, LOGS_TOPIC,
         catalog::{CatalogBackend, CatalogBuilder, CatalogConfig, IoHandle},
         schema::{logs_partition_spec, logs_schema, logs_sort_order},
         schema_transition::SchemaTransitionError,
@@ -729,6 +768,36 @@ mod tests {
             next.arrow_schema().field_with_name("environment").is_ok(),
             "the reload refreshes the cache"
         );
+    }
+
+    /// A commit of no data file writes no snapshot, so it has no snapshot id to answer: it fails
+    /// rather than make one up, and leaves the table without a snapshot.
+    #[tokio::test]
+    async fn commit_of_no_data_file_fails_without_writing_a_snapshot() {
+        let catalog = create_memory_logs_catalog().await;
+        let storage = IcebergStorage::new(
+            Arc::clone(&catalog),
+            LOGS_TABLE,
+            &ShiftConfig::default(),
+            64 * 1024 * 1024,
+            &[],
+            &[],
+        );
+
+        let error = storage
+            .commit(
+                Vec::new(),
+                LOGS_TOPIC,
+                7,
+                &TaskIdentity::new("shift_logs", 1, "commit"),
+                &CancellationToken::new(),
+            )
+            .await
+            .err();
+
+        assert!(matches!(error, Some(IngestError::Shift(_))), "got {error:?}");
+        let table = catalog.load_table(&icegate_table_ident(LOGS_TABLE)).await.expect("load table");
+        assert!(table.metadata().current_snapshot().is_none());
     }
 
     /// The Shifter tells a stale cached table from any other write failure by this error's type,

@@ -607,7 +607,6 @@ fn add_shift_shaped_job(
                 segment_offset: offset,
                 row_groups: Vec::new(),
             }],
-            trace_context: None,
         };
         let mut shifts = Vec::with_capacity(2);
         for offset in [first_offset, first_offset + 1] {

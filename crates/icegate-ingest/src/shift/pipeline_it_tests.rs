@@ -33,6 +33,10 @@ use icegate_common::{
     ICEGATE_NAMESPACE, LOGS_TABLE, LOGS_TOPIC, METRICS_TABLE, METRICS_TOPIC, OPERATIONS_TABLE, OPERATIONS_TOPIC,
     SPANS_TABLE, SPANS_TOPIC,
     catalog::{CatalogBackend, CatalogBuilder, CatalogConfig, IoHandle},
+    job_baggage::{
+        JOB_CODE_PROPERTY, JOB_ITERATION_PROPERTY, JOB_TASK_PROPERTY, SNAPSHOT_ID_KEY, TABLE_KEY, WAL_OFFSETS_KEY,
+        WAL_TOPIC_KEY,
+    },
     jobs_storage::JobsStorageConfig,
     list_data_files_with_stats,
     parquet_encoding::{
@@ -49,6 +53,7 @@ use icegate_common::{
     testing::{S3TestContainer, create_s3_bucket, create_s3_object_store},
 };
 use icegate_queue::{ParquetQueueReader, PreparedWalRowGroup, QueueConfig, QueueWriter, WriteRequest, channel};
+use jobmanager::{JobCode, JobRun, JobStateReader, S3Config, TaskRun, TaskStatus};
 use opentelemetry_proto::tonic::{
     collector::{
         logs::v1::ExportLogsServiceRequest, metrics::v1::ExportMetricsServiceRequest,
@@ -68,7 +73,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    CURRENT_PLANNER_PARTITION_SPEC, IcebergStorage, ShiftConfig, ShiftJobSpec, Shifter,
+    CURRENT_PLANNER_PARTITION_SPEC, IcebergStorage, SHIFT_COMMIT_TASK_CODE, ShiftConfig, ShiftJobSpec, Shifter,
+    ShifterHandle,
     iceberg_storage::WriteTarget,
     test_utils::{expected_row_bodies, log_sort_key_cmp, read_parquet_output_rows, two_tenant_ingest_batches},
 };
@@ -266,6 +272,114 @@ async fn wait_for_committed_offset(catalog: &Arc<dyn Catalog>, ident: &TableIden
     }
 }
 
+/// The newest iteration of `job_code` the job state holds, `None` while it holds none.
+pub(super) async fn read_newest_run(reader: &JobStateReader, job_code: &JobCode) -> Option<JobRun> {
+    let cancel_token = CancellationToken::new();
+    let iterations = reader
+        .list_iterations(job_code, &cancel_token)
+        .await
+        .expect("list the iterations of the job");
+    let newest = iterations.first()?;
+    reader
+        .read_iteration(job_code, newest, &cancel_token)
+        .await
+        .expect("read the newest iteration")
+}
+
+/// Poll the job state until the newest iteration of `job_code` holds a completed commit task, and
+/// answer that iteration.
+///
+/// The commit task's baggage is saved with the write that ends its execution, which follows the
+/// snapshot it commits, so a landed snapshot does not yet show the baggage stored.
+async fn wait_for_completed_commit_task(reader: &JobStateReader, job_code: &JobCode) -> JobRun {
+    let deadline = Instant::now() + COMMIT_TIMEOUT;
+    loop {
+        if let Some(job_run) = read_newest_run(reader, job_code).await
+            && job_run
+                .tasks()
+                .iter()
+                .any(|task| task.code().as_str() == SHIFT_COMMIT_TASK_CODE && *task.status() == TaskStatus::Completed)
+        {
+            return job_run;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the commit task of '{}' did not complete within {COMMIT_TIMEOUT:?}",
+            job_code.as_str()
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// The production shifter running one iteration over the two-tenant WAL fixture, and where it
+/// writes.
+struct LogsShiftRun {
+    catalog: Arc<dyn Catalog>,
+    ident: TableIdent,
+    /// The job state the shifter keeps, for a reader of it.
+    jobs_storage: S3Config,
+    handle: ShifterHandle,
+}
+
+/// Write the two-tenant fixture into the `logs` WAL topic, create the `logs` table, and start the
+/// production shifter over both for one iteration.
+///
+/// Two row groups per segment, so a shift task has something to merge across row groups rather
+/// than copying a single sorted block through.
+async fn start_logs_shifter(storage: &ObjectStorage, run_id: &str) -> LogsShiftRun {
+    let segments = two_tenant_ingest_batches()
+        .iter()
+        .map(|batch| {
+            sort_logs(batch, 2, None)
+                .expect("prepare WAL segment")
+                .expect("segment row groups")
+                .write_request
+                .row_groups
+        })
+        .collect();
+    let queue_reader = write_wal_segments(
+        storage,
+        &format!("wal-{run_id}"),
+        LOGS_TOPIC,
+        (LOGS_BLOOM_COLUMNS, LOGS_COLUMN_ENCODINGS),
+        segments,
+    )
+    .await;
+    let (catalog, ident) = create_logs_table(storage, &format!("catalog-{run_id}")).await;
+
+    let config = shift_config(storage, &format!("jobs-{run_id}"));
+    let jobs_storage = config.jobsmanager.to_s3_config().expect("job state storage");
+    let reader_storage = config.jobsmanager.to_s3_config().expect("job state storage");
+    let jobs = &[ShiftJobSpec {
+        job_name: "shift_logs",
+        topic: LOGS_TOPIC,
+        table: LOGS_TABLE,
+        descriptor: SortColumnsDescriptor::logs().expect("logs descriptor"),
+        planner_partition_spec: &CURRENT_PLANNER_PARTITION_SPEC,
+        bloom_filter_columns: LOGS_BLOOM_COLUMNS,
+        column_encodings: LOGS_COLUMN_ENCODINGS,
+    }];
+    let shifter = Shifter::new_with_max_iterations(
+        Arc::clone(&catalog),
+        queue_reader,
+        Arc::new(config),
+        jobs_storage,
+        ShiftMetrics::new_disabled(),
+        Arc::new(jobmanager::NoopMetrics),
+        jobs,
+        Some(1),
+    )
+    .await
+    .expect("build the production shifter");
+
+    LogsShiftRun {
+        catalog,
+        ident,
+        jobs_storage: reader_storage,
+        handle: shifter.start().expect("start the shifter"),
+    }
+}
+
 /// Read every parquet file the current snapshot references, decoded into its tenant and its rows
 /// in physical order.
 async fn read_committed_files(table: &Table) -> Vec<CommittedFile> {
@@ -310,62 +424,21 @@ async fn read_committed_files(table: &Table) -> Vec<CommittedFile> {
 async fn the_production_shifter_commits_every_tenant_of_the_wal_in_sort_key_order() {
     let storage = start_object_storage().await;
     let run_id = Uuid::new_v4().simple().to_string();
-    // Two row groups per segment, so a shift task has something to merge across row groups
-    // rather than copying a single sorted block through.
-    let segments = two_tenant_ingest_batches()
-        .iter()
-        .map(|batch| {
-            sort_logs(batch, 2, None)
-                .expect("prepare WAL segment")
-                .expect("segment row groups")
-                .write_request
-                .row_groups
-        })
-        .collect();
-    let queue_reader = write_wal_segments(
-        &storage,
-        &format!("wal-{run_id}"),
-        LOGS_TOPIC,
-        (LOGS_BLOOM_COLUMNS, LOGS_COLUMN_ENCODINGS),
-        segments,
-    )
-    .await;
-    let (catalog, ident) = create_logs_table(&storage, &format!("catalog-{run_id}")).await;
+    let shift_run = start_logs_shifter(&storage, &run_id).await;
 
-    let config = shift_config(&storage, &format!("jobs-{run_id}"));
-    let jobs_storage = config.jobsmanager.to_s3_config().expect("job state storage");
-    let jobs = &[ShiftJobSpec {
-        job_name: "shift_logs",
-        topic: LOGS_TOPIC,
-        table: LOGS_TABLE,
-        descriptor: SortColumnsDescriptor::logs().expect("logs descriptor"),
-        planner_partition_spec: &CURRENT_PLANNER_PARTITION_SPEC,
-        bloom_filter_columns: LOGS_BLOOM_COLUMNS,
-        column_encodings: LOGS_COLUMN_ENCODINGS,
-    }];
-    let shifter = Shifter::new_with_max_iterations(
-        Arc::clone(&catalog),
-        queue_reader,
-        Arc::new(config),
-        jobs_storage,
-        ShiftMetrics::new_disabled(),
-        Arc::new(jobmanager::NoopMetrics),
-        jobs,
-        Some(1),
-    )
-    .await
-    .expect("build the production shifter");
-
-    let handle = shifter.start().expect("start the shifter");
-    let committed_offset = wait_for_committed_offset(&catalog, &ident).await;
-    handle.shutdown().await.expect("shut the shifter down");
+    let committed_offset = wait_for_committed_offset(&shift_run.catalog, &shift_run.ident).await;
+    shift_run.handle.shutdown().await.expect("shut the shifter down");
 
     assert_eq!(
         committed_offset, FIXTURE_LAST_OFFSET,
         "the snapshot must claim the highest WAL offset the plan task saw"
     );
 
-    let table = catalog.load_table(&ident).await.expect("load committed logs table");
+    let table = shift_run
+        .catalog
+        .load_table(&shift_run.ident)
+        .await
+        .expect("load committed logs table");
     let committed = read_committed_files(&table).await;
     assert_eq!(
         committed.iter().map(|file| file.tenant_id.as_str()).collect::<Vec<_>>(),
@@ -380,6 +453,48 @@ async fn the_production_shifter_commits_every_tenant_of_the_wal_in_sort_key_orde
             file.tenant_id
         );
     }
+}
+
+/// The commit task names itself in the snapshot it writes and records that snapshot's id in its
+/// baggage, so the snapshot leads to the task that wrote it and the task to its snapshot. The
+/// commit task's baggage also holds what the plan task defined it with: the run and the table.
+///
+/// This is the production commit task, so it is what exercises building the task identity from a
+/// real task execution and recording execution baggage through it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_commit_snapshot_names_the_commit_task() {
+    let storage = start_object_storage().await;
+    let run_id = Uuid::new_v4().simple().to_string();
+    let shift_run = start_logs_shifter(&storage, &run_id).await;
+    let reader = JobStateReader::s3(shift_run.jobs_storage).await.expect("job state reader");
+
+    let job_run = wait_for_completed_commit_task(&reader, &JobCode::new("shift_logs")).await;
+    shift_run.handle.shutdown().await.expect("shut the shifter down");
+
+    let commit_tasks: Vec<&TaskRun> = job_run
+        .tasks()
+        .iter()
+        .filter(|task| task.code().as_str() == SHIFT_COMMIT_TASK_CODE)
+        .collect();
+    let [commit_task] = commit_tasks.as_slice() else {
+        panic!("one iteration plans one commit task, got {}", commit_tasks.len());
+    };
+    let table = shift_run
+        .catalog
+        .load_table(&shift_run.ident)
+        .await
+        .expect("load committed logs table");
+    let snapshot = table.metadata().current_snapshot().expect("the commit task wrote a snapshot");
+    let summary = &snapshot.summary().additional_properties;
+    assert_eq!(job_run.iter_num(), 1, "a fresh job state starts at iteration 1");
+    assert_eq!(summary.get(JOB_CODE_PROPERTY).map(String::as_str), Some("shift_logs"));
+    assert_eq!(summary.get(JOB_ITERATION_PROPERTY).map(String::as_str), Some("1"));
+    assert_eq!(summary.get(JOB_TASK_PROPERTY), Some(&commit_task.id().to_string()));
+    let baggage = commit_task.baggage();
+    assert_eq!(baggage.get(SNAPSHOT_ID_KEY), Some(&snapshot.snapshot_id().to_string()));
+    assert_eq!(baggage.get(WAL_TOPIC_KEY).map(String::as_str), Some("logs"));
+    assert_eq!(baggage.get(WAL_OFFSETS_KEY).map(String::as_str), Some("0-1"));
+    assert_eq!(baggage.get(TABLE_KEY).map(String::as_str), Some("logs"));
 }
 
 /// String-valued OTLP attribute.

@@ -25,6 +25,7 @@ use iceberg::{
 use icegate_common::{
     ICEGATE_NAMESPACE,
     catalog::{CatalogBackend, CatalogBuilder, CatalogConfig, IoHandle},
+    job_baggage::TaskIdentity,
     schema::{
         COL_BODY, COL_INGESTED_TIMESTAMP, COL_LOG_ATTRIBUTES, COL_OBSERVED_TIMESTAMP, COL_RESOURCE_ATTRIBUTES,
         COL_SCOPE_ATTRIBUTES, COL_SERVICE_NAME, COL_SEVERITY_TEXT, COL_SPAN_ID, COL_TENANT_ID, COL_TIMESTAMP,
@@ -44,7 +45,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    iceberg_storage::{BoxRecordBatchStream, CachedTable, IcebergStorage, Storage, WriteTarget, WrittenDataFiles},
+    iceberg_storage::{
+        BoxRecordBatchStream, CachedTable, CommittedSnapshot, IcebergStorage, Storage, WriteTarget, WrittenDataFiles,
+    },
     plan_runner::{PLAN_FIELD_BOUNDARY_RANGE, PLAN_FIELD_TENANT_ID, PLAN_FIELD_TIMESTAMP_RANGE},
     timeout::TimeoutEstimator,
 };
@@ -190,6 +193,15 @@ impl RecordingStorage {
         }
     }
 
+    /// Storage whose table already holds a snapshot committing `committed_offset`, as a commit task
+    /// executed again after its snapshot landed finds it.
+    pub(super) fn with_committed_offset(committed_offset: u64) -> Self {
+        Self {
+            committed_offset: Mutex::new(Some(committed_offset)),
+            ..Self::default()
+        }
+    }
+
     /// Calls the pipeline made, in arrival order.
     pub(super) async fn calls(&self) -> Vec<StorageCall> {
         self.calls.lock().await.clone()
@@ -293,13 +305,15 @@ impl Storage for RecordingStorage {
         Ok(parquet_paths.iter().map(|path| data_file(path, 1)).collect())
     }
 
+    /// The snapshot id a commit answers with is its position among the commit calls, from 1.
     async fn commit(
         &self,
         data_files: Vec<DataFile>,
         _record_type: &str,
         last_offset: u64,
+        _writer: &TaskIdentity,
         _cancel_token: &CancellationToken,
-    ) -> Result<usize> {
+    ) -> Result<CommittedSnapshot> {
         let commit_count = self.commit_calls.fetch_add(1, Ordering::SeqCst) + 1;
         if self.fault == StorageFault::Commit {
             return Err(crate::error::IngestError::Shift("commit failure".to_string()));
@@ -314,7 +328,10 @@ impl Storage for RecordingStorage {
         if self.fault == StorageFault::CommitResponseLostOnce && commit_count == 1 {
             return Err(crate::error::IngestError::Shift("commit response lost".to_string()));
         }
-        Ok(data_files.len())
+        Ok(CommittedSnapshot {
+            rows: data_files.len(),
+            snapshot_id: i64::try_from(commit_count).expect("a test commits far fewer than i64::MAX times"),
+        })
     }
 }
 
@@ -382,9 +399,12 @@ impl Storage for IcebergStorageWithHistory {
         data_files: Vec<DataFile>,
         record_type: &str,
         last_offset: u64,
+        writer: &TaskIdentity,
         cancel_token: &CancellationToken,
-    ) -> Result<usize> {
-        self.inner.commit(data_files, record_type, last_offset, cancel_token).await
+    ) -> Result<CommittedSnapshot> {
+        self.inner
+            .commit(data_files, record_type, last_offset, writer, cancel_token)
+            .await
     }
 }
 
