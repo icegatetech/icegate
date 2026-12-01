@@ -8,8 +8,8 @@ use chrono::{DateTime, Utc};
 use maud::{Markup, html};
 
 use super::{
-    JOBS_PATH, build_job_url, build_page, build_run_url, find_section, format_run_number, judge_run_health,
-    render_culprit, render_health, render_last_error, render_trace_link,
+    CULPRIT_LABEL, JOBS_PATH, LAST_ERROR_COLUMN, TRACE_COLUMN, build_job_url, build_page, build_run_url, find_section,
+    format_run_number, judge_run_health, render_culprit, render_health, render_last_error, render_trace_link,
 };
 use crate::jobs::{JobSummary, ServiceJobs, find_culprit};
 use crate::server::AppState;
@@ -28,16 +28,6 @@ const STATUS_COLUMN: &str = "Status";
 
 /// Head of the overview's fourth column, and that cell's label on a phone.
 const HEALTH_COLUMN: &str = "Health";
-
-/// Head of the overview's fifth column, and that cell's label on a phone: the task failing, or
-/// else the slowest.
-const TASK_COLUMN: &str = "Task";
-
-/// Head of the overview's sixth column, and that cell's label on a phone.
-const LAST_ERROR_COLUMN: &str = "Last error";
-
-/// Head of the overview's seventh column, and that cell's label on a phone.
-const TRACE_COLUMN: &str = "Trace";
 
 /// How many columns the overview has; a service's heading and a row that failed span them all.
 const COLUMN_COUNT: usize = 7;
@@ -108,7 +98,7 @@ fn render_services(services: &[ServiceJobs], trace_link_template: Option<&str>, 
                         th { (LATEST_RUN_COLUMN) }
                         th { (STATUS_COLUMN) }
                         th { (HEALTH_COLUMN) }
-                        th { (TASK_COLUMN) }
+                        th { (CULPRIT_LABEL) }
                         th { (LAST_ERROR_COLUMN) }
                         th { (TRACE_COLUMN) }
                     }
@@ -179,7 +169,7 @@ fn render_job_row(service: &str, job: &JobSummary, trace_link_template: Option<&
                         (render_health(judge_run_health(run, job.listing.iterations(), now), now))
                     }
                     td class="align-top" {
-                        (render_cell_label(TASK_COLUMN))
+                        (render_cell_label(CULPRIT_LABEL))
                         @if let Some(task) = culprit {
                             (render_culprit(&run_url, task, now))
                         } @else {
@@ -209,5 +199,44 @@ fn render_job_row(service: &str, job: &JobSummary, trace_link_template: Option<&
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    /// The moment every case renders at.
+    fn now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0)
+            .single()
+            .expect("a valid fixed instant")
+    }
+
+    #[test]
+    fn task_column_is_named_as_the_job_page_names_the_task() {
+        let rendered = render_services(&[], None, now()).into_string();
+
+        assert!(rendered.contains("<th>Failing or slowest task</th>"), "{rendered}");
+    }
+
+    #[test]
+    fn service_whose_store_keeps_no_job_says_so_in_its_group() {
+        let services = [ServiceJobs {
+            label: "GC".to_string(),
+            jobs: Ok(Vec::new()),
+        }];
+
+        let rendered = render_services(&services, None, now()).into_string();
+
+        assert!(
+            rendered.contains(&format!(
+                r#"<tbody><tr><th colspan="{COLUMN_COUNT}" scope="rowgroup">GC</th></tr><tr><td colspan="{COLUMN_COUNT}" class="text-muted-foreground">no job has state in this service's store</td></tr></tbody>"#
+            )),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(r#"role="alert""#), "{rendered}");
     }
 }

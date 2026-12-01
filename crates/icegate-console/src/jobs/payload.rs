@@ -19,7 +19,7 @@ const TRACE_ID_PLACEHOLDER: &str = "{trace_id}";
 pub enum TaskWork {
     /// A shift task: the WAL segments it read and the parquet files it wrote.
     ShiftSegments {
-        /// Offsets of the input segments, in payload order.
+        /// Offsets of the input segments, ascending, each once.
         offsets: Vec<u64>,
         /// Parquet files of the output; empty until the task has produced an output.
         files: Vec<String>,
@@ -98,10 +98,12 @@ fn describe_shift_work(input: &[u8], output: &[u8]) -> TaskWork {
             Err(_) => return TaskWork::Raw(to_text(output)),
         }
     };
-    TaskWork::ShiftSegments {
-        offsets: shift_input.segments.iter().map(|segment| segment.segment_offset).collect(),
-        files,
-    }
+    let mut offsets: Vec<u64> = shift_input.segments.iter().map(|segment| segment.segment_offset).collect();
+    // A plan names its segments in the order it gathered them; ascending, a page reads them as
+    // runs of consecutive offsets.
+    offsets.sort_unstable();
+    offsets.dedup();
+    TaskWork::ShiftSegments { offsets, files }
 }
 
 /// A code the console has no decoder for: its input is all there is to show.
@@ -172,6 +174,20 @@ mod tests {
             describe("shift", input, b""),
             TaskWork::ShiftSegments {
                 offsets: vec![7, 9],
+                files: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn shift_task_lists_each_offset_once_ascending() {
+        // A plan names segments in whatever order it gathered them; the page reads them as runs.
+        let input = br#"{"segments":[{"segment_offset":9,"row_groups":[]},{"segment_offset":7,"row_groups":[]},{"segment_offset":8,"row_groups":[]},{"segment_offset":7,"row_groups":[]}]}"#;
+
+        assert_eq!(
+            describe("shift", input, b""),
+            TaskWork::ShiftSegments {
+                offsets: vec![7, 8, 9],
                 files: vec![],
             }
         );

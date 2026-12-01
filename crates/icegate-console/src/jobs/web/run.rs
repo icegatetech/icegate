@@ -12,8 +12,8 @@ use jobmanager::{JobCode, JobRun, TaskCode, TaskRun, Uuid};
 use maud::{Markup, html};
 
 use super::{
-    ID_MAX_CHARS, build_job_url, build_page, build_run_url, build_task_anchor, find_section, format_run_number,
-    render_condition_badge, render_id, render_last_error, render_trace_link,
+    ID_MAX_CHARS, LAST_ERROR_COLUMN, TRACE_COLUMN, build_job_url, build_page, build_run_url, build_task_anchor,
+    find_section, format_run_number, render_condition_badge, render_id, render_last_error, render_trace_link,
 };
 use crate::catalog::web::{build_table_url, render_snapshot_link};
 use crate::jobs::{RunDetail, TaskWork, describe_task_work, measure_execution};
@@ -22,7 +22,7 @@ use crate::queue::web::{build_segment_url, build_topic_url};
 use crate::server::AppState;
 use crate::shift::ShiftHistory;
 use crate::web::format::{
-    ABSENT_VALUE, OptionalValue, format_count, format_duration, format_offset, format_timestamp, render_file_name,
+    OptionalValue, format_count, format_duration, format_offset, format_timestamp, render_cell_label, render_file_name,
     render_long_value, render_raw_badge, render_time_and_age, truncate_middle,
 };
 use crate::web::panel::{
@@ -32,6 +32,22 @@ use crate::web::shell::{Area, respond, respond_error};
 
 /// The fragment id of the run page's task table, where every task row sits.
 const TASKS_ANCHOR: &str = "tasks";
+
+/// Head of the task table's first column, and that cell's label on a phone.
+const TASK_COLUMN: &str = "Task";
+
+/// Head of the column of each task's condition and attempts, and that cell's label on a phone.
+const CONDITION_COLUMN: &str = "Condition";
+
+/// Head of the column of what each task worked on, and that cell's label on a phone.
+const WORK_COLUMN: &str = "Worked on";
+
+/// Head of the column of each task's lease holder and times, and that cell's label on a phone.
+const EXECUTION_COLUMN: &str = "Execution";
+
+/// The class of the labelled values one task cell lists, each label beside its value: a column
+/// per value would widen the table past a laptop's panel.
+const CELL_FIELDS_CLASS: &str = "grid grid-cols-[max-content_auto] gap-x-2 text-xs";
 
 /// Answer `GET /jobs/{service}/{job}/runs/{iteration}`: the run's own fields, then its tasks,
 /// from one listing of the job and one read of the run.
@@ -226,7 +242,7 @@ fn render_run_fields(service: &str, code: &JobCode, job_url: &str, run: &JobRun,
             dd { (OptionalValue(run.completed_at().map(format_timestamp))) }
             dt { "Written by" }
             dd { (render_id(run.updated_by(), "worker id")) }
-            dt { "Tasks" }
+            dt { "Task count" }
             dd { (format_count(run.tasks().len() as u64)) }
         }
     }
@@ -235,10 +251,11 @@ fn render_run_fields(service: &str, code: &JobCode, job_url: &str, run: &JobRun,
 /// Renders `tasks` of `run` in the order given, with `works`, what each worked on, in the same
 /// order.
 ///
-/// What a reader comes for leads, the condition, last error, work and trace; the times and the
-/// lease holder follow, so on a narrow screen what scrolls out of view is what is read least. The
-/// task column stays put while the rest scrolls. Each row's id is the anchor other jobs screens
-/// link the task by.
+/// A column per subject, what a reader comes for first: the task with what it waits for, its
+/// condition with its attempts, its work, its last error, its execution - lease holder and times,
+/// listed in one cell - and its trace. Below `sm` each task is a block of stacked cells
+/// (`data-stack-rows` in `assets/app.css`), every cell opening with its column's label. Each
+/// row's id is the anchor other jobs screens link the task by.
 fn render_tasks(
     run: &JobRun,
     tasks: &[&TaskRun],
@@ -249,51 +266,81 @@ fn render_tasks(
 ) -> Markup {
     let codes: HashMap<Uuid, &TaskCode> = run.tasks().iter().map(|task| (task.id(), task.code())).collect();
     html! {
-        div class="table-container" data-pin-first-column {
+        div class="table-container" data-stack-rows {
             table class="table" {
                 thead {
                     tr {
-                        th { "Task" }
-                        th { "Condition" }
-                        th { "Attempt" }
-                        th { "Last error" }
-                        th { "Worked on" }
-                        th { "Trace" }
-                        th { "Duration" }
-                        th { "Started" }
-                        th { "Completed" }
-                        th { "Deadline" }
-                        th { "Lifetime deadline" }
-                        th { "Lease holder" }
-                        th { "Depends on" }
+                        th { (TASK_COLUMN) }
+                        th { (CONDITION_COLUMN) }
+                        th { (WORK_COLUMN) }
+                        th { (LAST_ERROR_COLUMN) }
+                        th { (EXECUTION_COLUMN) }
+                        th { (TRACE_COLUMN) }
                     }
                 }
                 tbody {
                     @for (task, work) in tasks.iter().zip(works) {
                         tr id=(build_task_anchor(task.id())) {
                             td class="align-top" {
-                                span class="font-mono" { (task.code()) }
+                                (render_cell_label(TASK_COLUMN))
+                                div { span class="font-mono" { (task.code()) } }
                                 div class="text-xs text-muted-foreground" { (render_id(task.id(), "task id")) }
+                                @if !task.depends_on().is_empty() {
+                                    div class="text-xs text-muted-foreground whitespace-normal" {
+                                        "after " (render_dependencies(task, &codes))
+                                    }
+                                }
                             }
-                            td class="align-top" { (render_condition_badge(task.condition(now))) }
-                            td class="align-top" { (task.attempt()) "/" (task.max_attempts()) }
-                            td class="align-top" { (render_last_error(task)) }
-                            // Offsets and file names wrap rather than widen the table.
-                            td class="align-top whitespace-normal" { (render_work(work, links)) }
-                            td class="align-top" { (render_trace_link(trace_link_template, task)) }
-                            td class="align-top" { (OptionalValue(measure_execution(task, now).map(format_execution))) }
-                            td class="align-top" { (OptionalValue(task.started_at().map(format_timestamp))) }
-                            td class="align-top" { (OptionalValue(task.completed_at().map(format_timestamp))) }
-                            td class="align-top" { (OptionalValue(task.deadline_at().map(format_timestamp))) }
-                            td class="align-top" { (OptionalValue(task.lifetime_deadline_at().map(format_timestamp))) }
                             td class="align-top" {
-                                (OptionalValue(task.processing_by().map(|worker_id| render_id(worker_id, "worker id"))))
+                                (render_cell_label(CONDITION_COLUMN))
+                                (render_condition_badge(task.condition(now)))
+                                div class="text-xs text-muted-foreground" {
+                                    "attempt " (task.attempt()) "/" (task.max_attempts())
+                                }
                             }
-                            td class="align-top whitespace-normal" { (render_dependencies(task, &codes)) }
+                            // Offsets, file names and errors wrap rather than widen the table.
+                            td class="align-top whitespace-normal" {
+                                (render_cell_label(WORK_COLUMN))
+                                (render_work(work, links))
+                            }
+                            td class="align-top whitespace-normal" {
+                                (render_cell_label(LAST_ERROR_COLUMN))
+                                (render_last_error(task))
+                            }
+                            td class="align-top" {
+                                (render_cell_label(EXECUTION_COLUMN))
+                                (render_execution(task, now))
+                            }
+                            td class="align-top" {
+                                (render_cell_label(TRACE_COLUMN))
+                                (render_trace_link(trace_link_template, task))
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+/// Renders the worker holding `task`'s lease and when its current execution started, completed,
+/// how long it took at `now`, and the deadline and lifetime deadline it runs under; a dash for
+/// each it has not reached.
+fn render_execution(task: &TaskRun, now: DateTime<Utc>) -> Markup {
+    html! {
+        dl class=(CELL_FIELDS_CLASS) {
+            dt class="text-muted-foreground" { "lease holder" }
+            dd { (OptionalValue(task.processing_by().map(|worker_id| render_id(worker_id, "worker id")))) }
+            dt class="text-muted-foreground" { "started" }
+            dd { (OptionalValue(task.started_at().map(format_timestamp))) }
+            dt class="text-muted-foreground" { "completed" }
+            dd { (OptionalValue(task.completed_at().map(format_timestamp))) }
+            dt class="text-muted-foreground" { "duration" }
+            dd { (OptionalValue(measure_execution(task, now).map(format_execution))) }
+            dt class="text-muted-foreground" { "deadline" }
+            dd { (OptionalValue(task.deadline_at().map(format_timestamp))) }
+            dt class="text-muted-foreground" { "lifetime deadline" }
+            dd { (OptionalValue(task.lifetime_deadline_at().map(format_timestamp))) }
         }
     }
 }
@@ -308,21 +355,16 @@ fn format_execution(elapsed: TimeDelta) -> String {
     }
 }
 
-/// Renders the tasks `task` waits for, each by its code from `codes`, linking to its row; a
-/// dash when it waits for none.
+/// Renders the tasks `task` waits for, each by its code from `codes`, linking to its row.
 fn render_dependencies(task: &TaskRun, codes: &HashMap<Uuid, &TaskCode>) -> Markup {
     html! {
-        @if task.depends_on().is_empty() {
-            (ABSENT_VALUE)
-        } @else {
-            @for (position, dependency_id) in task.depends_on().iter().enumerate() {
-                @if position > 0 { ", " }
-                @if let Some(code) = codes.get(dependency_id) {
-                    a class="font-mono" href={ "#" (build_task_anchor(*dependency_id)) } { (code) }
-                } @else {
-                    // A dependency the run does not hold has no row to link to.
-                    (render_id(*dependency_id, "task id"))
-                }
+        @for (position, dependency_id) in task.depends_on().iter().enumerate() {
+            @if position > 0 { ", " }
+            @if let Some(code) = codes.get(dependency_id) {
+                a class="font-mono" href={ "#" (build_task_anchor(*dependency_id)) } { (code) }
+            } @else {
+                // A dependency the run does not hold has no row to link to.
+                (render_id(*dependency_id, "task id"))
             }
         }
     }
@@ -345,14 +387,40 @@ fn render_table_link(table: &str) -> Markup {
     html! { a class="font-mono" href=(build_table_url(&icegate_table_ident(table))) { (table) } }
 }
 
-/// Renders the files of `paths` by name, each with its whole path on hover and a copy button.
+/// Renders the files of `paths` by name, one per line, each with its whole path on hover and a
+/// copy button.
 fn render_file_names(paths: &[String]) -> Markup {
     html! {
-        @for (position, path) in paths.iter().enumerate() {
-            @if position > 0 { ", " }
-            (render_file_name(path, "file path"))
+        @for path in paths {
+            div { (render_file_name(path, "file path")) }
         }
     }
+}
+
+/// Renders `offsets`, ascending as [`TaskWork::ShiftSegments`] holds them, as runs of
+/// consecutive offsets: `#7–#9, #12`. Only the ends of a run are written, each linking to its
+/// segment while the WAL holds it; the offsets between them are in the task's payload.
+fn render_offset_runs(offsets: &[u64], links: &WorkLinks) -> Markup {
+    // `chunk_by` cuts the slice where two neighbours are not consecutive, so each chunk is one
+    // run, never empty; it allocates nothing.
+    let runs = offsets.chunk_by(|lower, upper| lower.checked_add(1) == Some(*upper));
+    html! {
+        @for (position, run) in runs.enumerate() {
+            @if position > 0 { ", " }
+            @if let (Some(first), Some(last)) = (run.first(), run.last()) {
+                (render_offset(*first, links))
+                @if last != first {
+                    "–" (render_offset(*last, links))
+                }
+            }
+        }
+    }
+}
+
+/// Formats `count` of the things `noun` names, e.g. `1 segment` or `136 segments`.
+fn format_quantity(count: usize, noun: &str) -> String {
+    let plural_suffix = if count == 1 { "" } else { "s" };
+    format!("{} {noun}{plural_suffix}", format_count(count as u64))
 }
 
 /// Renders what a task worked on, as [`describe_task_work`] decoded it.
@@ -364,17 +432,15 @@ fn render_work(work: &TaskWork, links: &WorkLinks) -> Markup {
         @match work {
             TaskWork::ShiftSegments { offsets, files } => {
                 div {
-                    "segments "
-                    @for (position, offset) in offsets.iter().enumerate() {
-                        @if position > 0 { ", " }
-                        (render_offset(*offset, links))
-                    }
+                    (render_offset_runs(offsets, links))
                     @if let Some(signal) = links.signal {
                         " of " a href=(build_topic_url(signal.topic)) { (signal.topic) }
                     }
                 }
+                div class="text-muted-foreground" { (format_quantity(offsets.len(), "segment")) }
                 @if !files.is_empty() {
-                    div { "wrote " (render_file_names(files)) }
+                    div { "wrote " (format_quantity(files.len(), "file")) }
+                    (render_file_names(files))
                 }
             }
             TaskWork::Commit { last_offset } => {
@@ -386,7 +452,8 @@ fn render_work(work: &TaskWork, links: &WorkLinks) -> Markup {
             TaskWork::CompactFiles { table, partition_key, files } => {
                 div { "table " (render_table_link(table)) }
                 div { "partition " (render_long_value(partition_key)) }
-                div { (format_count(files.len() as u64)) " files: " (render_file_names(files)) }
+                div { (format_quantity(files.len(), "input file")) }
+                (render_file_names(files))
             }
             TaskWork::CompactManifest { table } => {
                 "manifests of table " (render_table_link(table))
@@ -500,6 +567,99 @@ mod tests {
         assert!(files.contains(&format!(r#"data-copy="{path}""#)), "{files}");
         assert!(manifest.contains(r#"href="/catalog/icegate/spans""#), "{manifest}");
         assert!(nothing.contains(">nothing</span>"), "{nothing}");
+    }
+
+    /// Links for the logs shift job, the WAL holding `held_offsets`.
+    fn build_logs_links(held_offsets: Vec<u64>) -> WorkLinks {
+        WorkLinks {
+            signal: WAL_SIGNALS.iter().find(|signal| signal.topic == "logs").copied(),
+            held_offsets,
+            history: None,
+        }
+    }
+
+    #[test]
+    fn shift_work_reads_as_runs_of_consecutive_segments() {
+        let work = TaskWork::ShiftSegments {
+            offsets: vec![7, 8, 9, 12, 13, 14, 20],
+            files: Vec::new(),
+        };
+        // Held: one end of each run, and 8 and 13 inside runs, which are not shown on their own.
+        let links = build_logs_links(vec![7, 8, 13, 14, 20]);
+
+        let rendered = render_work(&work, &links).into_string();
+
+        let linked =
+            |offset: u64| format!(r#"<a class="font-mono" href="/queue/logs/segments/{offset}">#{offset}</a>"#);
+        let unlinked = |offset: u64| format!(r#"<span class="font-mono">#{offset}</span>"#);
+        let runs = format!(
+            "{}–{}, {}–{}, {} of ",
+            linked(7),
+            unlinked(9),
+            unlinked(12),
+            linked(14),
+            linked(20)
+        );
+        assert!(rendered.contains(&runs), "{rendered}");
+        assert!(rendered.contains(">7 segments<"), "{rendered}");
+        assert!(!rendered.contains("#8<"), "{rendered}");
+        assert!(!rendered.contains("#13<"), "{rendered}");
+    }
+
+    #[test]
+    fn one_segment_reads_as_one_offset() {
+        let work = TaskWork::ShiftSegments {
+            offsets: vec![5],
+            files: Vec::new(),
+        };
+
+        let rendered = render_work(&work, &build_logs_links(Vec::new())).into_string();
+
+        assert!(
+            rendered.contains(r#"<span class="font-mono">#5</span> of "#),
+            "{rendered}"
+        );
+        assert!(rendered.contains(">1 segment<"), "{rendered}");
+    }
+
+    #[test]
+    fn files_a_task_wrote_or_merged_are_listed_one_per_line() {
+        let paths = vec![
+            "s3://warehouse/logs/data/a.parquet".to_string(),
+            "s3://warehouse/logs/data/b.parquet".to_string(),
+        ];
+        let shift = TaskWork::ShiftSegments {
+            offsets: vec![1],
+            files: paths.clone(),
+        };
+        let compaction = TaskWork::CompactFiles {
+            table: "logs".to_string(),
+            partition_key: "acme|2026-12-01".to_string(),
+            files: paths,
+        };
+
+        for work in [shift, compaction] {
+            let rendered = render_work(&work, &WorkLinks::default()).into_string();
+
+            // Each name opens its own line, and no separator sits between two of them.
+            assert!(
+                rendered.contains(
+                    r#"<div><span class="wrap-anywhere" title="s3://warehouse/logs/data/a.parquet">a.parquet</span>"#
+                ),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(
+                    r#"<div><span class="wrap-anywhere" title="s3://warehouse/logs/data/b.parquet">b.parquet</span>"#
+                ),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("</button>, "), "{rendered}");
+            assert!(
+                rendered.contains("2 files") || rendered.contains("2 input files"),
+                "{rendered}"
+            );
+        }
     }
 
     #[test]

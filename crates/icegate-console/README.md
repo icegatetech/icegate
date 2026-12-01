@@ -128,9 +128,10 @@ keeps, so a job with fewer than two runs is never quiet.
 A task's payloads are decoded by its code with the shared payload types of `icegate-common`
 ([`job_payload.rs`](../icegate-common/src/job_payload.rs)), by `describe_task_work` in
 [`src/jobs/payload.rs`](src/jobs/payload.rs): a shift's WAL segments and the files it wrote, a
-commit's last offset, a compaction's table, partition and input files. An offset links to its
-segment while the WAL holds it, and a commit's offset to the snapshot that recorded it while the
-table holds it. A payload that does not decode is shown shortened, with a button that copies it
+commit's last offset, a compaction's table, partition and input files. A shift's segments read
+as runs of consecutive offsets, each end of a run linking to its segment while the WAL holds it
+(the payload lists every offset), and a commit's offset links to the snapshot that recorded it
+while the table holds it. A payload that does not decode is shown shortened, with a button that copies it
 whole, and marked `raw`, never as a guess.
 
 ### Traces

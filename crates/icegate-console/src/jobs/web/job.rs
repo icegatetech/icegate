@@ -10,8 +10,8 @@ use maud::{Markup, html};
 use serde::Deserialize;
 
 use super::{
-    build_job_url, build_page, build_run_url, find_section, format_run_number, judge_run_health, render_culprit,
-    render_health, render_last_error, render_trace_link,
+    CULPRIT_LABEL, build_job_url, build_page, build_run_url, find_section, format_run_number, judge_run_health,
+    render_culprit, render_health, render_last_error, render_trace_link,
 };
 use crate::jobs::{JobHistory, find_culprit};
 use crate::server::AppState;
@@ -97,10 +97,10 @@ fn render_newest_run(
             dd { (render_time_and_age(run.started_at(), now)) }
             dt { "Completed" }
             dd { (OptionalValue(run.completed_at().map(format_timestamp))) }
-            dt { "Tasks" }
+            dt { "Task count" }
             dd { (format_count(run.tasks().len() as u64)) }
             @if let Some(task) = culprit {
-                dt { "Failing or slowest task" }
+                dt { (CULPRIT_LABEL) }
                 dd { (render_culprit(&run_url, task, now)) }
                 dt { "Last error" }
                 dd { (render_last_error(task)) }

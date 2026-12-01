@@ -28,6 +28,16 @@ pub use run::show_run;
 /// Path of the jobs overview, and of its Refresh.
 const JOBS_PATH: &str = Area::Jobs.href();
 
+/// What the jobs screens call the task to read first of a run ([`super::find_culprit`]): a
+/// column head of the overview and a field of the job page.
+const CULPRIT_LABEL: &str = "Failing or slowest task";
+
+/// Head of the column of a task's last error, and that cell's label on a phone.
+const LAST_ERROR_COLUMN: &str = "Last error";
+
+/// Head of the column of a task's trace link, and that cell's label on a phone.
+const TRACE_COLUMN: &str = "Trace";
+
 /// Longest worker or task id a page shows whole: an id is 36 characters, and its head and tail
 /// tell the ids of one run apart. A shortened id has a button that copies it whole.
 const ID_MAX_CHARS: usize = 13;

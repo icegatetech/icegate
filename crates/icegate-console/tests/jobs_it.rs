@@ -380,6 +380,64 @@ fn collect_task_codes(body: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The heads of a run page's task table, in page order.
+fn collect_task_table_heads(body: &str) -> Vec<&str> {
+    let table_start = body.find(r#"id="tasks""#).expect("the run page has a task table");
+    let head = &body[table_start..];
+    let head = &head[..head.find("</thead>").expect("the task table has a head")];
+    head.split("<th>")
+        .skip(1)
+        .map(|cell| &cell[..cell.find("</th>").expect("the head cell closes")])
+        .collect()
+}
+
+#[tokio::test]
+async fn run_page_stacks_each_task_with_every_field_labelled() {
+    // Six columns fit a laptop's panel; on a phone each task is a block of labelled cells.
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    run_completed_job(&shift, "steady").await;
+    let console = Console::start(Some(connect_section(vec![("shift", shift)], None).await)).await;
+
+    let (status, body) = console.get("/jobs/shift/steady/runs/1").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let tasks = &body[body.find(r#"id="tasks""#).expect("the run page has a task table")..];
+    assert!(
+        tasks.starts_with(r#"id="tasks" class="#)
+            && tasks.contains(r#"<div class="table-container" data-stack-rows><table class="table">"#),
+        "{body}"
+    );
+    let heads = collect_task_table_heads(&body);
+    assert_eq!(
+        heads,
+        ["Task", "Condition", "Worked on", "Last error", "Execution", "Trace"],
+        "{body}"
+    );
+    let row = extract_row(&body, ">work</span>");
+    for head in heads {
+        assert!(
+            row.contains(&format!(r#"sm:hidden">{head}</div>"#)),
+            "the {head} cell is labelled on a phone: {row}"
+        );
+    }
+    for field in [
+        ">attempt 1/",
+        ">lease holder</dt>",
+        ">started</dt>",
+        ">completed</dt>",
+        ">duration</dt>",
+        ">deadline</dt>",
+        ">lifetime deadline</dt>",
+    ] {
+        assert!(row.contains(field), "{field}: {row}");
+    }
+    assert!(
+        body.contains("<dt>Task count</dt>"),
+        "the count reads apart from the Tasks heading: {body}"
+    );
+}
+
 #[tokio::test]
 async fn jobs_page_lists_each_service_and_job_with_health() {
     let store = JobStore::start().await;
