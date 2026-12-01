@@ -192,3 +192,16 @@ fn console_runs_without_a_jobs_block() {
 
     assert!(config.jobs.is_none());
 }
+
+/// The Compose stack's file is the example the README points at, so it must keep loading, with
+/// the services whose state the stack's other configs write.
+#[test]
+fn compose_config_loads_with_its_job_services() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/docker/console.yaml");
+
+    let config = ConsoleConfig::from_file(&path).expect("config/docker/console.yaml loads");
+
+    let jobs = config.jobs.expect("the Compose stack shows jobs");
+    let labels: Vec<_> = jobs.services.iter().map(|service| service.label.as_str()).collect();
+    assert_eq!(labels, ["shift", "compaction", "GC", "WAL cleanup", "pricing"]);
+}

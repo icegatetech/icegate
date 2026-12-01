@@ -7,7 +7,10 @@ datasources:
     url: http://prometheus:9090
     isDefault: false
     editable: false
+  # The uid is the one the console's `jobs.trace_link_template` names
+  # (config/docker/console.yaml).
   - name: Jaeger
+    uid: jaeger
     type: jaeger
     access: proxy
     url: http://jaeger:16686
