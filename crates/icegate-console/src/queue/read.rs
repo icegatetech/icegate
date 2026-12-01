@@ -7,6 +7,7 @@ use icegate_common::next_offset_to_shift;
 use icegate_queue::{ListedSegment, ParquetQueueReader, QueueError, SegmentId};
 use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::async_reader::ParquetObjectReader;
+use parquet::errors::ParquetError;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ConsoleError;
@@ -111,9 +112,10 @@ impl WalReader {
     ///
     /// # Errors
     ///
-    /// [`ConsoleError::NotFound`] when no such segment exists,
-    /// [`ConsoleError::ObjectStore`] when the store fails, and [`ConsoleError::Parquet`] when the
-    /// object is not a readable Parquet file.
+    /// [`ConsoleError::NotFound`] when no such segment exists, also when it is deleted while its
+    /// footer is read, [`ConsoleError::ObjectStore`] when the store fails, and
+    /// [`ConsoleError::Parquet`] when the object is not a readable Parquet file or its bytes
+    /// cannot be fetched.
     pub async fn read_segment_footer(&self, topic: &str, offset: u64) -> Result<SegmentFooter, ConsoleError> {
         let path = self.reader.segment_path(&SegmentId {
             topic: topic.to_owned(),
@@ -121,22 +123,85 @@ impl WalReader {
         });
         let meta = match self.store.head(&path).await {
             Ok(meta) => meta,
-            Err(object_store::Error::NotFound { .. }) => {
-                return Err(ConsoleError::NotFound {
-                    what: format!("WAL segment {offset} of topic {topic}"),
-                });
-            }
+            Err(object_store::Error::NotFound { .. }) => return Err(build_segment_not_found(topic, offset)),
             Err(other) => return Err(other.into()),
         };
         // The size from `head` is handed over so the Parquet reader does not issue a second
         // request just to learn it.
         let mut reader = ParquetObjectReader::new(Arc::clone(&self.store), path.clone()).with_file_size(meta.size);
-        let metadata = read_footer(&mut reader, meta.size).await?;
+        let metadata = read_footer(&mut reader, meta.size)
+            .await
+            .map_err(|error| classify_footer_failure(error, topic, offset))?;
         Ok(SegmentFooter {
             path: path.to_string(),
             size: meta.size,
             last_modified: meta.last_modified,
             footer: FooterView::from_metadata(&metadata),
         })
+    }
+}
+
+/// The error of a segment the WAL does not hold, as every read of one reports it.
+fn build_segment_not_found(topic: &str, offset: u64) -> ConsoleError {
+    ConsoleError::NotFound {
+        what: format!("WAL segment {offset} of topic {topic}"),
+    }
+}
+
+/// Classify a failed footer read of the segment at `offset` of `topic`.
+///
+/// WAL cleanup can delete the segment between its `HEAD` and the footer's range read; the
+/// Parquet reader then wraps the store's `NotFound`, and the segment is reported absent, as a
+/// failed `HEAD` reports it. A malformed footer and every other storage failure stay as read.
+fn classify_footer_failure(error: ConsoleError, topic: &str, offset: u64) -> ConsoleError {
+    match error {
+        ConsoleError::Parquet(ParquetError::External(source))
+            if matches!(
+                source.downcast_ref::<object_store::Error>(),
+                Some(object_store::Error::NotFound { .. })
+            ) =>
+        {
+            build_segment_not_found(topic, offset)
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wrap_store_error(error: object_store::Error) -> ConsoleError {
+        ConsoleError::Parquet(ParquetError::External(Box::new(error)))
+    }
+
+    #[test]
+    fn segment_deleted_after_its_head_is_not_found() {
+        // The Parquet reader wraps the store's `NotFound` for an object deleted between the
+        // `HEAD` and the footer's range read.
+        let gone = wrap_store_error(object_store::Error::NotFound {
+            path: "logs/00000000000000000007.parquet".to_string(),
+            source: "deleted".into(),
+        });
+
+        assert!(matches!(
+            classify_footer_failure(gone, "logs", 7),
+            ConsoleError::NotFound { .. }
+        ));
+    }
+
+    #[test]
+    fn malformed_footer_and_other_storage_failures_stay_read_errors() {
+        let malformed = ConsoleError::Parquet(ParquetError::General("invalid footer".to_string()));
+        let unavailable = wrap_store_error(object_store::Error::Generic {
+            store: "S3",
+            source: "connection reset".into(),
+        });
+
+        for error in [malformed, unavailable] {
+            let classified = classify_footer_failure(error, "logs", 7);
+
+            assert!(matches!(classified, ConsoleError::Parquet(_)), "{classified:?}");
+        }
     }
 }

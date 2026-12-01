@@ -387,15 +387,24 @@ fn render_shifting_snapshot(offset: u64, shift_record: &Result<ShiftRecord, Stri
     }
 }
 
-/// Renders the segment at `offset` of `topic` beside the one shown: a link while the WAL holds
-/// it, otherwise `absent`, which says why there is none.
-fn render_neighbour_segment(topic: &str, offset: Option<u64>, is_held: bool, absent: &str) -> Markup {
+/// One segment beside the one shown: its offset and whether the WAL holds it, as one `HEAD`
+/// answered.
+type NeighbourCheck = (u64, Result<bool, ConsoleError>);
+
+/// Renders the segment of `topic` beside the one shown, as `neighbour`'s check found it: a link
+/// while the WAL holds it, and otherwise only what the check established. WAL cleanup can leave
+/// holes, so an absent neighbour is "not in the WAL" on either side, never "not written yet";
+/// a failed check claims nothing about the segment. `edge` says why there is no neighbour when
+/// the offset shown is the first or the last there can be.
+fn render_neighbour_segment(topic: &str, neighbour: Option<&NeighbourCheck>, edge: &str) -> Markup {
     html! {
-        @match offset {
-            Some(offset) if is_held => {
-                a href=(build_segment_url(topic, offset)) { (format_offset(offset)) }
+        @match neighbour {
+            Some((offset, Ok(true))) => {
+                a href=(build_segment_url(topic, *offset)) { (format_offset(*offset)) }
             }
-            _ => span class="text-muted-foreground" { (absent) }
+            Some((_, Ok(false))) => span class="text-muted-foreground" { "not in the WAL" }
+            Some((_, Err(error))) => span class="text-muted-foreground" title=(error) { "could not be checked" }
+            None => span class="text-muted-foreground" { (edge) }
         }
     }
 }
@@ -470,20 +479,18 @@ pub async fn show_segment(
     };
     // WAL offsets are consecutive, so the neighbours are one below and one above; one `HEAD`
     // each says whether the WAL still holds them. Every read is independent of the others.
-    let previous_offset = offset.checked_sub(1);
-    let next_offset = offset.checked_add(1);
     let wal = &state.wal;
-    let is_neighbour_held = |neighbour: Option<u64>| async move {
+    let check_neighbour = |neighbour: Option<u64>| async move {
         match neighbour {
-            Some(neighbour) => wal.is_segment_known_held(signal.topic, neighbour).await,
-            None => false,
+            Some(neighbour) => Some((neighbour, wal.has_segment(signal.topic, neighbour).await)),
+            None => None,
         }
     };
-    let (footer, shift_record, is_previous_held, is_next_held) = futures::join!(
+    let (footer, shift_record, previous, next) = futures::join!(
         wal.read_segment_footer(signal.topic, offset),
         state.pipeline.read_shift_record(signal),
-        is_neighbour_held(previous_offset),
-        is_neighbour_held(next_offset),
+        check_neighbour(offset.checked_sub(1)),
+        check_neighbour(offset.checked_add(1)),
     );
     let segment = match footer {
         Ok(segment) => segment,
@@ -519,16 +526,9 @@ pub async fn show_segment(
             dt { "Shifted by" }
             dd { (render_shifting_snapshot(offset, &shift_record, &table_url)) }
             dt { "Previous" }
-            dd {
-                (render_neighbour_segment(
-                    signal.topic,
-                    previous_offset,
-                    is_previous_held,
-                    if previous_offset.is_some() { "no longer in the WAL" } else { "none: this is the first offset" },
-                ))
-            }
+            dd { (render_neighbour_segment(signal.topic, previous.as_ref(), "none: this is the first offset")) }
             dt { "Next" }
-            dd { (render_neighbour_segment(signal.topic, next_offset, is_next_held, "none yet")) }
+            dd { (render_neighbour_segment(signal.topic, next.as_ref(), "none: this is the last offset")) }
             dt { "Size" }
             dd { (format_bytes(segment.size)) }
             dt { "Written" }
@@ -605,5 +605,28 @@ mod tests {
     #[test]
     fn segment_missing_inside_the_wal_is_left_to_be_reported_as_a_fault() {
         assert!(render_absent_segment("logs", 11, &listed(&[10, 12])).is_none());
+    }
+
+    #[test]
+    fn neighbour_says_only_what_its_check_established() {
+        let held = (6, Ok(true));
+        let absent = (6, Ok(false));
+        let unchecked = (6, Err(ConsoleError::Io(std::io::Error::other("store unavailable"))));
+
+        let render =
+            |neighbour: Option<&NeighbourCheck>| render_neighbour_segment("logs", neighbour, "edge").into_string();
+
+        assert_eq!(render(Some(&held)), r#"<a href="/queue/logs/segments/6">#6</a>"#);
+        assert_eq!(
+            render(Some(&absent)),
+            r#"<span class="text-muted-foreground">not in the WAL</span>"#
+        );
+        let failed = render(Some(&unchecked));
+        assert!(
+            failed.starts_with(r#"<span class="text-muted-foreground" title=""#)
+                && failed.ends_with(">could not be checked</span>"),
+            "{failed}"
+        );
+        assert_eq!(render(None), r#"<span class="text-muted-foreground">edge</span>"#);
     }
 }

@@ -989,7 +989,12 @@ async fn segment_page_shows_its_shift_and_its_neighbours() {
         "{shifted}"
     );
     assert!(pending.contains(r#"data-state="pending""#), "{pending}");
-    assert!(pending.contains("none yet"), "{pending}");
+    // The WAL has no segment after the newest; cleanup can leave holes too, so the page says
+    // only that the WAL does not hold one, not that none was written yet.
+    assert!(
+        pending.contains(r#"<dt>Next</dt><dd><span class="text-muted-foreground">not in the WAL</span></dd>"#),
+        "{pending}"
+    );
     assert!(
         first.contains(
             r#"<dt>Previous</dt><dd><span class="text-muted-foreground">none: this is the first offset</span></dd>"#
