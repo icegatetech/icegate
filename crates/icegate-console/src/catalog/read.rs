@@ -16,7 +16,6 @@ use icegate_common::parquet_source::open_arrow_file_reader;
 use super::ident::format_namespace;
 use crate::error::ConsoleError;
 use crate::parquet_footer::{FooterView, read_footer};
-use crate::web::format::extract_file_name;
 
 /// One row of the table list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,26 +228,31 @@ impl CatalogReader {
         Ok(NamespaceDetail { properties, rows })
     }
 
-    /// The entry of `table`'s metadata log whose metadata file is named `file_name`, and the
-    /// metadata that file holds.
+    /// The entry of `table`'s metadata log whose metadata file is at exactly `metadata_file`,
+    /// and the metadata that file holds.
     ///
-    /// An entry is addressed by its file's name, not its place in the log: the log drops its
-    /// oldest entries as it grows, which shifts every place, while a name stays the file's own.
-    /// Should two entries share a name, the oldest is taken.
+    /// An entry is addressed by its file's whole location, not its place in the log nor its
+    /// name alone: the log drops its oldest entries as it grows, which shifts every place, and
+    /// two directories can hold files of one name. Once the log drops an entry, its location
+    /// finds nothing, never another file.
     ///
     /// # Errors
     ///
-    /// [`ConsoleError::NotFound`] when the log retains no entry of that name,
+    /// [`ConsoleError::NotFound`] when the log retains no entry at that location,
     /// [`ConsoleError::Catalog`] when the file cannot be read or parsed, for example because it
     /// was deleted since.
-    pub async fn load_metadata_version(&self, table: &Table, file_name: &str) -> Result<MetadataVersion, ConsoleError> {
+    pub async fn load_metadata_version(
+        &self,
+        table: &Table,
+        metadata_file: &str,
+    ) -> Result<MetadataVersion, ConsoleError> {
         let log = table.metadata().metadata_log();
         let position = log
             .iter()
-            .position(|entry| extract_file_name(&entry.metadata_file) == file_name)
+            .position(|entry| entry.metadata_file == metadata_file)
             .ok_or_else(|| ConsoleError::NotFound {
                 what: format!(
-                    "metadata file {file_name} in the metadata log of {}",
+                    "metadata file {metadata_file} in the metadata log of {}",
                     describe_table(table.identifier())
                 ),
             })?;

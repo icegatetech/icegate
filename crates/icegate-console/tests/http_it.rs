@@ -23,6 +23,7 @@ use icegate_console::web::format::format_count;
 use icegate_console::web::pagination::PAGE_SIZE;
 use icegate_queue::PreparedWalRowGroup;
 use object_store::{ObjectStore, memory::InMemory};
+use percent_encoding::percent_decode_str;
 use tower::ServiceExt;
 
 /// Rows the `QueueWriter` segment holds; the segment page must show this count.
@@ -1103,8 +1104,43 @@ async fn snapshots_tab_links_an_offset_the_wal_still_holds_and_marks_roles() {
     );
 }
 
+/// The entry links of a `logs` metadata log `body` shows, in page order, each as its URL and
+/// the metadata file location its one path segment decodes to.
+fn collect_metadata_log_links(body: &str) -> Vec<(String, String)> {
+    let prefix = format!(r#"href="{}/metadata-log/"#, logs_url());
+    body.match_indices(&prefix)
+        .map(|(start, _)| {
+            let rest = &body[start + prefix.len()..];
+            let segment = &rest[..rest.find('"').expect("href closes")];
+            assert!(!segment.contains('/'), "the location is one path segment: {segment}");
+            let location = percent_decode_str(segment)
+                .decode_utf8()
+                .expect("the segment is UTF-8")
+                .into_owned();
+            (format!("{}/metadata-log/{segment}", logs_url()), location)
+        })
+        .collect()
+}
+
+/// The URL `links`, as [`collect_metadata_log_links`] read them, give the entry of `location`.
+fn find_metadata_log_url<'a>(links: &'a [(String, String)], location: &str) -> &'a str {
+    let (url, _) = links
+        .iter()
+        .find(|(_, linked)| linked == location)
+        .unwrap_or_else(|| panic!("no link to {location} in {links:?}"));
+    url
+}
+
+/// The value of the `<dt>{label}</dt>` field of `body`.
+fn select_field(body: &str, label: &str) -> String {
+    let (_, rest) = body
+        .split_once(&format!("<dt>{label}</dt><dd>"))
+        .unwrap_or_else(|| panic!("no {label} in {body}"));
+    rest.split_once("</dd>").expect("the field closes").0.to_string()
+}
+
 #[tokio::test]
-async fn metadata_log_links_each_earlier_metadata_file_by_its_name() {
+async fn metadata_log_links_each_earlier_metadata_file_by_its_location() {
     let world = World::start().await;
     let committed = support::commit_two_tenant_logs(&world.catalog.catalog).await.expect("commit");
     support::commit_logs_shift(&world.catalog.catalog, support::TWO_TENANT_OFFSET + 1)
@@ -1126,25 +1162,26 @@ async fn metadata_log_links_each_earlier_metadata_file_by_its_name() {
     let [oldest_path, newer_path] = entry_paths[..] else {
         panic!("two earlier metadata files expected, got {entry_paths:?}");
     };
-    let entry_url = |path: &str| {
-        let (_, name) = path.rsplit_once('/').expect("the path has a directory");
-        format!("{}/metadata-log/{name}", logs_url())
-    };
 
     let (status, log) = world.get(&format!("{}?tab=metadata-log", logs_url()), false).await;
-    let (oldest_status, oldest) = world.get(&entry_url(oldest_path), false).await;
-    let (newer_status, newer) = world.get(&entry_url(newer_path), false).await;
+    let links = collect_metadata_log_links(&log);
+    let (oldest_url, newer_url) = (
+        find_metadata_log_url(&links, oldest_path),
+        find_metadata_log_url(&links, newer_path),
+    );
+    let (oldest_status, oldest) = world.get(oldest_url, false).await;
+    let (newer_status, newer) = world.get(newer_url, false).await;
     let (missing_status, _) = world
         .get(
-            &format!("{}/metadata-log/00099-absent.metadata.json", logs_url()),
+            &format!("{}/metadata-log/%2Fnowhere%2F00099-absent.metadata.json", logs_url()),
             false,
         )
         .await;
 
     assert_eq!(status, StatusCode::OK);
-    for path in [oldest_path, newer_path] {
-        assert!(log.contains(&format!(r#"<a href="{}">"#, entry_url(path))), "{log}");
-    }
+    // Newest first, one link each.
+    let linked: Vec<&str> = links.iter().map(|(_, location)| location.as_str()).collect();
+    assert_eq!(linked, [newer_path, oldest_path], "{log}");
     assert_eq!(oldest_status, StatusCode::OK, "{oldest}");
     // The link opens the file it names, whatever its place in the log.
     assert!(oldest.contains(&format!(r#"break-all">{oldest_path}<"#)), "{oldest}");
@@ -1158,22 +1195,16 @@ async fn metadata_log_links_each_earlier_metadata_file_by_its_name() {
         oldest.contains("<dt>Previous entry</dt><dd><span class=\"text-muted-foreground\">none"),
         "{oldest}"
     );
-    // Its neighbours are linked by their names: the next file, and for the newest entry the
-    // table's current metadata.
-    let select_field = |body: &str, label: &str| -> String {
-        let (_, rest) = body
-            .split_once(&format!("<dt>{label}</dt><dd>"))
-            .unwrap_or_else(|| panic!("no {label} in {body}"));
-        rest.split_once("</dd>").expect("the field closes").0.to_string()
-    };
+    // Its neighbours are linked as the tab links them: the next file, and for the newest entry
+    // the table's current metadata.
     let link_to = |url: &str| format!(r#"<a href="{url}">"#);
     assert!(
-        select_field(&oldest, "Next entry").contains(&link_to(&entry_url(newer_path))),
+        select_field(&oldest, "Next entry").contains(&link_to(newer_url)),
         "{oldest}"
     );
     assert_eq!(newer_status, StatusCode::OK, "{newer}");
     assert!(
-        select_field(&newer, "Previous entry").contains(&link_to(&entry_url(oldest_path))),
+        select_field(&newer, "Previous entry").contains(&link_to(oldest_url)),
         "{newer}"
     );
     assert_eq!(
@@ -1181,6 +1212,47 @@ async fn metadata_log_links_each_earlier_metadata_file_by_its_name() {
         format!("{}the table's current metadata</a>", link_to(&logs_url()))
     );
     assert_eq!(missing_status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn metadata_log_entries_sharing_a_file_name_each_open_their_own_file() {
+    let world = World::start().await;
+    let twins = support::write_twin_metadata_files(&world.catalog.catalog)
+        .await
+        .expect("twin metadata files");
+    support::register_logs_with_metadata_log(&world.catalog.catalog, &twins.committed, &[&twins.older, &twins.newer])
+        .await
+        .expect("log both files");
+    let file_name = |path: &str| path.rsplit_once('/').expect("the path has a directory").1.to_string();
+    assert_ne!(twins.older, twins.newer);
+    assert_eq!(file_name(&twins.older), file_name(&twins.newer));
+
+    let (_, log) = world.get(&format!("{}?tab=metadata-log", logs_url()), false).await;
+    let links = collect_metadata_log_links(&log);
+    let older_url = find_metadata_log_url(&links, &twins.older).to_string();
+    let newer_url = find_metadata_log_url(&links, &twins.newer).to_string();
+    let (older_status, older) = world.get(&older_url, false).await;
+    let (newer_status, newer) = world.get(&newer_url, false).await;
+
+    assert_ne!(older_url, newer_url);
+    assert_eq!(older_status, StatusCode::OK, "{older}");
+    assert!(older.contains(&format!(r#"break-all">{}<"#, twins.older)), "{older}");
+    assert_eq!(select_field(&older, "Snapshots"), "0", "{older}");
+    assert_eq!(newer_status, StatusCode::OK, "{newer}");
+    assert!(newer.contains(&format!(r#"break-all">{}<"#, twins.newer)), "{newer}");
+    assert_eq!(select_field(&newer, "Snapshots"), "1", "{newer}");
+
+    // The log drops its older entry: that entry's link must find nothing, not the file that
+    // shares its name.
+    support::register_logs_with_metadata_log(&world.catalog.catalog, &twins.committed, &[&twins.newer])
+        .await
+        .expect("prune the older entry");
+
+    let (pruned_status, pruned) = world.get(&older_url, false).await;
+    let (kept_status, _) = world.get(&newer_url, false).await;
+
+    assert_eq!(pruned_status, StatusCode::NOT_FOUND, "{pruned}");
+    assert_eq!(kept_status, StatusCode::OK);
 }
 
 #[tokio::test]

@@ -32,8 +32,8 @@ use crate::queue::web::{build_segment_url, build_topic_url};
 use crate::server::AppState;
 use crate::shift::{ShiftCommit, ShiftHistory};
 use crate::web::format::{
-    ABSENT_VALUE, OptionalValue, format_bytes, format_count, format_hex, format_offset, format_signed_bytes,
-    format_timestamp, render_copy_button, render_file_link, render_long_value, render_raw_badge,
+    ABSENT_VALUE, OptionalValue, extract_file_name, format_bytes, format_count, format_hex, format_offset,
+    format_signed_bytes, format_timestamp, render_copy_button, render_file_link, render_long_value, render_raw_badge,
 };
 use crate::web::pagination::{PageQuery, Pager, paginate, render_pager, render_pager_to_anchor};
 use crate::web::panel::{
@@ -114,18 +114,23 @@ fn resolve_table_route(
     Ok((ident, table_url))
 }
 
-/// Answer `GET /catalog/{namespace}/{table}/metadata-log/{file_name}`: what an earlier metadata
-/// file of the table, the one its metadata log names `file_name`, held.
+/// Answer `GET /catalog/{namespace}/{table}/metadata-log/{metadata_file}`: what an earlier
+/// metadata file of the table, the one at `metadata_file` in its metadata log, held.
 ///
 /// Its snapshot and definitions are compared with the table as it is now: each links while the
 /// table still holds it.
 pub async fn show_metadata_version(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((namespace, name, file_name)): Path<(String, String, String)>,
+    Path((namespace, name, metadata_file)): Path<(String, String, String)>,
 ) -> Response {
     let mut spec = PanelSpec {
-        title: format!("Metadata file {file_name} of {}", display_ident(&namespace, &name)),
+        // The name reads better than the whole location, which the page shows in full.
+        title: format!(
+            "Metadata file {} of {}",
+            extract_file_name(&metadata_file),
+            display_ident(&namespace, &name)
+        ),
         read_at: Utc::now(),
         refresh_url: None,
         ancestors: vec![Area::Catalog.to_ancestor()],
@@ -141,7 +146,7 @@ pub async fn show_metadata_version(
     });
     let result = async {
         let table = state.catalog.load_table(&ident).await?;
-        let version = state.catalog.load_metadata_version(&table, &file_name).await?;
+        let version = state.catalog.load_metadata_version(&table, &metadata_file).await?;
         render_metadata_version(&version, table.metadata(), &table_url)
     }
     .await;
@@ -152,7 +157,7 @@ pub async fn show_metadata_version(
 }
 
 /// Renders what the earlier metadata file `version` held, against the table's `current`
-/// metadata, with links to the files written just before and after it, each by its name.
+/// metadata, with links to the files written just before and after it, each by its location.
 ///
 /// # Errors
 ///

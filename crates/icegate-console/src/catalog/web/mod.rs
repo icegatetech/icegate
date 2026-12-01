@@ -12,7 +12,7 @@ use maud::{Markup, html};
 use serde::Deserialize;
 
 use self::tabs::{TabContext, WalListing, render_tab, render_tabs};
-use super::ident::{decode_namespace, encode_file_name, encode_namespace, encode_table_name, format_namespace};
+use super::ident::{decode_namespace, encode_location, encode_namespace, encode_table_name, format_namespace};
 use super::read::{NamespaceDetail, TableListing, TableRow, UnreadableTable};
 use crate::error::ConsoleError;
 use crate::queue::read::WAL_LINK_CHECK_TIMEOUT;
@@ -20,8 +20,7 @@ use crate::queue::web::{build_segment_url, build_topic_url};
 use crate::server::AppState;
 use crate::shift::find_last_shift_commit;
 use crate::web::format::{
-    ABSENT_VALUE, SNAPSHOT_ID_MAX_CHARS, extract_file_name, format_count, format_offset, format_timestamp,
-    render_shortened,
+    ABSENT_VALUE, SNAPSHOT_ID_MAX_CHARS, format_count, format_offset, format_timestamp, render_shortened,
 };
 use crate::web::pagination::build_page_url;
 use crate::web::panel::{Ancestor, FIELD_LIST_CLASS, PanelSpec, SECTION_HEADING_CLASS, render_empty, render_panel};
@@ -146,13 +145,10 @@ fn render_namespace_link(namespace: &NamespaceIdent) -> Markup {
 }
 
 /// The URL of the page of the metadata log entry for `metadata_file`, under the table's
-/// `table_url`: addressed by the file's name, which `CatalogReader::load_metadata_version`
-/// resolves.
+/// `table_url`: addressed by the file's whole location as one path segment, which
+/// `CatalogReader::load_metadata_version` resolves.
 fn build_metadata_version_url(table_url: &str, metadata_file: &str) -> String {
-    format!(
-        "{table_url}/metadata-log/{}",
-        encode_file_name(extract_file_name(metadata_file))
-    )
+    format!("{table_url}/metadata-log/{}", encode_location(metadata_file))
 }
 
 /// The URL of a snapshot's page, under its table's `table_url`.

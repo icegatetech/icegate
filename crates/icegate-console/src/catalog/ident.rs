@@ -1,4 +1,4 @@
-//! Namespace identifiers, table names and file names as URL path segments.
+//! Namespace identifiers, table names and storage locations as URL path segments.
 
 use iceberg::NamespaceIdent;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -35,12 +35,15 @@ pub fn encode_table_name(name: &str) -> String {
     encode_segment(name)
 }
 
-/// A file name as one URL path segment, so a name with `/` or `?` cannot alter the route.
+/// A storage location as one URL path segment: its `/` are encoded with the rest, so the whole
+/// location, directories included, addresses one page.
 ///
-/// The router decodes the segment back to the name as it was, as it does a table name.
+/// The router decodes the segment back to the location as it was, as it does a table name; the
+/// round trip through a page link is pinned by
+/// `http_it::metadata_log_entries_sharing_a_file_name_each_open_their_own_file`.
 #[must_use]
-pub fn encode_file_name(name: &str) -> String {
-    encode_segment(name)
+pub fn encode_location(location: &str) -> String {
+    encode_segment(location)
 }
 
 fn encode_segment(text: &str) -> String {
@@ -81,7 +84,7 @@ mod tests {
     use iceberg::NamespaceIdent;
     use percent_encoding::percent_decode_str;
 
-    use super::{decode_namespace, encode_file_name, encode_namespace, encode_table_name, format_namespace};
+    use super::{decode_namespace, encode_location, encode_namespace, encode_table_name, format_namespace};
     use crate::error::ConsoleError;
 
     #[test]
@@ -115,13 +118,15 @@ mod tests {
     }
 
     #[test]
-    fn file_name_is_one_path_segment() {
-        let segment = encode_file_name("00001-a b?.metadata.json");
+    fn location_is_one_path_segment() {
+        let location = "s3://warehouse/a b/metadata/00001-x?.metadata.json";
 
-        assert!(!segment.contains(['/', ' ', '?', '#']), "unsafe segment {segment}");
+        let segment = encode_location(location);
+
+        assert!(!segment.contains(['/', ' ', '?', '#', ':']), "unsafe segment {segment}");
         assert_eq!(
             percent_decode_str(&segment).decode_utf8().expect("segment is UTF-8"),
-            "00001-a b?.metadata.json"
+            location
         );
     }
 

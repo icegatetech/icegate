@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -29,8 +30,9 @@ use arrow::{
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use iceberg::spec::{TableMetadata, TableProperties};
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
-use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
+use iceberg::{Catalog, MetadataLocation, NamespaceIdent, TableCreation, TableIdent};
 use icegate_common::{
     CatalogBackend, CatalogConfig, ICEGATE_NAMESPACE, IoHandle, LOGS_TABLE, METRICS_TABLE, OPERATIONS_TABLE,
     SPANS_TABLE, WAL_OFFSET_PROPERTY, WAL_SIGNALS,
@@ -332,6 +334,86 @@ pub async fn copy_logs_manifest(
     };
     let bytes = table.file_io().new_input(path_of(from_index)?)?.read().await?;
     table.file_io().new_output(path_of(to_index)?)?.write(bytes).await?;
+    Ok(())
+}
+
+/// The file name both of [`write_twin_metadata_files`]'s files carry: a version and a UUID, as
+/// every metadata file name does, the same in both directories.
+const TWIN_METADATA_FILE_NAME: &str = "00001-00000000-0000-0000-0000-000000000001.metadata.json";
+
+/// Two metadata files of the `logs` table under one name in two directories, as
+/// [`write_twin_metadata_files`] wrote them.
+pub struct TwinMetadataFiles {
+    /// The table as created, with no snapshot.
+    pub older: String,
+    /// The table after one shift commit, holding one snapshot.
+    pub newer: String,
+    /// The metadata [`Self::newer`] holds, the base a log naming both is built on.
+    pub committed: TableMetadata,
+}
+
+/// Writes the `logs` table as created, then after one shift commit, to two metadata files of
+/// the same name in two directories under the table's location.
+///
+/// # Errors
+///
+/// Returns an error when the table cannot be loaded or committed to, or a file cannot be
+/// written.
+pub async fn write_twin_metadata_files(
+    catalog: &Arc<dyn Catalog>,
+) -> Result<TwinMetadataFiles, Box<dyn std::error::Error>> {
+    let created = catalog.load_table(&icegate_table_ident(LOGS_TABLE)).await?;
+    commit_logs_shift(catalog, 0).await?;
+    let committed = catalog.load_table(&icegate_table_ident(LOGS_TABLE)).await?;
+    let location = created.metadata().location();
+    let older = format!("{location}/twin-a/metadata/{TWIN_METADATA_FILE_NAME}");
+    let newer = format!("{location}/twin-b/metadata/{TWIN_METADATA_FILE_NAME}");
+    for (table, path) in [(&created, &older), (&committed, &newer)] {
+        table
+            .metadata()
+            .write_to(table.file_io(), &MetadataLocation::from_str(path)?)
+            .await?;
+    }
+    Ok(TwinMetadataFiles {
+        older,
+        newer,
+        committed: committed.metadata().clone(),
+    })
+}
+
+/// Registers the `logs` table afresh from `base` with a metadata log naming exactly
+/// `logged_files`, oldest first, as a log that has dropped every older entry does.
+///
+/// # Errors
+///
+/// Returns an error when the metadata cannot be built or written, or the table cannot be
+/// dropped and registered again.
+pub async fn register_logs_with_metadata_log(
+    catalog: &Arc<dyn Catalog>,
+    base: &TableMetadata,
+    logged_files: &[&str],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut metadata = base.clone();
+    for (step, logged_file) in logged_files.iter().enumerate() {
+        // Each build logs the file it was given and keeps no more entries than `logged_files`.
+        metadata = metadata
+            .into_builder(Some((*logged_file).to_string()))
+            .set_properties(HashMap::from([
+                (
+                    TableProperties::PROPERTY_METADATA_PREVIOUS_VERSIONS_MAX.to_string(),
+                    logged_files.len().to_string(),
+                ),
+                ("fixture.step".to_string(), step.to_string()),
+            ]))?
+            .build()?
+            .metadata;
+    }
+    let ident = icegate_table_ident(LOGS_TABLE);
+    let table = catalog.load_table(&ident).await?;
+    let location = MetadataLocation::try_new_with_metadata(&metadata)?;
+    metadata.write_to(table.file_io(), &location).await?;
+    catalog.drop_table(&ident).await?;
+    catalog.register_table(&ident, location.to_string()).await?;
     Ok(())
 }
 
