@@ -37,6 +37,7 @@ The console is an operator tool for one deployment.
 | Job | `/jobs/{service}/{job}` | The newest run summarized, with its health, then every run the store keeps, newest first, paginated, each linking to its run. |
 | Run | `.../runs/{iteration}` | The run's own fields, then its tasks in the order they first started, never-started tasks last: each one's condition, attempts, last error, [what it worked on](#what-a-task-worked-on), timings, lease holder, dependencies and [baggage](#baggage), which carries its trace; then each task's input and output, expandable. A run that cleanup removed answers 404 with a link to the newest run; a run newer than the newest is not found. |
 | Newest run | `/jobs/newest-run?job={job}` | Redirects to the newest run of the job, in the first configured service whose store keeps it: the pipeline's way to a shift job without reading job state itself. |
+| Run task | `/jobs/run?job={job}&iteration={n}&task={id}` | Redirects to the task's row on the page of the requested run, in the first configured service whose store keeps the job: the snapshot page's way to the task that wrote it without reading job state itself. A missing or unparseable parameter is a 400. |
 
 A snapshot id is shown whole only where the snapshot is the subject: its own page and its own row
 on the Snapshots tab. Everywhere else it is a reference, shortened. A list of files shows each

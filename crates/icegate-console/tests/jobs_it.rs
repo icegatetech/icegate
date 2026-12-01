@@ -1260,6 +1260,75 @@ async fn newest_run_is_found_without_waiting_for_later_services() {
 }
 
 #[tokio::test]
+async fn run_resolver_redirects_to_the_service_that_keeps_the_job() {
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    run_completed_job(&shift, "shift_logs").await;
+    let console = Console::start(Some(
+        connect_section(
+            vec![("compaction", store.storage("compaction-state")), ("shift", shift)],
+            None,
+        )
+        .await,
+    ))
+    .await;
+    let (status, run_page) = console.get("/jobs/shift/shift_logs/runs/1").await;
+    assert_eq!(status, StatusCode::OK, "{run_page}");
+    let marker = r#"<tr id="task-"#;
+    let task_start = run_page.find(marker).expect("the run page has a task row") + marker.len();
+    let task = &run_page[task_start..task_start + run_page[task_start..].find('"').expect("the id closes")];
+
+    let resolved = console
+        .request(&format!("/jobs/run?job=shift_logs&iteration=1&task={task}"))
+        .await;
+
+    assert_eq!(resolved.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resolved.headers()[header::LOCATION],
+        format!("/jobs/shift/shift_logs/runs/1#task-{task}").as_str()
+    );
+    assert!(run_page.contains(&format!(r#"id="task-{task}""#)), "{run_page}");
+}
+
+#[tokio::test]
+async fn run_resolver_answers_not_found_for_an_unknown_job() {
+    let store = JobStore::start().await;
+    let console = Console::start(Some(
+        connect_section(vec![("shift", store.storage("shift-state"))], None).await,
+    ))
+    .await;
+
+    let (status, body) = console
+        .get("/jobs/run?job=nothing_here&iteration=1&task=0192f3a4-7b1c-7d2e-9a10-5c3b8e4f6a21")
+        .await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn run_resolver_refuses_a_bad_iteration() {
+    let store = JobStore::start().await;
+    let console = Console::start(Some(
+        connect_section(vec![("shift", store.storage("shift-state"))], None).await,
+    ))
+    .await;
+
+    for query in [
+        "job=shift_logs&iteration=abc&task=0192f3a4-7b1c-7d2e-9a10-5c3b8e4f6a21",
+        "job=shift_logs&iteration=1&task=not-a-uuid",
+        "job=shift_logs&iteration=1",
+    ] {
+        let (status, body) = console.get(&format!("/jobs/run?{query}")).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert!(
+            body.contains("<html"),
+            "an error page, not a plain-text rejection: {body}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn job_whose_newest_run_cannot_be_read_shows_its_own_error() {
     let store = JobStore::start().await;
     let shift = store.storage("shift-state");

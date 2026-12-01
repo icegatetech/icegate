@@ -14,6 +14,7 @@ use iceberg::spec::{
 use iceberg::table::Table;
 use iceberg::{ErrorKind, TableIdent};
 use icegate_common::WAL_OFFSET_PROPERTY;
+use icegate_common::job_baggage::TaskIdentity;
 use maud::{Markup, html};
 
 use super::{
@@ -25,6 +26,7 @@ use super::{
 use crate::catalog::read::{DataFileDetail, MetadataVersion, load_manifests};
 use crate::catalog::summary::{SummaryMetric, classify_summary_property};
 use crate::error::ConsoleError;
+use crate::jobs::web::{build_run_resolver_url, format_run_number};
 use crate::parquet_footer::render_footer;
 use crate::queue::WalReader;
 use crate::queue::read::LINK_CHECK_TIMEOUT;
@@ -334,7 +336,9 @@ fn build_manifest_url(snapshot_url: &str, manifest_index: usize) -> String {
 /// The parent and the children link both ways along the table's history, and the schema to its
 /// definition, each while the table's `metadata` still holds it. For a table a WAL topic feeds
 /// (`wal`), a shift commit shows the run of segments it moved, and the recorded queue offset
-/// links to its segment while the WAL holds it and names its topic. A standard count or size is
+/// links to its segment while the WAL holds it and names its topic. A snapshot that names the job
+/// task that wrote it links that task's row on its run's page, through a resolver so this page
+/// reads no job store. A standard count or size is
 /// written as every screen writes one, and any other property is shown as recorded.
 fn render_snapshot_summary(
     snapshot: &SnapshotRef,
@@ -375,6 +379,16 @@ fn render_snapshot_summary(
             dd { (format_millis(snapshot.timestamp_ms())) }
             dt { "Operation" }
             dd { (snapshot.summary().operation.as_str()) }
+            // A partial or malformed identity names no task; the raw properties below still show it.
+            @if let Ok(Some(writer)) = TaskIdentity::read_summary_properties(&snapshot.summary().additional_properties) {
+                dt { "Written by" }
+                dd class="break-all" {
+                    a href=(build_run_resolver_url(writer.job_code(), writer.iter_num(), writer.task_id())) {
+                        (writer.job_code()) " run " (format_run_number(writer.iter_num()))
+                    }
+                    ", task " span class="font-mono" { (writer.task_id()) }
+                }
+            }
             @if let Some((wal, run)) = wal.and_then(|wal| wal.run.as_ref().map(|run| (wal, run))) {
                 dt { "WAL segments" }
                 dd { (render_shifted_run(wal, run)) }

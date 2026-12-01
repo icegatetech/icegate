@@ -23,7 +23,7 @@ mod job;
 mod overview;
 mod run;
 
-pub use job::{NewestRunQuery, show_job, show_newest_run};
+pub use job::{NewestRunQuery, RunResolverQuery, show_job, show_newest_run, show_run_resolver};
 pub use overview::show_jobs;
 pub use run::show_run;
 
@@ -126,13 +126,24 @@ pub(crate) fn build_newest_run_url(code: &str) -> String {
     format!("{JOBS_PATH}/newest-run?job={}", encode_path_segment(code))
 }
 
+/// The URL that leads to task `task_id` of run `iter_num` of the job `code`, in whichever service
+/// keeps the job ([`show_run_resolver`]): for a page that names a task by its baggage and so
+/// knows no service, such as a snapshot's.
+pub(crate) fn build_run_resolver_url(code: &str, iter_num: u64, task_id: &str) -> String {
+    format!(
+        "{JOBS_PATH}/run?job={}&iteration={iter_num}&task={}",
+        encode_path_segment(code),
+        encode_path_segment(task_id)
+    )
+}
+
 /// The fragment id of a task's row on its run's page.
 fn build_task_anchor(task_id: Uuid) -> String {
     format!("task-{task_id}")
 }
 
 /// Formats a run's number the way every jobs screen writes it, e.g. `#252`.
-fn format_run_number(iter_num: u64) -> String {
+pub(crate) fn format_run_number(iter_num: u64) -> String {
     format!("#{iter_num}")
 }
 
@@ -329,5 +340,9 @@ mod tests {
             "/jobs/WAL%20cleanup/clean_wal_logs/runs/12"
         );
         assert_eq!(build_newest_run_url("shift_logs"), "/jobs/newest-run?job=shift_logs");
+        assert_eq!(
+            build_run_resolver_url("shift_logs", 12, "0192f3a4"),
+            "/jobs/run?job=shift_logs&iteration=12&task=0192f3a4"
+        );
     }
 }

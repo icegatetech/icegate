@@ -940,6 +940,77 @@ async fn snapshot_without_a_queue_offset_shows_a_dash() {
     assert!(body.contains(r#"<td data-column="queue-offset">—</td>"#), "{body}");
 }
 
+/// Commits one logs file whose snapshot carries `properties`; returns the snapshot's page URL.
+async fn commit_logs_with_properties(world: &World, properties: &[(&str, &str)]) -> String {
+    let properties = properties
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+        .collect();
+    let committed = support::append_logs_rows(&world.catalog.catalog, &[("tenant-a", 1)], properties)
+        .await
+        .expect("commit");
+    format!("{}/snapshots/{}", logs_url(), committed.snapshot_id)
+}
+
+#[tokio::test]
+async fn snapshot_page_links_the_task_that_wrote_it() {
+    let world = World::start().await;
+    let task = "0192f3a4-7b1c-7d2e-9a10-5c3b8e4f6a21";
+    let snapshot_url = commit_logs_with_properties(
+        &world,
+        &[
+            ("icegate.job.code", "shift_logs"),
+            ("icegate.job.iteration", "12"),
+            ("icegate.job.task", task),
+        ],
+    )
+    .await;
+
+    let (status, body) = world.get(&snapshot_url, false).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("<dt>Written by</dt>"), "{body}");
+    assert!(
+        body.contains(&format!(
+            r#"href="/jobs/run?job=shift_logs&amp;iteration=12&amp;task={task}""#
+        )),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn snapshot_without_a_task_identity_shows_no_writer() {
+    let world = World::start().await;
+    let snapshot_url = commit_logs_with_properties(&world, &[("icegate.queue.offset", "3")]).await;
+
+    let (status, body) = world.get(&snapshot_url, false).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("Written by"), "{body}");
+}
+
+#[tokio::test]
+async fn snapshot_with_a_malformed_task_identity_shows_no_writer() {
+    let world = World::start().await;
+    let snapshot_url = commit_logs_with_properties(
+        &world,
+        &[
+            ("icegate.job.code", "shift_logs"),
+            ("icegate.job.iteration", "abc"),
+            ("icegate.job.task", "0192f3a4-7b1c-7d2e-9a10-5c3b8e4f6a21"),
+        ],
+    )
+    .await;
+
+    let (status, body) = world.get(&snapshot_url, false).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("Written by"), "{body}");
+    // The raw properties stay listed.
+    assert!(body.contains("icegate.job.iteration"), "{body}");
+    assert!(body.contains("abc"), "{body}");
+}
+
 #[tokio::test]
 async fn snapshots_tab_lists_the_newest_snapshot_first() {
     let world = World::start().await;
