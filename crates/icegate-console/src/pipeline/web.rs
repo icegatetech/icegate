@@ -167,6 +167,7 @@ mod tests {
             signal: WalSignal {
                 topic: "logs",
                 table: "logs",
+                shift_job: "shift_logs",
             },
             committed_offset: Ok(None),
             is_committed_segment_held: false,

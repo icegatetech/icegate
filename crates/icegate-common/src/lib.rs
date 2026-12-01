@@ -98,6 +98,8 @@ pub struct WalSignal {
     pub topic: &'static str,
     /// Iceberg table the topic shifts into.
     pub table: &'static str,
+    /// Name of the shift job that moves the topic into the table.
+    pub shift_job: &'static str,
 }
 
 /// Every WAL topic the shift moves into an Iceberg table, and that table.
@@ -107,18 +109,22 @@ pub const WAL_SIGNALS: [WalSignal; 4] = [
     WalSignal {
         topic: LOGS_TOPIC,
         table: LOGS_TABLE,
+        shift_job: "shift_logs",
     },
     WalSignal {
         topic: SPANS_TOPIC,
         table: SPANS_TABLE,
+        shift_job: "shift_spans",
     },
     WalSignal {
         topic: METRICS_TOPIC,
         table: METRICS_TABLE,
+        shift_job: "shift_metrics",
     },
     WalSignal {
         topic: OPERATIONS_TOPIC,
         table: OPERATIONS_TABLE,
+        shift_job: "shift_operations",
     },
 ];
 
@@ -138,6 +144,8 @@ pub mod config;
 pub mod error;
 /// Shared Iceberg Parquet write pipeline (Arrow batches → data files).
 pub mod iceberg_write;
+/// Task payloads and task codes of the shift and compaction jobs.
+pub mod job_payload;
 /// Job-state storage settings shared by every service that runs a jobmanager pool.
 pub mod jobs_storage;
 /// Server-side listener plumbing: the listener every server binds, plaintext or TLS with a

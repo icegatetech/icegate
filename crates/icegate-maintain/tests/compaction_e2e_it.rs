@@ -48,6 +48,7 @@ use iceberg::writer::partitioning::PartitioningWriter;
 use iceberg::writer::partitioning::fanout_writer::FanoutWriter;
 use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
 use icegate_catalog_s3::S3Catalog;
+use icegate_common::job_payload::ManifestCompactInput;
 use icegate_common::jobs_storage::{JobStateCodec, JobsStorageConfig};
 use icegate_common::manifest_scan::{DataFileStats, list_data_files_with_stats, list_manifest_entries};
 use icegate_common::merge::sort_key::SortColumnsDescriptor;
@@ -58,7 +59,7 @@ use icegate_common::schema::{
 use icegate_common::{WAL_OFFSET_PROPERTY, resolve_committed_offset};
 use icegate_maintain::compact::config::{CompactionConfig, DataCompactionConfig, ManifestCompactionConfig};
 use icegate_maintain::compact::manifest::rewrite::{
-    MANIFEST_REWRITE_MARKER_KEY, ManifestCompactExecutor, ManifestCompactInput, ManifestCompactOutcome,
+    MANIFEST_REWRITE_MARKER_KEY, ManifestCompactExecutor, ManifestCompactOutcome,
 };
 use icegate_maintain::compact::metrics::CompactMetrics;
 use icegate_maintain::compact::{Compactor, CompactorHandle};

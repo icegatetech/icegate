@@ -102,11 +102,11 @@ where
                         self.metrics
                             .add_planned_record_batches(plan_result.record_batches_total, &self.topic);
                         self.metrics.add_planned_tasks(plan_result.shift_tasks_scheduled, &self.topic);
-                        self.metrics.record_task_success(super::PLAN_TASK_CODE, &self.topic);
+                        self.metrics.record_task_success(super::SHIFT_PLAN_TASK_CODE, &self.topic);
                     }
                     TaskStatus::Cancelled => {
                         self.metrics.record_task_failure(
-                            super::PLAN_TASK_CODE,
+                            super::SHIFT_PLAN_TASK_CODE,
                             plan_result.status.as_str(),
                             &self.topic,
                         );
@@ -144,7 +144,7 @@ where
                 self.metrics
                     .record_plan_duration(start.elapsed(), &self.topic, OperationOutcome::Error.as_str());
                 self.metrics
-                    .record_task_failure(super::PLAN_TASK_CODE, "queue_plan", &self.topic);
+                    .record_task_failure(super::SHIFT_PLAN_TASK_CODE, "queue_plan", &self.topic);
                 Err(err)
             }
         }
@@ -314,10 +314,10 @@ where
                     self.metrics.add_already_committed(&self.topic);
                 }
                 if matches!(commit_result.status, TaskStatus::Ok) {
-                    self.metrics.record_task_success(super::COMMIT_TASK_CODE, &self.topic);
+                    self.metrics.record_task_success(super::SHIFT_COMMIT_TASK_CODE, &self.topic);
                 } else {
                     self.metrics.record_task_failure(
-                        super::COMMIT_TASK_CODE,
+                        super::SHIFT_COMMIT_TASK_CODE,
                         commit_result.status.as_str(),
                         &self.topic,
                     );
@@ -325,7 +325,7 @@ where
             }
             Err(failure) => {
                 self.metrics
-                    .record_task_failure(super::COMMIT_TASK_CODE, failure.reason().as_str(), &self.topic);
+                    .record_task_failure(super::SHIFT_COMMIT_TASK_CODE, failure.reason().as_str(), &self.topic);
             }
         }
         result
