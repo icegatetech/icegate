@@ -1,12 +1,11 @@
 //! Reading the services' job state: one store per configured service, its job listings and runs.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures::StreamExt;
 use futures::future::join_all;
 use jobmanager::{IterationListing, JobCode, JobListing, JobRun, JobStateReader, RetrierConfig, S3Config};
-use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{JobServiceConfig, JobsConfig};
@@ -110,16 +109,16 @@ struct KeptIterations<'a> {
 #[derive(Debug)]
 struct ServiceReader {
     config: JobServiceConfig,
-    /// Set by the first connection that succeeds. Empty while the store has not been reached, so
-    /// the service's next read tries again.
-    store: OnceCell<JobStateReader>,
+    /// Set by the first connection kept ([`load_or_connect_store`]). Empty while the store has not
+    /// been reached, so the service's next read tries again.
+    store: OnceLock<JobStateReader>,
 }
 
 impl ServiceReader {
     /// The reader of the store `s3_config` names, connecting unless a connection already
     /// succeeded.
     async fn connect_store(&self, s3_config: S3Config) -> Result<&JobStateReader, ConsoleError> {
-        Ok(self.store.get_or_try_init(|| JobStateReader::s3(s3_config)).await?)
+        Ok(load_or_connect_store(&self.store, || JobStateReader::s3(s3_config)).await?)
     }
 
     /// The reader of the service's store, connecting first while no connection has succeeded.
@@ -190,7 +189,7 @@ impl JobsReader {
             .iter()
             .map(|service| ServiceReader {
                 config: service.clone(),
-                store: OnceCell::new(),
+                store: OnceLock::new(),
             })
             .collect();
 
@@ -337,6 +336,28 @@ impl JobsReader {
     }
 }
 
+/// The reader `store` holds, or else the one `connect_store` makes, kept in `store` unless
+/// another was kept first.
+///
+/// No lock is held while connecting: callers that find `store` empty each make an attempt of
+/// their own, so a store that does not answer costs each of them one attempt rather than a queue
+/// of everyone's, which would outlast the request timeout and lose whole pages. When several
+/// succeed, all get the first one kept and the others are dropped. A failure leaves `store` empty,
+/// so the next call tries again.
+async fn load_or_connect_store<T, E, F, Fut>(store: &OnceLock<T>, connect_store: F) -> Result<&T, E>
+where
+    T: Send + Sync,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T, E>> + Send,
+{
+    if let Some(connected) = store.get() {
+        return Ok(connected);
+    }
+    let connected = connect_store().await?;
+    // `get_or_init` only moves the connected reader in, so its lock is held for no I/O.
+    Ok(store.get_or_init(|| connected))
+}
+
 /// The overview's summary of the job `listing` names, tagged with its service's place in the
 /// configuration: the listing and the newest iteration, read from `store`.
 async fn summarize_job(
@@ -354,11 +375,80 @@ async fn summarize_job(
 
 #[cfg(test)]
 mod tests {
-    use icegate_common::jobs_storage::JobsStorageConfig;
+    use std::sync::OnceLock;
+    use std::time::Duration;
 
-    use super::JobsReader;
+    use icegate_common::jobs_storage::JobsStorageConfig;
+    use tokio::time::Instant;
+
+    use super::{JobsReader, load_or_connect_store};
     use crate::config::{JobServiceConfig, JobsConfig};
     use crate::error::ConsoleError;
+
+    /// How long each fake connection below takes, on the paused clock.
+    const CONNECT_TIME: Duration = Duration::from_secs(10);
+
+    /// A connection that takes [`CONNECT_TIME`] and then fails, like one to a store that does not
+    /// answer within its request timeouts.
+    async fn connect_unanswered() -> Result<u32, &'static str> {
+        tokio::time::sleep(CONNECT_TIME).await;
+        Err("store did not answer")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_connections_do_not_queue_behind_each_other() {
+        // Two pages reading one unreachable service at once must each wait for one attempt only:
+        // queued attempts add up, and enough of them outlast the request timeout and lose the page.
+        let store = OnceLock::new();
+        let started = Instant::now();
+
+        let (first, second) = tokio::join!(
+            load_or_connect_store(&store, connect_unanswered),
+            load_or_connect_store(&store, connect_unanswered),
+        );
+        let elapsed = started.elapsed();
+
+        assert_eq!(first, Err("store did not answer"));
+        assert_eq!(second, Err("store did not answer"));
+        assert!(
+            elapsed < CONNECT_TIME * 2,
+            "the second attempt waited for the first: both done after {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_connection_leaves_the_store_to_connect_again() {
+        let store = OnceLock::new();
+
+        let failed = load_or_connect_store(&store, || async { Err::<u32, &str>("store refused") }).await;
+        let retried = load_or_connect_store(&store, || async { Ok::<u32, &str>(7) }).await;
+
+        assert_eq!(failed, Err("store refused"));
+        assert_eq!(retried, Ok(&7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_kept_connection_is_shared_and_reused() {
+        // Two pages connect at once and both succeed: both read through the reader kept first, and
+        // a later read connects no more.
+        let store = OnceLock::new();
+        let connect_after = |seconds: u64, reader: u32| {
+            move || async move {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                Ok::<u32, &str>(reader)
+            }
+        };
+
+        let (faster, slower) = tokio::join!(
+            load_or_connect_store(&store, connect_after(1, 1)),
+            load_or_connect_store(&store, connect_after(2, 2)),
+        );
+        let later = load_or_connect_store(&store, || async { Err::<u32, &str>("connected again") }).await;
+
+        assert_eq!(faster, Ok(&1));
+        assert_eq!(slower, Ok(&1));
+        assert_eq!(later, Ok(&1));
+    }
 
     #[tokio::test]
     async fn connect_refuses_half_a_key_pair_as_a_config_error() {
