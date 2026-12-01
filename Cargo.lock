@@ -5285,8 +5285,11 @@ dependencies = [
  "jobmanager",
  "maud",
  "object_store",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "parquet 58.4.1",
  "percent-encoding",
+ "reqwest 0.13.4",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -5297,6 +5300,8 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
 ]
 
 [[package]]
