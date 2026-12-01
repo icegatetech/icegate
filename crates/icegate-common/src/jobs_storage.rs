@@ -4,9 +4,10 @@
 //! keep their state under their own `prefix`. The settings are read by the services that
 //! run a pool and by the console that reads that state, so they live here once.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::de::Error as _;
+use serde::de::{Error as _, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::storage::REDACTED;
@@ -107,6 +108,23 @@ struct JobsStorageFields {
     secret_access_key: Option<String>,
 }
 
+/// The fields of a config block as written, with every key the block holds that names no field.
+///
+/// `deny_unknown_fields` cannot do this: [`JobsStorageFields`] is also read leniently, and serde
+/// does not combine that attribute with `flatten`.
+#[derive(Deserialize)]
+struct JobsStorageFieldsWithUnknown {
+    #[serde(flatten)]
+    fields: JobsStorageFields,
+    // A flattened map takes the keys the flattened struct above did not.
+    #[serde(flatten)]
+    #[allow(
+        clippy::zero_sized_map_values,
+        reason = "only the keys are wanted, and a flattened field must be a map: a set reads no map"
+    )]
+    unknown_keys: BTreeMap<String, IgnoredAny>,
+}
+
 impl JobsStorageConfig {
     /// A storage with every setting at its default, keeping job state under `prefix`.
     ///
@@ -146,17 +164,23 @@ impl JobsStorageConfig {
     /// omits from [`Self::with_default_prefix`].
     ///
     /// For a reader of another service's job state: it has no prefix of its own to fall back
-    /// to, and a guessed one would read the wrong service's state.
+    /// to, and a guessed one would read the wrong service's state. For the same reason a key
+    /// that names no setting is rejected rather than ignored: a misspelled `endpoint` would
+    /// otherwise read the regional AWS endpoint instead of the store the block names.
     ///
     /// # Errors
     ///
-    /// Returns the deserializer's error when the block is not a map of the settings, or
-    /// when it has no `prefix`.
+    /// Returns the deserializer's error when the block is not a map of the settings, when it
+    /// has no `prefix`, or when it holds a key that names no setting.
     pub fn deserialize_requiring_prefix<'de, D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let fields = JobsStorageFields::deserialize(deserializer)?;
+        let JobsStorageFieldsWithUnknown { fields, unknown_keys } =
+            JobsStorageFieldsWithUnknown::deserialize(deserializer)?;
+        if let Some(unknown_key) = unknown_keys.keys().next() {
+            return Err(D::Error::custom(format_args!("unknown field `{unknown_key}`")));
+        }
         let prefix = fields.prefix.clone().ok_or_else(|| D::Error::missing_field("prefix"))?;
         Ok(Self::from_fields(fields, &prefix))
     }
@@ -314,6 +338,67 @@ mod tests {
             .expect("a block with a prefix is read");
         assert_eq!(reader.storage.prefix, "own");
         assert_eq!(reader.storage.region, "us-east-1");
+    }
+
+    /// A reader of another service's state gets no default for a key it misspells.
+    #[test]
+    fn a_block_read_requiring_a_prefix_rejects_an_unknown_key() {
+        #[derive(Debug, Deserialize)]
+        struct Reader {
+            #[serde(deserialize_with = "JobsStorageConfig::deserialize_requiring_prefix")]
+            #[allow(dead_code, reason = "only the outcome of reading the block is asserted")]
+            storage: JobsStorageConfig,
+        }
+
+        let error =
+            serde_yaml::from_str::<Reader>("storage:\n  endpont: http://s3:9000\n  bucket: jobs\n  prefix: own\n")
+                .expect_err("an unknown key is rejected");
+
+        assert!(error.to_string().contains("endpont"), "got {error}");
+    }
+
+    /// The strict read buffers the block to find unknown keys; every value must still read as
+    /// its type, an enum and a number included.
+    #[test]
+    fn a_block_read_requiring_a_prefix_reads_every_value_it_sets() {
+        #[derive(Deserialize)]
+        struct Reader {
+            #[serde(deserialize_with = "JobsStorageConfig::deserialize_requiring_prefix")]
+            storage: JobsStorageConfig,
+        }
+
+        let storage = serde_yaml::from_str::<Reader>(
+            "storage:\n  endpoint: http://s3:9000\n  bucket: jobs\n  prefix: own\n  region: eu-west-1\n  \
+             job_state_codec: cbor\n  request_timeout_secs: 9\n  access_key_id: key\n  secret_access_key: secret\n",
+        )
+        .expect("a block naming every setting is read")
+        .storage;
+
+        assert_eq!(storage.endpoint.as_deref(), Some("http://s3:9000"));
+        assert_eq!(storage.bucket, "jobs");
+        assert_eq!(storage.prefix, "own");
+        assert_eq!(storage.region, "eu-west-1");
+        assert_eq!(storage.job_state_codec, JobStateCodec::Cbor);
+        assert_eq!(storage.request_timeout_secs, 9);
+        assert_eq!(storage.access_key_id.as_deref(), Some("key"));
+        assert_eq!(storage.secret_access_key.as_deref(), Some("secret"));
+        // A console config may be TOML too, whose integers are signed.
+        let from_toml = toml::from_str::<Reader>(
+            "[storage]\nbucket = \"jobs\"\nprefix = \"own\"\njob_state_codec = \"cbor\"\nrequest_timeout_secs = 9\n",
+        )
+        .expect("a TOML block is read")
+        .storage;
+        assert_eq!(from_toml.job_state_codec, JobStateCodec::Cbor);
+        assert_eq!(from_toml.request_timeout_secs, 9);
+    }
+
+    /// The services' own blocks stay lenient, so a config they loaded before keeps loading.
+    #[test]
+    fn a_block_read_with_a_default_prefix_ignores_an_unknown_key() {
+        let storage = read("storage:\n  bucket: jobs\n  unknown_key: 1\n");
+
+        assert_eq!(storage.bucket, "jobs");
+        assert_eq!(storage.prefix, "gc");
     }
 
     #[test]

@@ -186,6 +186,18 @@ fn jobs_block_rejects_unknown_fields() {
     expect_config_error(&body, "extra");
 }
 
+/// A misspelled key would otherwise leave its setting at a default: `endpont` would read the
+/// regional AWS endpoint instead of the store the file names.
+#[test]
+fn jobs_block_rejects_an_unknown_storage_key() {
+    let body = JOBS_BODY.replace(
+        "storage: { endpoint: 'http://s3:9000', bucket: jobs, prefix: gc }",
+        "storage: { endpont: 'http://s3:9000', bucket: jobs, prefix: gc }",
+    );
+
+    expect_config_error(&body, "endpont");
+}
+
 #[test]
 fn console_runs_without_a_jobs_block() {
     let config = load_with_jobs("").expect("a config without jobs loads");
@@ -193,15 +205,47 @@ fn console_runs_without_a_jobs_block() {
     assert!(config.jobs.is_none());
 }
 
+/// The Compose config `file` of a service that writes job state, parsed.
+fn read_compose_config(file: &str) -> serde_yaml::Value {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/docker").join(file);
+    let text = std::fs::read_to_string(&path).expect("the Compose config reads");
+    serde_yaml::from_str(&text).expect("the Compose config is YAML")
+}
+
 /// The Compose stack's file is the example the README points at, so it must keep loading, with
-/// the services whose state the stack's other configs write.
+/// the services whose state the stack's other configs write: each service's store is the one its
+/// writer names, or the console reads another place than the service writes to.
 #[test]
 fn compose_config_loads_with_its_job_services() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/docker/console.yaml");
+    // Each label, with the Compose config and the block whose `jobsmanager.storage` writes its state.
+    let writers = [
+        ("shift", "ingest.yaml", "shift"),
+        ("compaction", "maintain.yaml", "compaction"),
+        ("GC", "maintain.yaml", "gc"),
+        ("WAL cleanup", "maintain.yaml", "wal_cleanup"),
+        ("pricing", "maintain.yaml", "pricing"),
+    ];
 
     let config = ConsoleConfig::from_file(&path).expect("config/docker/console.yaml loads");
 
     let jobs = config.jobs.expect("the Compose stack shows jobs");
     let labels: Vec<_> = jobs.services.iter().map(|service| service.label.as_str()).collect();
-    assert_eq!(labels, ["shift", "compaction", "GC", "WAL cleanup", "pricing"]);
+    assert_eq!(labels, writers.map(|(label, _, _)| label));
+    for ((label, file, block), service) in writers.iter().zip(&jobs.services) {
+        let written = &read_compose_config(file)[*block]["jobsmanager"]["storage"];
+        let read = &service.storage;
+        for (key, read_value) in [
+            ("endpoint", read.endpoint.as_deref()),
+            ("bucket", Some(read.bucket.as_str())),
+            ("prefix", Some(read.prefix.as_str())),
+            ("region", Some(read.region.as_str())),
+        ] {
+            assert_eq!(
+                written.get(key).and_then(serde_yaml::Value::as_str),
+                read_value,
+                "{label}: {file} {block}.jobsmanager.storage.{key}"
+            );
+        }
+    }
 }
