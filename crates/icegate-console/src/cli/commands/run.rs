@@ -13,7 +13,7 @@ use icegate_queue::ParquetQueueReader;
 use crate::catalog::CatalogReader;
 use crate::config::ConsoleConfig;
 use crate::error::ConsoleError;
-use crate::jobs::JobsReader;
+use crate::jobs::web::JobsSection;
 use crate::pipeline::PipelineReader;
 use crate::queue::WalReader;
 use crate::server::{AppState, REQUEST_TIMEOUT, build_router, serve};
@@ -68,7 +68,7 @@ async fn run_until_shutdown(
     let wal = WalReader::new(Arc::new(queue_reader), wal_store);
     let pipeline = PipelineReader::new(Arc::clone(&catalog), wal.clone());
     let jobs = match &config.jobs {
-        Some(jobs_config) => Some(JobsReader::connect(jobs_config).await?),
+        Some(jobs_config) => Some(JobsSection::connect(jobs_config).await?),
         None => None,
     };
 

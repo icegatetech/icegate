@@ -19,10 +19,23 @@ pub enum Area {
     Queue,
     /// Iceberg catalog tables (`/catalog`).
     Catalog,
+    /// The services' jobs (`/jobs`), listed only when the console reads job state.
+    Jobs,
 }
 
 impl Area {
-    const ALL: [Self; 3] = [Self::Pipeline, Self::Queue, Self::Catalog];
+    /// Every section, in the order the sidebar lists them.
+    const ALL: [Self; 4] = [Self::Pipeline, Self::Queue, Self::Catalog, Self::Jobs];
+
+    /// Every section but Jobs, for a console that reads no job state.
+    const ALL_BUT_JOBS: [Self; 3] = [Self::Pipeline, Self::Queue, Self::Catalog];
+
+    /// The sections the sidebar lists, in order: Jobs only when `is_jobs_shown`, as a console
+    /// without a `jobs` block serves no jobs screen to lead to.
+    #[must_use]
+    pub const fn list_sidebar_areas(is_jobs_shown: bool) -> &'static [Self] {
+        if is_jobs_shown { &Self::ALL } else { &Self::ALL_BUT_JOBS }
+    }
 
     /// The path of the section's screen; each screen module takes its own path from here.
     pub(crate) const fn href(self) -> &'static str {
@@ -30,6 +43,7 @@ impl Area {
             Self::Pipeline => "/",
             Self::Queue => "/queue",
             Self::Catalog => "/catalog",
+            Self::Jobs => "/jobs",
         }
     }
 
@@ -41,7 +55,7 @@ impl Area {
         if path == Self::Pipeline.href() {
             return Some(Self::Pipeline);
         }
-        [Self::Queue, Self::Catalog].into_iter().find(|area| {
+        [Self::Queue, Self::Catalog, Self::Jobs].into_iter().find(|area| {
             path.strip_prefix(area.href())
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         })
@@ -52,10 +66,11 @@ impl Area {
             Self::Pipeline => "Pipeline",
             Self::Queue => "Queue",
             Self::Catalog => "Catalog",
+            Self::Jobs => "Jobs",
         }
     }
 
-    /// Renders the section's sidebar icon (Lucide's workflow, layers and database).
+    /// Renders the section's sidebar icon (Lucide's workflow, layers, database and list-checks).
     fn render_icon(self) -> Markup {
         html! {
             svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -75,6 +90,13 @@ impl Area {
                         ellipse cx="12" cy="5" rx="9" ry="3" {}
                         path d="M3 5V19A9 3 0 0 0 21 19V5" {}
                         path d="M3 12A9 3 0 0 0 21 12" {}
+                    }
+                    Self::Jobs => {
+                        path d="m3 17 2 2 4-4" {}
+                        path d="m3 7 2 2 4-4" {}
+                        path d="M13 6h8" {}
+                        path d="M13 12h8" {}
+                        path d="M13 18h8" {}
                     }
                 }
             }
@@ -97,6 +119,8 @@ pub struct PageSpec {
     pub title: String,
     /// The sidebar entry marked current; `None` for a page under no section.
     pub area: Option<Area>,
+    /// The sections the sidebar lists ([`Area::list_sidebar_areas`]).
+    pub sidebar_areas: &'static [Area],
 }
 
 /// How htmx behaves on every page.
@@ -162,7 +186,7 @@ pub fn render_page(page: &PageSpec, panel: Markup) -> Markup {
                         section {
                             div role="group" {
                                 ul {
-                                    @for area in Area::ALL {
+                                    @for area in page.sidebar_areas.iter().copied() {
                                         li {
                                             a href=(area.href()) aria-current=[(Some(area) == page.area).then_some("page")] {
                                                 (area.render_icon())
@@ -239,13 +263,20 @@ pub fn respond_error(headers: &HeaderMap, page: &PageSpec, spec: &PanelSpec, err
 /// [`ConsoleError::TimedOut`] error panel, logged like any other 5xx by [`respond_error`].
 ///
 /// The panel's Refresh re-requests `path_and_query`, the screen that timed out, so the retry
-/// is one click. The sidebar marks the section `path_and_query` belongs to.
+/// is one click. The sidebar lists `sidebar_areas` and marks the section `path_and_query`
+/// belongs to.
 #[must_use]
-pub fn respond_timeout(headers: &HeaderMap, path_and_query: &str, after: Duration) -> Response {
+pub fn respond_timeout(
+    headers: &HeaderMap,
+    path_and_query: &str,
+    after: Duration,
+    sidebar_areas: &'static [Area],
+) -> Response {
     let title = "Request timed out".to_string();
     let page = PageSpec {
         title: title.clone(),
         area: Area::from_path(path_and_query),
+        sidebar_areas,
     };
     let spec = PanelSpec {
         title,
@@ -256,14 +287,18 @@ pub fn respond_timeout(headers: &HeaderMap, path_and_query: &str, after: Duratio
     respond_error(headers, &page, &spec, &ConsoleError::TimedOut { after })
 }
 
-/// Answer a request no screen serves: a not-found panel inside the full page, so the sidebar
-/// still leads somewhere. The sidebar marks the section the path falls under, or none.
-pub async fn show_missing_page(headers: HeaderMap, uri: Uri) -> Response {
+/// Builds the response for a request no screen serves: a not-found panel inside the full page.
+///
+/// The sidebar, listing `sidebar_areas`, still leads somewhere, and marks the section the path
+/// falls under, or none.
+#[must_use]
+pub fn respond_missing_page(headers: &HeaderMap, uri: &Uri, sidebar_areas: &'static [Area]) -> Response {
     let path = uri.path();
     let title = "Page not found".to_string();
     let page = PageSpec {
         title: title.clone(),
         area: Area::from_path(path),
+        sidebar_areas,
     };
     let spec = PanelSpec {
         title,
@@ -274,7 +309,7 @@ pub async fn show_missing_page(headers: HeaderMap, uri: Uri) -> Response {
     let error = ConsoleError::NotFound {
         what: format!("page {path}"),
     };
-    respond_error(&headers, &page, &spec, &error)
+    respond_error(headers, &page, &spec, &error)
 }
 
 #[cfg(test)]
@@ -289,6 +324,7 @@ mod tests {
         PageSpec {
             title: "Queue".to_string(),
             area: Some(Area::Queue),
+            sidebar_areas: Area::list_sidebar_areas(false),
         }
     }
 
@@ -337,6 +373,7 @@ mod tests {
         assert_eq!(Area::from_path("/queue"), Some(Area::Queue));
         assert_eq!(Area::from_path("/queue/logs?page=2"), Some(Area::Queue));
         assert_eq!(Area::from_path("/catalog/icegate/logs?tab=schema"), Some(Area::Catalog));
+        assert_eq!(Area::from_path("/jobs/shift/shift_logs/runs/7"), Some(Area::Jobs));
     }
 
     #[test]
@@ -344,11 +381,32 @@ mod tests {
         assert_eq!(Area::from_path("/pipeline"), None);
         assert_eq!(Area::from_path("/queues"), None);
         assert_eq!(Area::from_path("/catalogue/x"), None);
+        assert_eq!(Area::from_path("/jobsx"), None);
+    }
+
+    #[test]
+    fn sidebar_lists_jobs_only_when_the_console_reads_job_state() {
+        let with_jobs = PageSpec {
+            sidebar_areas: Area::list_sidebar_areas(true),
+            ..page()
+        };
+
+        let without = render_page(&page(), html! { "x" }).into_string();
+        let with = render_page(&with_jobs, html! { "x" }).into_string();
+
+        assert!(!without.contains(r#"href="/jobs""#), "{without}");
+        assert!(with.contains(r#"<a href="/jobs"><svg"#), "{with}");
+        // Jobs comes last, after the three sections every console has.
+        assert!(with.find(r#"href="/catalog""#) < with.find(r#"href="/jobs""#), "{with}");
     }
 
     #[tokio::test]
     async fn missing_page_under_no_section_marks_no_area_current() {
-        let response = show_missing_page(HeaderMap::new(), Uri::from_static("/pipeline")).await;
+        let response = respond_missing_page(
+            &HeaderMap::new(),
+            &Uri::from_static("/pipeline"),
+            Area::list_sidebar_areas(false),
+        );
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert!(!body_text(response).await.contains("aria-current"));
@@ -368,8 +426,9 @@ mod tests {
         let mut htmx = HeaderMap::new();
         htmx.insert(HeaderName::from_static("hx-request"), HeaderValue::from_static("true"));
 
-        let fragment = respond_timeout(&htmx, "/queue/logs?page=2", Duration::from_secs(60));
-        let document = respond_timeout(&HeaderMap::new(), "/catalog", Duration::from_secs(60));
+        let sidebar_areas = Area::list_sidebar_areas(false);
+        let fragment = respond_timeout(&htmx, "/queue/logs?page=2", Duration::from_secs(60), sidebar_areas);
+        let document = respond_timeout(&HeaderMap::new(), "/catalog", Duration::from_secs(60), sidebar_areas);
 
         assert_eq!(fragment.status(), StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(document.status(), StatusCode::GATEWAY_TIMEOUT);

@@ -20,12 +20,12 @@ use crate::catalog::web::{
 };
 use crate::config::HttpConfig;
 use crate::error::ConsoleError;
-use crate::jobs::JobsReader;
+use crate::jobs::web::{JobsSection, show_job, show_jobs, show_newest_run, show_run};
 use crate::pipeline::PipelineReader;
 use crate::pipeline::web::show_pipeline;
 use crate::queue::WalReader;
 use crate::queue::web::{show_queue, show_segment, show_topic};
-use crate::web::shell::{respond_timeout, show_missing_page};
+use crate::web::shell::{Area, respond_missing_page, respond_timeout};
 
 /// Path prefix the stylesheet and script assets are served under.
 const STATIC_PATH: &str = "/static";
@@ -52,20 +52,33 @@ pub struct AppState {
     pub pipeline: PipelineReader,
     /// Reads tables, snapshots, manifests, and data files.
     pub catalog: CatalogReader,
-    /// Reads the services' job state; `None` when the configuration has no `jobs` block.
-    pub jobs: Option<JobsReader>,
+    /// Reads the services' job state and links their traces; `None` when the configuration has
+    /// no `jobs` block.
+    pub jobs: Option<JobsSection>,
     /// How long a screen's reads may take; [`REQUEST_TIMEOUT`] outside tests.
     pub request_timeout: Duration,
 }
 
-/// Build the console router: the pipeline, queue and catalog screens, `/health`, the static
-/// assets, and a not-found page for every other path.
+impl AppState {
+    /// The sections the sidebar of every page lists: Jobs only when there is a jobs section.
+    #[must_use]
+    pub const fn list_sidebar_areas(&self) -> &'static [Area] {
+        Area::list_sidebar_areas(self.jobs.is_some())
+    }
+}
+
+/// Build the console router: the pipeline, queue, catalog and jobs screens, `/health`, the
+/// static assets, and a not-found page for every other path.
+///
+/// The jobs screens answer like any screen; without a jobs section each answers not found
+/// (`crate::jobs::web`).
 ///
 /// Every request is traced. A screen whose reads outlast `state.request_timeout` answers with a
 /// timeout error panel, like any other failed read; `/health`, the static assets and the
 /// not-found page read no storage and are not bounded. A failed read is logged where its panel
 /// is rendered (`respond_error`); the trace layer logs only the failures no screen rendered.
 pub fn build_router(state: AppState, static_dir: &Path) -> Router {
+    let sidebar_areas = state.list_sidebar_areas();
     Router::new()
         .route("/", get(show_pipeline))
         .route("/queue", get(show_queue))
@@ -90,35 +103,45 @@ pub fn build_router(state: AppState, static_dir: &Path) -> Router {
             "/catalog/{namespace}/{table}/snapshots/{snapshot_id}/manifests/{manifest_index}/entries/{entry_index}",
             get(show_data_file),
         )
+        .route("/jobs", get(show_jobs))
+        // One segment after `/jobs`, where no job or run page sits, so it shadows none of them
+        // whatever a service is labelled.
+        .route("/jobs/newest-run", get(show_newest_run))
+        .route("/jobs/{service}/{job}", get(show_job))
+        .route("/jobs/{service}/{job}/runs/{iteration}", get(show_run))
         // `route_layer` bounds only the screens above; the routes added below stay unbounded.
-        .route_layer(middleware::from_fn_with_state(
-            state.request_timeout,
-            bound_screen_reads,
-        ))
+        .route_layer(middleware::from_fn_with_state(state.clone(), bound_screen_reads))
         .route(HEALTH_PATH, get(answer_health))
         .nest_service(STATIC_PATH, ServeDir::new(static_dir))
-        .fallback(show_missing_page)
+        .fallback(
+            move |headers: HeaderMap, uri: Uri| async move { respond_missing_page(&headers, &uri, sidebar_areas) },
+        )
         .layer(TraceLayer::new_for_http().on_failure(log_unhandled_failure))
         .with_state(state)
 }
 
-/// Run a screen's handler for at most `request_timeout`.
+/// Run a screen's handler for at most `state.request_timeout`.
 ///
 /// When the time runs out the handler, and every read it started, is dropped, and the screen
 /// answers with [`respond_timeout`]: an error panel under 504 whose Refresh retries the same
 /// URL, so a timed-out Refresh replaces the panel instead of leaving the old data standing.
 async fn bound_screen_reads(
-    State(request_timeout): State<Duration>,
+    State(state): State<AppState>,
     headers: HeaderMap,
     uri: Uri,
     request: Request,
     next: Next,
 ) -> Response {
-    match tokio::time::timeout(request_timeout, next.run(request)).await {
+    match tokio::time::timeout(state.request_timeout, next.run(request)).await {
         Ok(response) => response,
         Err(_elapsed) => {
             let path_and_query = uri.path_and_query().map_or_else(|| uri.path(), |target| target.as_str());
-            respond_timeout(&headers, path_and_query, request_timeout)
+            respond_timeout(
+                &headers,
+                path_and_query,
+                state.request_timeout,
+                state.list_sidebar_areas(),
+            )
         }
     }
 }

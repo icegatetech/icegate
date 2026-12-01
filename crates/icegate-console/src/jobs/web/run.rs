@@ -1,0 +1,517 @@
+//! One run's page (`/jobs/{service}/{job}/runs/{iteration}`): the run's own fields, its tasks in
+//! the order they first started with what each worked on, and each task's payloads.
+
+use std::collections::HashMap;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use chrono::{DateTime, TimeDelta, Utc};
+use icegate_common::{WAL_SIGNALS, WalSignal, icegate_table_ident};
+use jobmanager::{JobCode, JobRun, TaskCode, TaskRun, Uuid};
+use maud::{Markup, html};
+
+use super::{
+    ID_MAX_CHARS, build_job_url, build_page, build_run_url, build_task_anchor, find_section, format_run_number,
+    render_condition_badge, render_id, render_last_error, render_trace_link,
+};
+use crate::catalog::web::{build_table_url, render_snapshot_link};
+use crate::jobs::{RunDetail, TaskWork, describe_task_work, measure_execution};
+use crate::queue::read::WAL_LINK_CHECK_TIMEOUT;
+use crate::queue::web::{build_segment_url, build_topic_url};
+use crate::server::AppState;
+use crate::shift::ShiftHistory;
+use crate::web::format::{
+    ABSENT_VALUE, OptionalValue, format_count, format_duration, format_offset, format_timestamp, render_file_name,
+    render_long_value, render_raw_badge, render_time_and_age, truncate_middle,
+};
+use crate::web::panel::{
+    Ancestor, FIELD_LIST_CLASS, PanelSpec, SECTION_HEADING_CLASS, render_empty_with_link, render_panel,
+};
+use crate::web::shell::{Area, respond, respond_error};
+
+/// The fragment id of the run page's task table, where every task row sits.
+const TASKS_ANCHOR: &str = "tasks";
+
+/// Answer `GET /jobs/{service}/{job}/runs/{iteration}`: the run's own fields, then its tasks,
+/// from one listing of the job and one read of the run.
+///
+/// A run the store no longer keeps answers 404 with a link to the newest run, since a stale link
+/// is no failure; a run newer than the newest, or a service or job that is not known, answers 404
+/// as a failure, and a store that cannot be read 502.
+pub async fn show_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((service, job, iteration)): Path<(String, String, u64)>,
+) -> Response {
+    // One clock reading per request: every verdict, duration and the "read at" stamp agree.
+    let now = Utc::now();
+    let code = JobCode::new(job);
+    let job_url = build_job_url(&service, &code);
+    let mut spec = PanelSpec {
+        title: format!("Run {} of {code}", format_run_number(iteration)),
+        read_at: now,
+        refresh_url: Some(build_run_url(&service, &code, iteration)),
+        ancestors: vec![
+            Area::Jobs.to_ancestor(),
+            Ancestor {
+                label: code.to_string(),
+                href: job_url.clone(),
+            },
+        ],
+    };
+    let page = build_page(&state, spec.title.clone());
+    let run_read = async {
+        let section = find_section(&state)?;
+        let detail = section.reader.read_run(&service, &code, iteration, &state.shutdown).await?;
+        Ok((section, detail))
+    };
+    let (section, run) = match run_read.await {
+        Ok((section, RunDetail::Kept(run))) => (section, run),
+        Ok((_, RunDetail::NoLongerKept { newest_iter })) => {
+            // Cleanup does not bring a run back, so there is nothing for a Refresh to read.
+            spec.refresh_url = None;
+            let body = render_empty_with_link(
+                &format!(
+                    "Run {} is no longer kept: the job's cleanup removed it.",
+                    format_run_number(iteration)
+                ),
+                &build_run_url(&service, &code, newest_iter),
+                &format!("Open the newest run, {}", format_run_number(newest_iter)),
+            );
+            return respond(&headers, StatusCode::NOT_FOUND, &page, render_panel(&spec, body));
+        }
+        Err(error) => return respond_error(&headers, &page, &spec, &error),
+    };
+
+    let tasks = order_by_first_start(&run);
+    let works: Vec<TaskWork> = tasks
+        .iter()
+        .map(|task| describe_task_work(task.code(), task.input(), task.output()))
+        .collect();
+    let links = read_work_links(&state, &code, &works).await;
+    let body = html! {
+        (render_run_fields(&service, &code, &job_url, &run, now))
+        h2 id=(TASKS_ANCHOR) class=(SECTION_HEADING_CLASS) { "Tasks" }
+        (render_tasks(&run, &tasks, &works, &links, section.trace_link_template.as_deref(), now))
+        h2 class=(SECTION_HEADING_CLASS) { "Payloads" }
+        (render_payloads(&tasks))
+    };
+    respond(&headers, StatusCode::OK, &page, render_panel(&spec, body))
+}
+
+/// When `task` first started, `None` before its first start.
+///
+/// A task's maximum lifetime runs from its first start, and later starts leave its end where the
+/// first put it, so the first start is that end less the lifetime: the stored state keeps no
+/// other record of it, and the current start moves with every retry and takeover.
+fn find_first_start(task: &TaskRun) -> Option<DateTime<Utc>> {
+    task.lifetime_deadline_at()
+        .map(|lifetime_deadline_at| lifetime_deadline_at - task.max_lifetime())
+}
+
+/// `run`'s tasks in the order they first started, tasks never started last.
+///
+/// The stored state records no order of its tasks, nor which task created which, but a task
+/// starts before the work it creates and a dependent after what it waits for, so a plan comes
+/// before its shifts and the shifts before their commit.
+fn order_by_first_start(run: &JobRun) -> Vec<&TaskRun> {
+    let mut tasks: Vec<&TaskRun> = run.tasks().iter().collect();
+    // `sort_by_key` is stable: tasks first started at one instant, and tasks never started, keep
+    // the order the run holds them in. `false` sorts before `true`, so started tasks come first.
+    tasks.sort_by_key(|task| {
+        let first_start = find_first_start(task);
+        (first_start.is_none(), first_start)
+    });
+    tasks
+}
+
+/// What the work of a run's tasks links to, read beside the run.
+#[derive(Debug, Default)]
+struct WorkLinks {
+    /// The WAL signal the job shifts; `None` for a job that is no signal's shift job.
+    signal: Option<WalSignal>,
+    /// The offsets at or above the lowest one the work names that the WAL still holds, ascending.
+    held_offsets: Vec<u64>,
+    /// The shift commits the signal's table holds; `None` when no task committed, or the table
+    /// could not be read in time.
+    history: Option<ShiftHistory>,
+}
+
+impl WorkLinks {
+    /// The topic `offset` links to a segment of, when the WAL still holds that segment.
+    fn find_held_topic(&self, offset: u64) -> Option<&'static str> {
+        self.signal
+            .filter(|_| self.held_offsets.binary_search(&offset).is_ok())
+            .map(|signal| signal.topic)
+    }
+
+    /// The URL of the signal's table and the snapshot that recorded `offset` as the last of a
+    /// shift commit, when the table still holds that snapshot.
+    fn find_commit_snapshot(&self, offset: u64) -> Option<(String, i64)> {
+        let signal = self.signal?;
+        let commit = self.history.as_ref()?.find_commit_recording(offset)?;
+        Some((build_table_url(&icegate_table_ident(signal.table)), commit.snapshot_id))
+    }
+}
+
+/// The WAL offsets `work` names: the segments a shift read, or the offset a commit recorded.
+fn list_work_offsets(work: &TaskWork) -> &[u64] {
+    match work {
+        TaskWork::ShiftSegments { offsets, .. } => offsets,
+        TaskWork::Commit { last_offset } => std::slice::from_ref(last_offset),
+        TaskWork::CompactFiles { .. } | TaskWork::CompactManifest { .. } | TaskWork::Nothing | TaskWork::Raw(_) => &[],
+    }
+}
+
+/// Read what `works` link to when job `code` is a WAL signal's shift job: which of the offsets
+/// they name the WAL still holds, and, when a task committed, the shift commits of the signal's
+/// table.
+///
+/// One listing of the signal's topic from the lowest offset named, and one load of the table,
+/// concurrently. Each only decides what is linked, so each is bounded by
+/// [`WAL_LINK_CHECK_TIMEOUT`]: one that fails or runs out leaves the offsets or the commit
+/// unlinked rather than failing or holding the page.
+async fn read_work_links(state: &AppState, code: &JobCode, works: &[TaskWork]) -> WorkLinks {
+    let Some(signal) = WAL_SIGNALS.iter().find(|signal| signal.shift_job == code.as_str()).copied() else {
+        return WorkLinks::default();
+    };
+    let lowest_offset = works.iter().flat_map(list_work_offsets).min().copied();
+    let has_commit = works.iter().any(|work| matches!(work, TaskWork::Commit { .. }));
+    let listing = async {
+        let Some(lowest_offset) = lowest_offset else {
+            return Vec::new();
+        };
+        let listing = state.wal.list_segments_from(signal.topic, lowest_offset, &state.shutdown);
+        tokio::time::timeout(WAL_LINK_CHECK_TIMEOUT, listing)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    };
+    let history = async {
+        if !has_commit {
+            return None;
+        }
+        tokio::time::timeout(WAL_LINK_CHECK_TIMEOUT, state.pipeline.read_shift_record(signal))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|record| record.history)
+    };
+    let (segments, history) = futures::join!(listing, history);
+    WorkLinks {
+        signal: Some(signal),
+        held_offsets: segments.iter().map(|segment| segment.id.offset).collect(),
+        history,
+    }
+}
+
+/// Renders the run's own fields: where it belongs, its status, when it started, began running and
+/// ended, and the worker whose write the page shows.
+fn render_run_fields(service: &str, code: &JobCode, job_url: &str, run: &JobRun, now: DateTime<Utc>) -> Markup {
+    html! {
+        dl class=(FIELD_LIST_CLASS) {
+            dt { "Service" }
+            dd { (service) }
+            dt { "Job" }
+            dd { a class="font-mono" href=(job_url) { (code) } }
+            dt { "Status" }
+            dd { (run.status()) }
+            dt { "Started" }
+            dd { (render_time_and_age(run.started_at(), now)) }
+            dt { "Began running" }
+            dd { (OptionalValue(run.running_at().map(format_timestamp))) }
+            dt { "Completed" }
+            dd { (OptionalValue(run.completed_at().map(format_timestamp))) }
+            dt { "Written by" }
+            dd { (render_id(run.updated_by(), "worker id")) }
+            dt { "Tasks" }
+            dd { (format_count(run.tasks().len() as u64)) }
+        }
+    }
+}
+
+/// Renders `tasks` of `run` in the order given, with `works`, what each worked on, in the same
+/// order.
+///
+/// What a reader comes for leads, the condition, last error, work and trace; the times and the
+/// lease holder follow, so on a narrow screen what scrolls out of view is what is read least. The
+/// task column stays put while the rest scrolls. Each row's id is the anchor other jobs screens
+/// link the task by.
+fn render_tasks(
+    run: &JobRun,
+    tasks: &[&TaskRun],
+    works: &[TaskWork],
+    links: &WorkLinks,
+    trace_link_template: Option<&str>,
+    now: DateTime<Utc>,
+) -> Markup {
+    let codes: HashMap<Uuid, &TaskCode> = run.tasks().iter().map(|task| (task.id(), task.code())).collect();
+    html! {
+        div class="table-container" data-pin-first-column {
+            table class="table" {
+                thead {
+                    tr {
+                        th { "Task" }
+                        th { "Condition" }
+                        th { "Attempt" }
+                        th { "Last error" }
+                        th { "Worked on" }
+                        th { "Trace" }
+                        th { "Duration" }
+                        th { "Started" }
+                        th { "Completed" }
+                        th { "Deadline" }
+                        th { "Lifetime deadline" }
+                        th { "Lease holder" }
+                        th { "Depends on" }
+                    }
+                }
+                tbody {
+                    @for (task, work) in tasks.iter().zip(works) {
+                        tr id=(build_task_anchor(task.id())) {
+                            td class="align-top" {
+                                span class="font-mono" { (task.code()) }
+                                div class="text-xs text-muted-foreground" { (render_id(task.id(), "task id")) }
+                            }
+                            td class="align-top" { (render_condition_badge(task.condition(now))) }
+                            td class="align-top" { (task.attempt()) "/" (task.max_attempts()) }
+                            td class="align-top" { (render_last_error(task)) }
+                            // Offsets and file names wrap rather than widen the table.
+                            td class="align-top whitespace-normal" { (render_work(work, links)) }
+                            td class="align-top" { (render_trace_link(trace_link_template, task)) }
+                            td class="align-top" { (OptionalValue(measure_execution(task, now).map(format_execution))) }
+                            td class="align-top" { (OptionalValue(task.started_at().map(format_timestamp))) }
+                            td class="align-top" { (OptionalValue(task.completed_at().map(format_timestamp))) }
+                            td class="align-top" { (OptionalValue(task.deadline_at().map(format_timestamp))) }
+                            td class="align-top" { (OptionalValue(task.lifetime_deadline_at().map(format_timestamp))) }
+                            td class="align-top" {
+                                (OptionalValue(task.processing_by().map(|worker_id| render_id(worker_id, "worker id"))))
+                            }
+                            td class="align-top whitespace-normal" { (render_dependencies(task, &codes)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Formats how long an execution took: in milliseconds under a second, where many tasks end,
+/// otherwise as [`format_duration`] does.
+fn format_execution(elapsed: TimeDelta) -> String {
+    if elapsed < TimeDelta::seconds(1) {
+        format!("{} ms", elapsed.num_milliseconds().max(0))
+    } else {
+        format_duration(elapsed)
+    }
+}
+
+/// Renders the tasks `task` waits for, each by its code from `codes`, linking to its row; a
+/// dash when it waits for none.
+fn render_dependencies(task: &TaskRun, codes: &HashMap<Uuid, &TaskCode>) -> Markup {
+    html! {
+        @if task.depends_on().is_empty() {
+            (ABSENT_VALUE)
+        } @else {
+            @for (position, dependency_id) in task.depends_on().iter().enumerate() {
+                @if position > 0 { ", " }
+                @if let Some(code) = codes.get(dependency_id) {
+                    a class="font-mono" href={ "#" (build_task_anchor(*dependency_id)) } { (code) }
+                } @else {
+                    // A dependency the run does not hold has no row to link to.
+                    (render_id(*dependency_id, "task id"))
+                }
+            }
+        }
+    }
+}
+
+/// Renders a WAL offset `work` names, linking to its segment while the WAL holds it.
+fn render_offset(offset: u64, links: &WorkLinks) -> Markup {
+    html! {
+        @if let Some(topic) = links.find_held_topic(offset) {
+            a class="font-mono" href=(build_segment_url(topic, offset)) { (format_offset(offset)) }
+        } @else {
+            span class="font-mono" { (format_offset(offset)) }
+        }
+    }
+}
+
+/// Renders a link to the page of `table`, a table of the `icegate` namespace that a compaction
+/// payload names.
+fn render_table_link(table: &str) -> Markup {
+    html! { a class="font-mono" href=(build_table_url(&icegate_table_ident(table))) { (table) } }
+}
+
+/// Renders the files of `paths` by name, each with its whole path on hover and a copy button.
+fn render_file_names(paths: &[String]) -> Markup {
+    html! {
+        @for (position, path) in paths.iter().enumerate() {
+            @if position > 0 { ", " }
+            (render_file_name(path, "file path"))
+        }
+    }
+}
+
+/// Renders what a task worked on, as [`describe_task_work`] decoded it.
+///
+/// A payload that did not decode is shown shortened to the console's long-text length with a
+/// button that copies it whole, and marked `raw`, so it is never read as a decoded value.
+fn render_work(work: &TaskWork, links: &WorkLinks) -> Markup {
+    html! {
+        @match work {
+            TaskWork::ShiftSegments { offsets, files } => {
+                div {
+                    "segments "
+                    @for (position, offset) in offsets.iter().enumerate() {
+                        @if position > 0 { ", " }
+                        (render_offset(*offset, links))
+                    }
+                    @if let Some(signal) = links.signal {
+                        " of " a href=(build_topic_url(signal.topic)) { (signal.topic) }
+                    }
+                }
+                @if !files.is_empty() {
+                    div { "wrote " (render_file_names(files)) }
+                }
+            }
+            TaskWork::Commit { last_offset } => {
+                "up to " (render_offset(*last_offset, links))
+                @if let Some((table_url, snapshot_id)) = links.find_commit_snapshot(*last_offset) {
+                    ", recorded by snapshot " (render_snapshot_link(&table_url, snapshot_id))
+                }
+            }
+            TaskWork::CompactFiles { table, partition_key, files } => {
+                div { "table " (render_table_link(table)) }
+                div { "partition " (render_long_value(partition_key)) }
+                div { (format_count(files.len() as u64)) " files: " (render_file_names(files)) }
+            }
+            TaskWork::CompactManifest { table } => {
+                "manifests of table " (render_table_link(table))
+            }
+            TaskWork::Nothing => {
+                span class="text-muted-foreground" { "nothing" }
+            }
+            TaskWork::Raw(text) => {
+                (render_long_value(text)) (render_raw_badge())
+            }
+        }
+    }
+}
+
+/// Renders each task's input and output, in the order given, as a Basecoat accordion of native
+/// `<details>` elements, so opening one needs no request.
+fn render_payloads(tasks: &[&TaskRun]) -> Markup {
+    html! {
+        // `data-multiple`: payloads open independently, to compare them side by side.
+        section class="accordion" data-multiple {
+            @for task in tasks {
+                details {
+                    summary {
+                        span {
+                            span class="font-mono" { (task.code()) } " "
+                            span class="text-muted-foreground" { (truncate_middle(&task.id().to_string(), ID_MAX_CHARS)) }
+                        }
+                        // The accordion turns its summary's last `svg` when the item opens.
+                        svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                            stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" {
+                            path d="m6 9 6 6 6-6" {}
+                        }
+                    }
+                    // One wrapper: the accordion clips every child of an item.
+                    div {
+                        h3 class="text-sm font-medium" { "Input" }
+                        (render_payload(task.input()))
+                        h3 class="mt-2 text-sm font-medium" { "Output" }
+                        (render_payload(task.output()))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders one payload: JSON indented for reading, other bytes as text marked `raw`, since the
+/// console cannot tell what they hold.
+fn render_payload(payload: &[u8]) -> Markup {
+    if payload.is_empty() {
+        return html! { p class="text-sm text-muted-foreground" { "empty" } };
+    }
+    let indented_json =
+        serde_json::from_slice::<serde_json::Value>(payload).and_then(|value| serde_json::to_string_pretty(&value));
+    html! {
+        @match indented_json {
+            Ok(json) => {
+                pre class="text-xs whitespace-pre-wrap wrap-anywhere" { (json) }
+            }
+            Err(_) => {
+                pre class="text-xs whitespace-pre-wrap wrap-anywhere" { (String::from_utf8_lossy(payload)) }
+                (render_raw_badge())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_work_is_shortened_copyable_and_marked_raw() {
+        // A payload far past what a cell shows: the cell keeps its head and tail, the copy button
+        // the whole of it.
+        let payload = format!("{{{}}}", "x".repeat(10_000));
+
+        let rendered = render_work(&TaskWork::Raw(payload.clone()), &WorkLinks::default()).into_string();
+
+        let shown = format!("{{{}…{}}}", "x".repeat(23), "x".repeat(22));
+        assert!(rendered.contains(&format!(">{shown}</span>")), "{rendered}");
+        assert!(rendered.contains(&format!(r#"data-copy="{payload}""#)), "{rendered}");
+        assert!(
+            rendered.ends_with(r#" <span class="badge" data-variant="outline">raw</span>"#),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn compaction_work_links_its_table_and_names_its_files() {
+        let path = "s3://warehouse/logs/data/00000-0-input.parquet";
+        let files = TaskWork::CompactFiles {
+            table: "logs".to_string(),
+            partition_key: "acme|2026-12-01".to_string(),
+            files: vec![path.to_string()],
+        };
+        let manifest = TaskWork::CompactManifest {
+            table: "spans".to_string(),
+        };
+
+        let files = render_work(&files, &WorkLinks::default()).into_string();
+        let manifest = render_work(&manifest, &WorkLinks::default()).into_string();
+        let nothing = render_work(&TaskWork::Nothing, &WorkLinks::default()).into_string();
+
+        assert!(files.contains(r#"href="/catalog/icegate/logs""#), "{files}");
+        assert!(files.contains("acme|2026-12-01"), "{files}");
+        assert!(
+            files.contains(&format!(r#"title="{path}">00000-0-input.parquet</span>"#)),
+            "{files}"
+        );
+        assert!(files.contains(&format!(r#"data-copy="{path}""#)), "{files}");
+        assert!(manifest.contains(r#"href="/catalog/icegate/spans""#), "{manifest}");
+        assert!(nothing.contains(">nothing</span>"), "{nothing}");
+    }
+
+    #[test]
+    fn offsets_of_a_job_that_shifts_no_topic_are_not_linked() {
+        let work = TaskWork::ShiftSegments {
+            offsets: vec![7],
+            files: Vec::new(),
+        };
+
+        let rendered = render_work(&work, &WorkLinks::default()).into_string();
+
+        assert!(rendered.contains(r#"<span class="font-mono">#7</span>"#), "{rendered}");
+        assert!(!rendered.contains("href"), "{rendered}");
+    }
+}
