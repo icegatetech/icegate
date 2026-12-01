@@ -9,7 +9,7 @@ use axum::response::Response;
 use chrono::Utc;
 use iceberg::spec::{
     DataContentType, Datum, FieldSummary, Manifest, ManifestContentType, ManifestEntryRef, ManifestFile,
-    ManifestStatus, PartitionSpec, SnapshotRef, Struct, StructType, TableMetadata, Type,
+    ManifestStatus, PartitionSpec, Schema, SnapshotRef, Struct, StructType, TableMetadata, Type,
 };
 use iceberg::table::Table;
 use iceberg::{ErrorKind, TableIdent};
@@ -726,6 +726,21 @@ fn render_partition(partition: &Struct, spec: &PartitionSpec, partition_type: &S
     }
 }
 
+/// Renders one data file's partition tuple under the `spec` its manifest was written with, or
+/// says the file is unpartitioned when that spec partitions nothing.
+///
+/// # Errors
+///
+/// The spec's error when it does not resolve against `schema`, the table schema the manifest
+/// was written with: without a type per field the tuple cannot be described.
+fn render_file_partition(partition: &Struct, spec: &PartitionSpec, schema: &Schema) -> Result<Markup, iceberg::Error> {
+    if spec.is_unpartitioned() {
+        return Ok(html! { "unpartitioned" });
+    }
+    let partition_type = spec.partition_type(schema)?;
+    Ok(render_partition(partition, spec, &partition_type))
+}
+
 /// What every entry row of one manifest shares.
 struct EntryRowContext<'a> {
     /// The table's metadata, which says whether an entry's snapshot can still be linked.
@@ -1047,8 +1062,9 @@ pub async fn show_data_file(
             .catalog
             .load_data_file(&table, snapshot_id, manifest_index, entry_index)
             .await?;
+        let iceberg_view = render_iceberg_view(&detail, table.metadata(), &table_url)?;
         Ok::<_, ConsoleError>(html! {
-            (render_iceberg_view(&detail, table.metadata(), &table_url))
+            (iceberg_view)
             h2 class=(SECTION_HEADING_CLASS) { "Parquet footer" }
             @match &detail.footer {
                 Ok(Some(footer)) => (render_footer(footer)),
@@ -1071,8 +1087,18 @@ pub async fn show_data_file(
 /// The snapshot the entry names (the one that added the file, or deleted it for a deleted
 /// entry), its partition spec and its sort order link to their pages while the table's
 /// `metadata` still holds them.
-fn render_iceberg_view(detail: &DataFileDetail, metadata: &TableMetadata, table_url: &str) -> Markup {
+///
+/// # Errors
+///
+/// The error of [`render_file_partition`] when the file's partition spec does not resolve
+/// against the schema its manifest was written with.
+fn render_iceberg_view(
+    detail: &DataFileDetail,
+    metadata: &TableMetadata,
+    table_url: &str,
+) -> Result<Markup, iceberg::Error> {
     let file = detail.entry.data_file();
+    let partition = render_file_partition(file.partition(), &detail.partition_spec, &detail.schema)?;
     let column_ids: BTreeSet<i32> = file
         .column_sizes()
         .keys()
@@ -1085,7 +1111,7 @@ fn render_iceberg_view(detail: &DataFileDetail, metadata: &TableMetadata, table_
         .collect();
     let describe_bound =
         |bound: Option<&Datum>| OptionalValue(bound.map(|datum| render_long_value(&datum.to_human_string())));
-    html! {
+    Ok(html! {
         h2 class=(SECTION_HEADING_CLASS) { "Iceberg's view" }
         dl class=(FIELD_LIST_CLASS) {
             dt { "Path" }
@@ -1100,6 +1126,8 @@ fn render_iceberg_view(detail: &DataFileDetail, metadata: &TableMetadata, table_
             }
             dt { "Partition spec" }
             dd { (render_spec_reference(metadata, table_url, detail.partition_spec.spec_id())) }
+            dt { "Partition" }
+            dd class="font-mono" { (partition) }
             dt { "Format" }
             dd { (detail.entry.file_format().to_string()) }
             dt { "Records" }
@@ -1148,12 +1176,12 @@ fn render_iceberg_view(detail: &DataFileDetail, metadata: &TableMetadata, table_
                 }
             }
         }
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use iceberg::spec::{Literal, NestedField, PrimitiveType, Schema, Transform};
+    use iceberg::spec::{Literal, NestedField, PrimitiveType, Transform};
 
     use super::*;
 
@@ -1332,5 +1360,68 @@ mod tests {
         assert!(rendered.contains(r#"data-variant="destructive""#), "{rendered}");
         assert!(rendered.contains("invalid partition"), "{rendered}");
         assert!(!rendered.contains("tenant_id=tenant-a"), "{rendered}");
+    }
+
+    /// A schema holding only `tenant_id`, field id 1.
+    fn build_tenant_schema() -> Schema {
+        Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "tenant_id", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .expect("schema builds")
+    }
+
+    #[test]
+    fn data_file_partition_renders_its_tuple_under_its_spec() {
+        let schema = build_tenant_schema();
+        let spec = PartitionSpec::builder(schema.clone())
+            .with_spec_id(0)
+            .add_partition_field("tenant_id", "tenant_id", Transform::Identity)
+            .expect("field adds")
+            .build()
+            .expect("spec builds");
+        let partition = Struct::from_iter([Some(Literal::string("tenant-a"))]);
+
+        let rendered = render_file_partition(&partition, &spec, &schema)
+            .expect("the spec resolves against its schema")
+            .into_string();
+
+        assert!(rendered.contains("tenant_id=tenant-a"), "{rendered}");
+    }
+
+    #[test]
+    fn data_file_of_an_unpartitioned_spec_says_so() {
+        let schema = build_tenant_schema();
+        let spec = PartitionSpec::builder(schema.clone())
+            .with_spec_id(0)
+            .build()
+            .expect("spec builds");
+
+        let rendered = render_file_partition(&Struct::empty(), &spec, &schema)
+            .expect("an unpartitioned spec needs no partition type")
+            .into_string();
+
+        assert_eq!(rendered, "unpartitioned");
+    }
+
+    #[test]
+    fn data_file_partition_whose_spec_does_not_resolve_is_an_error() {
+        let spec = PartitionSpec::builder(build_tenant_schema())
+            .with_spec_id(0)
+            .add_partition_field("tenant_id", "tenant_id", Transform::Identity)
+            .expect("field adds")
+            .build()
+            .expect("spec builds");
+        // The manifest's schema lacks the spec's source field: no type describes its value.
+        let schema_without_source = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(2, "service_name", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .expect("schema builds");
+        let partition = Struct::from_iter([Some(Literal::string("tenant-a"))]);
+
+        assert!(render_file_partition(&partition, &spec, &schema_without_source).is_err());
     }
 }

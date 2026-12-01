@@ -1512,6 +1512,13 @@ async fn drill_down_reaches_the_footer() {
             entry.contains(&format!("<dt>Partition spec</dt><dd>{spec_link}")),
             "{entry}"
         );
+        // The file's own partition tuple, named by the logs spec's fields.
+        let (partition, _) = entry
+            .split_once("<dt>Partition</dt>")
+            .and_then(|(_, rest)| rest.split_once("<dt>"))
+            .unwrap_or_else(|| panic!("a Partition field in {entry}"));
+        assert!(partition.contains("tenant_id=tenant-"), "{partition}");
+        assert!(partition.contains("timestamp_day="), "{partition}");
         // The breadcrumb walks back up the drill-down, outermost first.
         let breadcrumb = [
             r#"<a href="/catalog">Catalog</a>"#.to_string(),
