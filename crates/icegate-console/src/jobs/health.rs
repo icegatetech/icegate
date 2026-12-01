@@ -22,7 +22,8 @@ pub enum JobHealth {
     Stuck,
     /// A fault: the newest run failed.
     Failed,
-    /// Waiting: the job wrote no run for longer than [`QUIET_AFTER_GAPS`] of its own median gaps.
+    /// Waiting: the job wrote no run for longer than [`QUIET_AFTER_GAPS`] of its own median gaps,
+    /// and no task of its newest run holds a live lease.
     Quiet {
         /// When the newest run was written: nothing was heard of the job since.
         since: DateTime<Utc>,
@@ -75,9 +76,11 @@ impl TaskTrouble {
 ///    the run's own status says which it came to.
 /// 3. [`JobHealth::Retrying`]: a task is to be started again.
 /// 4. [`JobHealth::Quiet`]: the newest run is older than [`QUIET_AFTER_GAPS`] times the job's
-///    cadence ([`measure_cadence`]). A job whose cadence cannot be measured - fewer than two runs
+///    cadence ([`measure_cadence`]), and no task holds a live lease
+///    ([`TaskCondition::Running`]): a task at work is the job running, not silent, however long
+///    since the run was written. A job whose cadence cannot be measured - fewer than two runs
 ///    written, or no positive median gap between them - is never quiet.
-/// 5. [`JobHealth::Ok`] otherwise.
+/// 5. [`JobHealth::Ok`] otherwise: a run that completed, or one running with live leases.
 pub fn judge_health(
     status: &JobStatus,
     conditions: &[TaskCondition],
@@ -95,7 +98,9 @@ pub fn judge_health(
         JobHealth::Failed
     } else if has_trouble(TaskTrouble::Retrying) {
         JobHealth::Retrying
-    } else if let Some(since) = find_quiet_since(written, now) {
+    } else if !conditions.contains(&TaskCondition::Running)
+        && let Some(since) = find_quiet_since(written, now)
+    {
         JobHealth::Quiet { since }
     } else {
         JobHealth::Ok
@@ -295,6 +300,16 @@ mod tests {
         );
         assert_eq!(judge(&runs_every_30_s(150)), JobHealth::Ok);
         assert_eq!(judge(&runs_every_30_s(149)), JobHealth::Ok);
+    }
+
+    #[test]
+    fn running_run_is_never_quiet() {
+        // A task holding a live lease is the job at work, however long since its newest write.
+        let conditions = [TaskCondition::Completed, TaskCondition::Running];
+
+        let health = judge_health(&JobStatus::Running, &conditions, &runs_every_30_s(600), now());
+
+        assert_eq!(health, JobHealth::Ok);
     }
 
     #[test]
