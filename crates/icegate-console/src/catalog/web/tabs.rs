@@ -136,11 +136,17 @@ pub(super) fn render_tab(table: &Table, tab: Tab, context: &TabContext<'_>) -> R
         }
         Tab::Snapshots => {
             let mut snapshots: Vec<_> = metadata.snapshots().collect();
-            snapshots.sort_by_key(|snapshot| std::cmp::Reverse(snapshot.sequence_number()));
+            sort_snapshots_newest_first(&mut snapshots);
             render_snapshots(&snapshots, metadata, context)
         }
         Tab::MetadataLog => render_metadata_log(metadata.metadata_log(), table_url),
     })
+}
+
+/// Orders `snapshots` newest first: by sequence number, then by commit time, which alone orders
+/// a v1 table's snapshots, all numbered alike.
+fn sort_snapshots_newest_first(snapshots: &mut [&SnapshotRef]) {
+    snapshots.sort_by_key(|snapshot| std::cmp::Reverse((snapshot.sequence_number(), snapshot.timestamp_ms())));
 }
 
 /// Orders a table's schemas, partition specs or sort orders for their tab: the one in use, whose
@@ -516,6 +522,32 @@ mod tests {
         let rendered = render_summary_change(&summary, "added", "deleted").into_string();
 
         assert_eq!(rendered, "1,200 / —");
+    }
+
+    #[test]
+    fn snapshots_of_one_sequence_number_list_the_latest_committed_first() {
+        // A v1 table numbers every snapshot 0, so only the commit time orders them.
+        let build = |snapshot_id: i64, sequence_number: i64, timestamp_ms: i64| {
+            std::sync::Arc::new(
+                iceberg::spec::Snapshot::builder()
+                    .with_snapshot_id(snapshot_id)
+                    .with_sequence_number(sequence_number)
+                    .with_timestamp_ms(timestamp_ms)
+                    .with_manifest_list(format!("s3://warehouse/snap-{snapshot_id}.avro"))
+                    .with_summary(iceberg::spec::Summary {
+                        operation: iceberg::spec::Operation::Append,
+                        additional_properties: HashMap::new(),
+                    })
+                    .build(),
+            )
+        };
+        let (older, newer, newest) = (build(1, 0, 1_000), build(2, 0, 2_000), build(3, 1, 500));
+        let mut snapshots = vec![&older, &newer, &newest];
+
+        sort_snapshots_newest_first(&mut snapshots);
+
+        let listed_ids: Vec<i64> = snapshots.iter().map(|snapshot| snapshot.snapshot_id()).collect();
+        assert_eq!(listed_ids, [3, 2, 1]);
     }
 
     #[test]
