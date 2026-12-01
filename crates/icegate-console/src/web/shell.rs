@@ -211,8 +211,8 @@ pub fn render_page(page: &PageSpec, panel: Markup) -> Markup {
 /// Builds the response for a screen: the panel alone for an htmx request, the full page
 /// otherwise.
 ///
-/// htmx never asks to restore history here: [`HTMX_CONFIG`] reloads the page instead, so every
-/// htmx request is for a panel. `Vary` names the header so a shared cache never serves a
+/// htmx never asks to restore history here: the page's htmx config (`HTMX_CONFIG`) reloads the
+/// page instead, so every htmx request is for a panel. `Vary` names the header so a shared cache never serves a
 /// fragment to a browser navigation, or the reverse.
 #[must_use]
 pub fn respond(headers: &HeaderMap, status: StatusCode, page: &PageSpec, panel: Markup) -> Response {
