@@ -80,7 +80,7 @@ fn collect_selectors(css: &str) -> Vec<String> {
 
 /// Whether `character` can continue a CSS identifier (CSS Syntax, "ident code point"; escapes
 /// are not read).
-fn is_name_char(character: char) -> bool {
+const fn is_name_char(character: char) -> bool {
     character.is_ascii_alphanumeric() || character == '-' || character == '_' || !character.is_ascii()
 }
 
