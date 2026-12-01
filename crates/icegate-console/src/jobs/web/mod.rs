@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use icegate_common::job_baggage::TRACE_ID_KEY;
 use jobmanager::{IterationListing, JobCode, JobRun, SkipCause, TaskCondition, TaskRun, Uuid};
 use maud::{Markup, html};
 
@@ -240,12 +241,15 @@ fn render_last_error(task: &TaskRun) -> Markup {
 }
 
 /// Renders the link to the trace of `task`'s latest execution: `template` filled with the trace
-/// id the execution recorded. A dash without a template, without a recorded id, or with an id
-/// that is not a trace id; the payload's own trace context is never linked.
+/// id its baggage holds under [`TRACE_ID_KEY`]. A dash without a template, without a recorded id,
+/// or with an id that is not a trace id; the payload's own trace context is never linked.
 fn render_trace_link(template: Option<&str>, task: &TaskRun) -> Markup {
-    let link = template
-        .zip(task.execution_trace_id())
-        .and_then(|(template, trace_id)| build_trace_link(template, trace_id));
+    // The baggage is assembled on every call, so it is read only when there is a link to fill.
+    let link = template.and_then(|template| {
+        task.baggage()
+            .get(TRACE_ID_KEY)
+            .and_then(|trace_id| build_trace_link(template, trace_id))
+    });
     html! {
         @if let Some(link) = link {
             a href=(link) { "trace" }

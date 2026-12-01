@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use iceberg::Catalog;
 use icegate_common::iceberg_write::WriteConfig;
+use icegate_common::job_baggage::TraceStartBaggage;
 use icegate_common::job_payload::{COMPACT_FILES_TASK_CODE, COMPACT_MANIFEST_TASK_CODE, COMPACT_PLAN_TASK_CODE};
 use icegate_common::merge::sort_key::SortColumnsDescriptor;
 use icegate_common::parquet_encoding::{
@@ -201,7 +202,8 @@ impl Compactor {
         let mut builder = JobsManager::builder()
             .s3(config.jobsmanager.to_s3_config(COMPACTION_CONFIG_BLOCK)?)
             .workers(config.jobsmanager.worker_count)
-            .poll_interval(Duration::from_millis(config.jobsmanager.poll_interval_ms));
+            .poll_interval(Duration::from_millis(config.jobsmanager.poll_interval_ms))
+            .start_baggage(Arc::new(TraceStartBaggage));
 
         for spec in specs {
             // One metrics instance per job, cloned into every task runner so the

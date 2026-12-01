@@ -20,6 +20,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::{TimeDelta, Utc};
 use futures::{StreamExt, TryStreamExt};
 use http_body_util::BodyExt;
+use icegate_common::job_baggage::TraceStartBaggage;
 use icegate_common::job_payload::{CommitInput, SegmentToRead, ShiftInput, ShiftOutput};
 use icegate_common::jobs_storage::JobsStorageConfig;
 use icegate_common::testing::{S3TestContainer, create_s3_bucket, create_s3_object_store};
@@ -702,8 +703,8 @@ async fn run_page_links_the_segments_the_wal_holds_and_the_commit_snapshot() {
 }
 
 /// Installs, once for the whole test binary, a `tracing-opentelemetry` layer over an SDK tracer
-/// as the global subscriber, so the pool's executions record the trace this layer gives them.
-/// The tracer exports nothing.
+/// as the global subscriber, so a pool's start hook records the trace this layer gives its
+/// executions. The tracer exports nothing.
 ///
 /// Global rather than the test thread's default: installed as the thread's default, the layer left
 /// the pool's spans unrecorded whenever other cases ran beside this one - the executor read an
@@ -748,7 +749,7 @@ async fn task_with_a_recorded_trace_links_to_it() {
         }
     });
     let pool = start_pool(&shift, 1, Arc::new(NoopMetrics), |builder| {
-        builder.job("traced", |job| {
+        builder.start_baggage(Arc::new(TraceStartBaggage)).job("traced", |job| {
             job.add_task(TaskDefinition::new("work", TASK_TIMEOUT), traced);
             job.max_iterations(1);
         })

@@ -137,9 +137,10 @@ whole, and marked `raw`, never as a guess.
 
 A task links to the trace of its latest execution when the configuration sets
 `trace_link_template`, a URL with `{trace_id}` standing for the trace id, and the task recorded
-one. The id is the one the worker recorded when it started the execution; the trace context a
-payload carries, the trace of the plan that created the task, is never linked. The Docker
-Compose config points the template at Grafana Explore on its Jaeger datasource
+one. The id is the one the service's start hook, `TraceStartBaggage` in
+`icegate_common::job_baggage`, recorded in the execution's baggage when the execution started;
+the trace context a payload carries, the trace of the plan that created the task, is never
+linked. The Docker Compose config points the template at Grafana Explore on its Jaeger datasource
 ([`config/docker/console.yaml`](../../config/docker/console.yaml)); whether the trace an id names
 was exported and is still kept is up to the tracing backend.
 

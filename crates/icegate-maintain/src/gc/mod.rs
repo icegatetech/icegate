@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use iceberg::Catalog;
+use icegate_common::job_baggage::TraceStartBaggage;
 use icegate_common::{EVENTS_TABLE, LOGS_TABLE, METRICS_TABLE, OPERATIONS_TABLE, OperatorRegistry, SPANS_TABLE};
 use jobmanager::{
     Error as JobError, JobsManager, JobsManagerHandle, OtelMetrics, TaskCode, TaskContext, TaskDefinition,
@@ -234,7 +235,8 @@ impl GcRunner {
             .poll_interval(Duration::from_millis(config.jobsmanager.poll_interval_ms))
             .metrics(Arc::new(OtelMetrics::new(&opentelemetry::global::meter(
                 "icegate-maintain",
-            ))));
+            ))))
+            .start_baggage(Arc::new(TraceStartBaggage));
 
         for spec in specs {
             let executor = Arc::new(GcExecutor {
