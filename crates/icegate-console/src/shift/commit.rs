@@ -1,6 +1,6 @@
 //! The snapshots a shift committed: the last one, and which run of WAL offsets each one moved.
 
-use iceberg::spec::{Operation, SnapshotRef, TableMetadata};
+use iceberg::spec::{FormatVersion, Operation, SnapshotRef, TableMetadata};
 use icegate_common::{WAL_OFFSET_PROPERTY, next_offset_to_shift};
 
 use crate::catalog::summary::ADDED_DATA_FILES_PROPERTY;
@@ -49,8 +49,10 @@ pub struct ShiftCommit {
 ///
 /// A shift run resumes right after the offset the previous commit recorded and commits once,
 /// recording the run's last offset, so consecutive commits bound each run exactly. A run's start
-/// is therefore known only while the commit before it is: a commit whose predecessor the table
-/// no longer holds, or recorded an offset that does not parse, has an unknown start, and no
+/// is therefore known only while the commit before it is known: for a later commit, the parent
+/// chain must reach the previous shift commit through snapshots the metadata still holds; for
+/// the first, the chain must reach the table's first snapshot. A run whose predecessor is not
+/// known that way, or recorded an offset that does not parse, has an unknown start, and no
 /// offset is attributed to it below its own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShiftHistory {
@@ -62,37 +64,35 @@ impl ShiftHistory {
     /// Read the shift commits `metadata` holds.
     #[must_use]
     pub fn from_metadata(metadata: &TableMetadata) -> Self {
-        let mut commits: Vec<&SnapshotRef> =
+        let mut snapshots: Vec<&SnapshotRef> =
             metadata.snapshots().filter(|snapshot| is_shift_commit(snapshot)).collect();
-        commits.sort_by_key(|snapshot| snapshot.sequence_number());
-        let is_first_run_complete = commits.first().is_some_and(|first| is_lineage_complete(metadata, first));
-        Self::from_commits(&commits, is_first_run_complete)
-    }
-
-    /// Bound each run of `commits`, given oldest first. `is_first_run_complete` says no snapshot
-    /// before the first commit is gone, so no earlier shift commit can have been: its run then
-    /// began at the WAL's first offset.
-    fn from_commits(commits: &[&SnapshotRef], is_first_run_complete: bool) -> Self {
-        // `Some(previous)` is the last offset the commit before recorded, `Some(None)` that there
-        // was none; `None` that it cannot be known.
-        let mut previous_last_offset: Option<Option<u64>> = is_first_run_complete.then_some(None);
-        let commits = commits
-            .iter()
-            .filter_map(|snapshot| {
-                let recorded = snapshot
-                    .summary()
-                    .additional_properties
-                    .get(WAL_OFFSET_PROPERTY)
-                    .and_then(|offset| offset.parse::<u64>().ok());
-                let first_offset = previous_last_offset.map(next_offset_to_shift);
-                previous_last_offset = recorded.map(Some);
-                recorded.map(|last_offset| ShiftCommit {
+        snapshots.sort_by_key(|snapshot| snapshot.sequence_number());
+        let mut commits = Vec::with_capacity(snapshots.len());
+        // The shift commit before the one at hand, with the offset it recorded when that parses.
+        let mut previous: Option<(&SnapshotRef, Option<u64>)> = None;
+        for snapshot in snapshots {
+            let recorded = snapshot
+                .summary()
+                .additional_properties
+                .get(WAL_OFFSET_PROPERTY)
+                .and_then(|offset| offset.parse::<u64>().ok());
+            // `Some(previous)` is the last offset the commit before recorded, `Some(None)` that
+            // there was none; `None` that it cannot be known.
+            let previous_last_offset = match previous {
+                None => is_history_from_first_snapshot(metadata, snapshot).then_some(None),
+                Some((previous_snapshot, previous_recorded)) => previous_recorded
+                    .filter(|_| is_descendant_of(metadata, snapshot, previous_snapshot))
+                    .map(Some),
+            };
+            if let Some(last_offset) = recorded {
+                commits.push(ShiftCommit {
                     snapshot_id: snapshot.snapshot_id(),
-                    first_offset,
+                    first_offset: previous_last_offset.map(next_offset_to_shift),
                     last_offset,
-                })
-            })
-            .collect();
+                });
+            }
+            previous = Some((snapshot, recorded));
+        }
         Self { commits }
     }
 
@@ -115,24 +115,54 @@ impl ShiftHistory {
     }
 }
 
-/// Whether every ancestor of `snapshot` is still in `metadata`, back to the table's first
-/// snapshot.
-fn is_lineage_complete(metadata: &TableMetadata, snapshot: &SnapshotRef) -> bool {
+/// The sequence number of a table's first snapshot from format version 2 on, which sequence
+/// numbers were introduced in: the spec's initial `last-sequence-number` plus one.
+const FIRST_SEQUENCE_NUMBER: i64 = 1;
+
+/// Whether `ancestor` is on `snapshot`'s parent chain, reached through snapshots `metadata`
+/// still holds.
+fn is_descendant_of(metadata: &TableMetadata, snapshot: &SnapshotRef, ancestor: &SnapshotRef) -> bool {
     let mut parent = snapshot.parent_snapshot_id();
     while let Some(parent_id) = parent {
+        if parent_id == ancestor.snapshot_id() {
+            return true;
+        }
         match metadata.snapshot_by_id(parent_id) {
-            Some(ancestor) => parent = ancestor.parent_snapshot_id(),
+            // From format version 2 on, sequence numbers fall along the chain, so below the
+            // ancestor's there is nothing left to find; a v1 table numbers every snapshot alike,
+            // and its chain is walked to the end.
+            Some(next) if next.sequence_number() >= ancestor.sequence_number() => {
+                parent = next.parent_snapshot_id();
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether `snapshot`'s history runs whole back to the table's first snapshot: every ancestor
+/// still in `metadata`, and the oldest of them the first the table committed.
+///
+/// A snapshot with no parent recorded is not proof of that alone: nothing in the metadata tells
+/// a table's first snapshot from one whose parent reference was dropped. Only the sequence
+/// number does, [`FIRST_SEQUENCE_NUMBER`] on the first snapshot alone, and only from format
+/// version 2 on; a v1 table's first run has no known start.
+fn is_history_from_first_snapshot(metadata: &TableMetadata, snapshot: &SnapshotRef) -> bool {
+    let mut oldest = snapshot;
+    while let Some(parent_id) = oldest.parent_snapshot_id() {
+        match metadata.snapshot_by_id(parent_id) {
+            Some(parent) => oldest = parent,
             None => return false,
         }
     }
-    true
+    metadata.format_version() >= FormatVersion::V2 && oldest.sequence_number() == FIRST_SEQUENCE_NUMBER
 }
 
 #[cfg(test)]
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
-    use iceberg::spec::{Snapshot, Summary};
+    use iceberg::spec::{PartitionSpec, Schema, Snapshot, SortOrder, Summary, TableMetadataBuilder};
 
     use super::*;
 
@@ -214,19 +244,78 @@ mod tests {
         assert!(find_last_shift_commit(&snapshots).is_none());
     }
 
-    fn shift_commit(sequence_number: i64, offset: &str) -> SnapshotRef {
-        snapshot(
+    /// The snapshot with sequence number `sequence_number`: id `sequence_number * 100`, child of
+    /// the snapshot `parent` names by sequence number, an `operation` recording `properties`.
+    fn build_snapshot(
+        sequence_number: i64,
+        parent: Option<i64>,
+        operation: Operation,
+        properties: &[(&str, &str)],
+    ) -> Snapshot {
+        Snapshot::builder()
+            .with_snapshot_id(sequence_number * 100)
+            .with_parent_snapshot_id(parent.map(|parent| parent * 100))
+            .with_sequence_number(sequence_number)
+            .with_timestamp_ms(0)
+            .with_manifest_list(format!("s3://warehouse/snap-{sequence_number}.avro"))
+            .with_summary(Summary {
+                operation,
+                additional_properties: properties
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .collect::<HashMap<_, _>>(),
+            })
+            .build()
+    }
+
+    /// A shift commit recording `offset`, as [`build_snapshot`] numbers it.
+    fn build_shift_commit(sequence_number: i64, parent: Option<i64>, offset: &str) -> Snapshot {
+        build_snapshot(
             sequence_number,
+            parent,
             Operation::Append,
             &[(WAL_OFFSET_PROPERTY, offset), (ADDED_DATA_FILES_PROPERTY, "1")],
         )
     }
 
+    /// Metadata of a `format_version` table holding `snapshots`, the ones expiry left.
+    fn build_metadata(format_version: FormatVersion, snapshots: Vec<Snapshot>) -> TableMetadata {
+        snapshots
+            .into_iter()
+            .fold(
+                TableMetadataBuilder::new(
+                    Schema::builder().build().expect("schema"),
+                    PartitionSpec::unpartition_spec(),
+                    SortOrder::unsorted_order(),
+                    "s3://warehouse/logs".to_string(),
+                    format_version,
+                    HashMap::new(),
+                )
+                .expect("builder"),
+                |builder, snapshot| builder.add_snapshot(snapshot).expect("snapshot"),
+            )
+            .build()
+            .expect("metadata")
+            .metadata
+    }
+
+    /// The first offset of each commit's run, in history order, as `(snapshot id, first offset)`.
+    fn list_run_starts(history: &ShiftHistory) -> Vec<(i64, Option<u64>)> {
+        history
+            .commits
+            .iter()
+            .map(|commit| (commit.snapshot_id, commit.first_offset))
+            .collect()
+    }
+
     #[test]
     fn complete_history_attributes_every_offset_to_its_run() {
-        let (first, second) = (shift_commit(1, "4"), shift_commit(2, "9"));
+        let metadata = build_metadata(
+            FormatVersion::V2,
+            vec![build_shift_commit(1, None, "4"), build_shift_commit(2, Some(1), "9")],
+        );
 
-        let history = ShiftHistory::from_commits(&[&first, &second], true);
+        let history = ShiftHistory::from_metadata(&metadata);
 
         let attributed: Vec<_> = (0..=10)
             .map(|offset| history.find_commit_of(offset).map(|commit| commit.snapshot_id))
@@ -247,24 +336,96 @@ mod tests {
 
     #[test]
     fn run_after_a_gone_commit_has_no_known_start() {
-        let (first, second) = (shift_commit(1, "4"), shift_commit(2, "9"));
+        // The first retained commit's parent, sequence 2, is gone, and so is whatever it shifted.
+        let metadata = build_metadata(
+            FormatVersion::V2,
+            vec![build_shift_commit(3, Some(2), "4"), build_shift_commit(4, Some(3), "9")],
+        );
 
-        let history = ShiftHistory::from_commits(&[&first, &second], false);
+        let history = ShiftHistory::from_metadata(&metadata);
 
         assert_eq!(history.find_commit_of(3), None);
-        assert_eq!(history.find_commit(100).and_then(|commit| commit.first_offset), None);
-        assert_eq!(history.find_commit_of(5).map(|commit| commit.snapshot_id), Some(200));
+        assert_eq!(list_run_starts(&history), [(300, None), (400, Some(5))]);
+        assert_eq!(history.find_commit_of(5).map(|commit| commit.snapshot_id), Some(400));
     }
 
     #[test]
     fn unparsable_offset_hides_where_the_next_run_starts() {
-        let (first, broken, third) = (shift_commit(1, "4"), shift_commit(2, "nine"), shift_commit(3, "14"));
+        let metadata = build_metadata(
+            FormatVersion::V2,
+            vec![
+                build_shift_commit(1, None, "4"),
+                build_shift_commit(2, Some(1), "nine"),
+                build_shift_commit(3, Some(2), "14"),
+            ],
+        );
 
-        let history = ShiftHistory::from_commits(&[&first, &broken, &third], true);
+        let history = ShiftHistory::from_metadata(&metadata);
 
         assert_eq!(history.find_commit(200), None);
         assert_eq!(history.find_commit_of(12), None);
         assert_eq!(history.find_commit_of(2).map(|commit| commit.snapshot_id), Some(100));
+    }
+
+    #[test]
+    fn run_start_joins_the_previous_commit_only_through_retained_snapshots() {
+        let first = || build_shift_commit(1, None, "4");
+        let between = || build_shift_commit(2, Some(1), "9");
+        let last = || build_shift_commit(3, Some(2), "14");
+        // Expiry removed the commit between: the first commit is still held, but its offset is
+        // not where the last run began.
+        let expired = build_metadata(FormatVersion::V2, vec![first(), last()]);
+        let retained = build_metadata(FormatVersion::V2, vec![first(), between(), last()]);
+
+        let gap = ShiftHistory::from_metadata(&expired);
+        let whole = ShiftHistory::from_metadata(&retained);
+
+        assert_eq!(list_run_starts(&gap), [(100, Some(0)), (300, None)]);
+        assert_eq!(gap.find_commit_of(7), None);
+        assert_eq!(
+            list_run_starts(&whole),
+            [(100, Some(0)), (200, Some(5)), (300, Some(10))]
+        );
+    }
+
+    #[test]
+    fn run_start_joins_the_previous_commit_through_other_retained_snapshots() {
+        // A compaction's `replace` between two shift commits is part of the chain, not a gap.
+        let metadata = build_metadata(
+            FormatVersion::V2,
+            vec![
+                build_shift_commit(1, None, "4"),
+                build_snapshot(2, Some(1), Operation::Replace, &[(WAL_OFFSET_PROPERTY, "4")]),
+                build_shift_commit(3, Some(2), "9"),
+            ],
+        );
+
+        let history = ShiftHistory::from_metadata(&metadata);
+
+        assert_eq!(list_run_starts(&history), [(100, Some(0)), (300, Some(5))]);
+    }
+
+    #[test]
+    fn parentless_snapshot_starts_the_history_only_as_the_table_s_first() {
+        // With no parent recorded, only a v2 table's first sequence number shows that nothing
+        // came before the snapshot.
+        let cases = [
+            (FormatVersion::V2, 1, Some(0)),
+            (FormatVersion::V2, 5, None),
+            (FormatVersion::V1, 0, None),
+        ];
+
+        for (format_version, sequence_number, expected) in cases {
+            let metadata = build_metadata(format_version, vec![build_shift_commit(sequence_number, None, "4")]);
+
+            let history = ShiftHistory::from_metadata(&metadata);
+
+            assert_eq!(
+                list_run_starts(&history),
+                [(sequence_number * 100, expected)],
+                "{format_version} at sequence {sequence_number}"
+            );
+        }
     }
 
     #[test]
