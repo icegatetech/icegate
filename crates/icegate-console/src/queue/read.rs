@@ -14,14 +14,14 @@ use tokio_util::sync::CancellationToken;
 use crate::error::ConsoleError;
 use crate::parquet_footer::{FooterView, read_footer};
 
-/// How long an optional WAL link check may take, never the page's own read.
+/// How long an optional link check may take, never the page's own read.
 ///
-/// A check is a `HEAD`, a listing or a table load that only decides whether a page links a WAL
-/// offset to its segment or to the snapshot that recorded it.
+/// A check is a `HEAD`, a WAL listing or a table load that only decides whether a page links a
+/// WAL offset to its segment, or a table or a snapshot to its page.
 ///
-/// A check that runs out counts as finding nothing, which leaves the offset unlinked, so a
+/// A check that runs out counts as finding nothing, which leaves the value unlinked, so a
 /// stalled store delays such a page by this much at most, never by the request timeout.
-pub const WAL_LINK_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+pub const LINK_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One WAL segment's object metadata and Parquet footer.
 #[derive(Debug, Clone)]

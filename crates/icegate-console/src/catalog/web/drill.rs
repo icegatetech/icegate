@@ -27,7 +27,7 @@ use crate::catalog::summary::{SummaryMetric, classify_summary_property};
 use crate::error::ConsoleError;
 use crate::parquet_footer::render_footer;
 use crate::queue::WalReader;
-use crate::queue::read::WAL_LINK_CHECK_TIMEOUT;
+use crate::queue::read::LINK_CHECK_TIMEOUT;
 use crate::queue::web::{build_segment_url, build_topic_url};
 use crate::server::AppState;
 use crate::shift::{ShiftCommit, ShiftHistory};
@@ -264,7 +264,7 @@ struct SnapshotWal {
 ///
 /// The segments a snapshot names were shifted, so WAL cleanup may have removed them; one `HEAD`
 /// for each end of the run, concurrently, says which the page can link. Both are bounded by
-/// [`WAL_LINK_CHECK_TIMEOUT`], so a stalled store cannot hold the page. A failed check, or one
+/// [`LINK_CHECK_TIMEOUT`], so a stalled store cannot hold the page. A failed check, or one
 /// that runs out, counts as not held, which only leaves the offset unlinked.
 async fn read_snapshot_wal(
     wal: &WalReader,
@@ -288,9 +288,8 @@ async fn read_snapshot_wal(
         }
     };
     let checks = futures::future::join(is_held(recorded_offset), is_held(run.and_then(|run| run.first_offset)));
-    let (is_recorded_segment_held, is_first_segment_held) = tokio::time::timeout(WAL_LINK_CHECK_TIMEOUT, checks)
-        .await
-        .unwrap_or((false, false));
+    let (is_recorded_segment_held, is_first_segment_held) =
+        tokio::time::timeout(LINK_CHECK_TIMEOUT, checks).await.unwrap_or((false, false));
     Some(SnapshotWal {
         topic,
         run,

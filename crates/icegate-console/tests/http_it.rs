@@ -17,7 +17,7 @@ use icegate_common::{
     icegate_table_ident,
 };
 use icegate_console::catalog::CatalogReader;
-use icegate_console::queue::read::WAL_LINK_CHECK_TIMEOUT;
+use icegate_console::queue::read::LINK_CHECK_TIMEOUT;
 use icegate_console::server::{REQUEST_TIMEOUT, build_router};
 use icegate_console::web::format::format_count;
 use icegate_console::web::pagination::PAGE_SIZE;
@@ -590,7 +590,7 @@ async fn navigation_that_times_out_renders_the_timeout_panel_in_its_section() {
 
 #[tokio::test(start_paused = true)]
 async fn snapshot_page_does_not_wait_on_a_stalled_wal_check() {
-    assert!(LINK_CHECK_REQUEST_TIMEOUT > WAL_LINK_CHECK_TIMEOUT);
+    assert!(LINK_CHECK_REQUEST_TIMEOUT > LINK_CHECK_TIMEOUT);
     let world = World::start_stalled(support::StalledCalls::Heads, LINK_CHECK_REQUEST_TIMEOUT).await;
     let committed = support::commit_two_tenant_logs(&world.catalog.catalog).await.expect("commit");
     for offset in [0, support::TWO_TENANT_OFFSET] {
@@ -617,7 +617,7 @@ async fn snapshot_page_does_not_wait_on_a_stalled_wal_check() {
 
 #[tokio::test(start_paused = true)]
 async fn snapshots_tab_does_not_wait_on_a_stalled_wal_listing() {
-    assert!(LINK_CHECK_REQUEST_TIMEOUT > WAL_LINK_CHECK_TIMEOUT);
+    assert!(LINK_CHECK_REQUEST_TIMEOUT > LINK_CHECK_TIMEOUT);
     let world = World::start_stalled(support::StalledCalls::Listings, LINK_CHECK_REQUEST_TIMEOUT).await;
     support::put_segment(world.store.as_ref(), LOGS_TOPIC, 2)
         .await

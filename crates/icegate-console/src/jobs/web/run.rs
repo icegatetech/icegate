@@ -1,30 +1,33 @@
 //! One run's page (`/jobs/{service}/{job}/runs/{iteration}`): the run's own fields, its tasks in
-//! the order they first started with what each worked on, and each task's payloads.
+//! the order they first started with what each worked on and the baggage it carries, and each
+//! task's payloads.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use chrono::{DateTime, TimeDelta, Utc};
-use icegate_common::{WAL_SIGNALS, WalSignal, icegate_table_ident};
+use iceberg::table::Table;
+use icegate_common::job_baggage::{
+    OffsetRange, SNAPSHOT_ID_KEY, TABLE_KEY, TRACE_ID_KEY, WAL_OFFSETS_KEY, WAL_SEGMENTS_KEY, WAL_TOPIC_KEY,
+};
+use icegate_common::{WAL_SIGNALS, icegate_table_ident};
 use jobmanager::{JobCode, JobRun, TaskCode, TaskRun, Uuid};
 use maud::{Markup, html};
 
 use super::{
-    ID_MAX_CHARS, LAST_ERROR_COLUMN, TRACE_COLUMN, build_job_url, build_page, build_run_url, build_task_anchor,
-    find_section, format_run_number, measure_read_budget, render_condition_badge, render_id, render_last_error,
-    render_trace_link,
+    ID_MAX_CHARS, LAST_ERROR_COLUMN, build_job_url, build_page, build_run_url, build_task_anchor, find_section,
+    format_run_number, measure_read_budget, render_condition_badge, render_id, render_last_error,
 };
-use crate::catalog::web::{build_table_url, render_snapshot_link};
-use crate::jobs::{RunDetail, TaskWork, describe_task_work, measure_execution};
-use crate::queue::read::WAL_LINK_CHECK_TIMEOUT;
+use crate::catalog::web::{build_table_url, render_snapshot_reference, render_unlinked_snapshot_id};
+use crate::jobs::{RunDetail, TaskWork, build_trace_link, describe_task_work, measure_execution};
+use crate::queue::read::LINK_CHECK_TIMEOUT;
 use crate::queue::web::{build_segment_url, build_topic_url};
 use crate::server::AppState;
-use crate::shift::ShiftHistory;
 use crate::web::format::{
-    OptionalValue, format_count, format_duration, format_offset, format_timestamp, render_cell_label, render_file_name,
-    render_long_value, render_raw_badge, render_time_and_age, truncate_middle,
+    ABSENT_VALUE, OptionalValue, format_count, format_duration, format_offset, format_timestamp, render_cell_label,
+    render_file_name, render_long_value, render_raw_badge, render_shortened, render_time_and_age, truncate_middle,
 };
 use crate::web::panel::{
     Ancestor, FIELD_LIST_CLASS, PanelSpec, SECTION_HEADING_CLASS, render_empty_with_link, render_panel,
@@ -45,6 +48,9 @@ const WORK_COLUMN: &str = "Worked on";
 
 /// Head of the column of each task's lease holder and times, and that cell's label on a phone.
 const EXECUTION_COLUMN: &str = "Execution";
+
+/// Head of the column of each task's baggage, and that cell's label on a phone.
+const BAGGAGE_COLUMN: &str = "Baggage";
 
 /// The class of the labelled values one task cell lists, each label beside its value: a column
 /// per value would widen the table past a laptop's panel.
@@ -105,15 +111,12 @@ pub async fn show_run(
     };
 
     let tasks = order_by_first_start(&run);
-    let works: Vec<TaskWork> = tasks
-        .iter()
-        .map(|task| describe_task_work(task.code(), task.input(), task.output()))
-        .collect();
-    let links = read_work_links(&state, &code, &works).await;
+    let rows: Vec<TaskRow<'_>> = tasks.iter().map(|task| TaskRow::from_task(task)).collect();
+    let links = read_baggage_links(&state, &rows).await;
     let body = html! {
         (render_run_fields(&service, &code, &job_url, &run, now))
         h2 id=(TASKS_ANCHOR) class=(SECTION_HEADING_CLASS) { "Tasks" }
-        (render_tasks(&run, &tasks, &works, &links, section.trace_link_template.as_deref(), now))
+        (render_tasks(&run, &rows, &links, section.trace_link_template.as_deref(), now))
         h2 class=(SECTION_HEADING_CLASS) { "Payloads" }
         (render_payloads(&tasks))
     };
@@ -146,84 +149,190 @@ fn order_by_first_start(run: &JobRun) -> Vec<&TaskRun> {
     tasks
 }
 
-/// What the work of a run's tasks links to, read beside the run.
-#[derive(Debug, Default)]
-struct WorkLinks {
-    /// The WAL signal the job shifts; `None` for a job that is no signal's shift job.
-    signal: Option<WalSignal>,
-    /// The offsets at or above the lowest one the work names that the WAL still holds, ascending.
-    held_offsets: Vec<u64>,
-    /// The shift commits the signal's table holds; `None` when no task committed, or the table
-    /// could not be read in time.
-    history: Option<ShiftHistory>,
+/// One row of the task table: a task, what its payloads say it worked on, and its baggage.
+struct TaskRow<'a> {
+    task: &'a TaskRun,
+    work: TaskWork,
+    baggage: TaskBaggage,
 }
 
-impl WorkLinks {
-    /// The topic `offset` links to a segment of, when the WAL still holds that segment.
-    fn find_held_topic(&self, offset: u64) -> Option<&'static str> {
-        self.signal
-            .filter(|_| self.held_offsets.binary_search(&offset).is_ok())
-            .map(|signal| signal.topic)
-    }
-
-    /// The URL of the signal's table and the snapshot that recorded `offset` as the last of a
-    /// shift commit, when the table still holds that snapshot.
-    fn find_commit_snapshot(&self, offset: u64) -> Option<(String, i64)> {
-        let signal = self.signal?;
-        let commit = self.history.as_ref()?.find_commit_recording(offset)?;
-        Some((build_table_url(&icegate_table_ident(signal.table)), commit.snapshot_id))
-    }
-}
-
-/// The WAL offsets `work` names: the segments a shift read, or the offset a commit recorded.
-fn list_work_offsets(work: &TaskWork) -> &[u64] {
-    match work {
-        TaskWork::ShiftSegments { offsets, .. } => offsets,
-        TaskWork::Commit { last_offset } => std::slice::from_ref(last_offset),
-        TaskWork::CompactFiles { .. } | TaskWork::CompactManifest { .. } | TaskWork::Nothing | TaskWork::Raw(_) => &[],
-    }
-}
-
-/// Read what `works` link to when job `code` is a WAL signal's shift job: which of the offsets
-/// they name the WAL still holds, and, when a task committed, the shift commits of the signal's
-/// table.
-///
-/// One listing of the signal's topic from the lowest offset named, and one load of the table,
-/// concurrently. Each only decides what is linked, so each is bounded by
-/// [`WAL_LINK_CHECK_TIMEOUT`]: one that fails or runs out leaves the offsets or the commit
-/// unlinked rather than failing or holding the page.
-async fn read_work_links(state: &AppState, code: &JobCode, works: &[TaskWork]) -> WorkLinks {
-    let Some(signal) = WAL_SIGNALS.iter().find(|signal| signal.shift_job == code.as_str()).copied() else {
-        return WorkLinks::default();
-    };
-    let lowest_offset = works.iter().flat_map(list_work_offsets).min().copied();
-    let has_commit = works.iter().any(|work| matches!(work, TaskWork::Commit { .. }));
-    let listing = async {
-        let Some(lowest_offset) = lowest_offset else {
-            return Vec::new();
-        };
-        let listing = state.wal.list_segments_from(signal.topic, lowest_offset, &state.shutdown);
-        tokio::time::timeout(WAL_LINK_CHECK_TIMEOUT, listing)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default()
-    };
-    let history = async {
-        if !has_commit {
-            return None;
+impl<'a> TaskRow<'a> {
+    fn from_task(task: &'a TaskRun) -> Self {
+        Self {
+            task,
+            work: describe_task_work(task.code(), task.input(), task.output()),
+            // `TaskRun::baggage` assembles a new map on every call, so each task's is read once.
+            baggage: TaskBaggage::from_entries(task.baggage()),
         }
-        tokio::time::timeout(WAL_LINK_CHECK_TIMEOUT, state.pipeline.read_shift_record(signal))
+    }
+}
+
+/// A task's baggage as the page shows it: the entries of the `job_baggage` keys it reads, and
+/// every other entry as stored.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TaskBaggage {
+    /// The trace id of the task's latest execution ([`TRACE_ID_KEY`]), as stored.
+    trace_id: Option<String>,
+    /// The WAL segments the task read or committed.
+    wal: Option<WalRange>,
+    /// The table the task commits to ([`TABLE_KEY`]), as stored.
+    table: Option<String>,
+    /// The snapshot the task committed ([`SNAPSHOT_ID_KEY`]).
+    snapshot_id: Option<i64>,
+    /// Every entry not read into a field above, in key order: a key the page does not know, a
+    /// value that does not read, and a WAL offset range or segment count without the entries
+    /// it is read with.
+    other_entries: BTreeMap<String, String>,
+}
+
+impl TaskBaggage {
+    /// Sorts `entries`, a task's whole baggage, into the fields; each entry ends in one of them.
+    fn from_entries(mut entries: BTreeMap<String, String>) -> Self {
+        let trace_id = entries.remove(TRACE_ID_KEY);
+        let table = entries.remove(TABLE_KEY);
+        let snapshot_id = take_parsed_value(&mut entries, SNAPSHOT_ID_KEY, |value| value.parse().ok());
+        let offsets = entries
+            .get(WAL_OFFSETS_KEY)
+            .and_then(|value| OffsetRange::parse_baggage_value(value).ok());
+        // A range names segments only with its topic; the count only describes a range.
+        let wal = offsets.and_then(|offsets| {
+            let topic = entries.remove(WAL_TOPIC_KEY)?;
+            entries.remove(WAL_OFFSETS_KEY);
+            let segment_count = take_parsed_value(&mut entries, WAL_SEGMENTS_KEY, |value| value.parse().ok());
+            Some(WalRange {
+                topic,
+                offsets,
+                segment_count,
+            })
+        });
+        Self {
+            trace_id,
+            wal,
+            table,
+            snapshot_id,
+            other_entries: entries,
+        }
+    }
+
+    /// Whether the task carries no baggage at all.
+    fn is_empty(&self) -> bool {
+        self.trace_id.is_none()
+            && self.wal.is_none()
+            && self.table.is_none()
+            && self.snapshot_id.is_none()
+            && self.other_entries.is_empty()
+    }
+}
+
+/// The WAL segments a task's baggage names.
+#[derive(Debug, PartialEq, Eq)]
+struct WalRange {
+    /// The topic ([`WAL_TOPIC_KEY`]), as stored.
+    topic: String,
+    /// The offsets from the first segment named to the last ([`WAL_OFFSETS_KEY`]).
+    offsets: OffsetRange,
+    /// How many segments the task reads within the range ([`WAL_SEGMENTS_KEY`]).
+    segment_count: Option<usize>,
+}
+
+/// Removes `key` from `entries` and returns its value as `parse` reads it; a value `parse`
+/// refuses stays in `entries`.
+fn take_parsed_value<T>(
+    entries: &mut BTreeMap<String, String>,
+    key: &str,
+    parse: impl FnOnce(&str) -> Option<T>,
+) -> Option<T> {
+    let value = parse(entries.get(key)?)?;
+    entries.remove(key);
+    Some(value)
+}
+
+/// `topic` as a WAL signal names it, when it is one: only such a topic has queue pages, so no
+/// other is listed or linked.
+fn find_signal_topic(topic: &str) -> Option<&'static str> {
+    WAL_SIGNALS
+        .iter()
+        .map(|signal| signal.topic)
+        .find(|signal_topic| *signal_topic == topic)
+}
+
+/// What the baggage of a run's tasks links to, read beside the run: a link goes only to a target
+/// this read found.
+#[derive(Debug, Default)]
+struct BaggageLinks<'a> {
+    /// For each WAL signal's topic the baggage names, the offsets the WAL holds from the lowest
+    /// first offset named, ascending; a topic whose listing failed or ran out is absent.
+    held_offsets: HashMap<&'static str, Vec<u64>>,
+    /// Each table the baggage names that loaded, by its name; one that failed or ran out is
+    /// absent.
+    tables: HashMap<&'a str, LinkedTable>,
+}
+
+impl BaggageLinks<'_> {
+    /// The URL of the segment at `offset` of `topic`, when this read found the WAL holding it.
+    fn find_segment_url(&self, topic: &str, offset: u64) -> Option<String> {
+        let held_offsets = self.held_offsets.get(topic)?;
+        held_offsets
+            .binary_search(&offset)
+            .is_ok()
+            .then(|| build_segment_url(topic, offset))
+    }
+}
+
+/// A table a task's baggage names, as loaded for the run page.
+#[derive(Debug)]
+struct LinkedTable {
+    /// The table's page.
+    url: String,
+    /// The table, whose metadata says which snapshots it still holds.
+    table: Table,
+}
+
+/// Read what the baggage of `rows` links to: one listing of each WAL signal's topic it names,
+/// from the lowest first offset named, and one load of each table it names, all concurrently.
+///
+/// Each only decides what is linked, so each is bounded by [`LINK_CHECK_TIMEOUT`]: one that fails
+/// or runs out leaves its segments, or its table and snapshots, unlinked rather than failing or
+/// holding the page.
+async fn read_baggage_links<'a>(state: &AppState, rows: &'a [TaskRow<'_>]) -> BaggageLinks<'a> {
+    let mut lowest_offsets: HashMap<&'static str, u64> = HashMap::new();
+    let mut table_names: HashSet<&'a str> = HashSet::new();
+    for baggage in rows.iter().map(|row| &row.baggage) {
+        if let Some(wal) = &baggage.wal
+            && let Some(topic) = find_signal_topic(&wal.topic)
+        {
+            let first_offset = wal.offsets.first();
+            lowest_offsets
+                .entry(topic)
+                .and_modify(|lowest_offset| *lowest_offset = (*lowest_offset).min(first_offset))
+                .or_insert(first_offset);
+        }
+        if let Some(table_name) = &baggage.table {
+            table_names.insert(table_name);
+        }
+    }
+    // Inside each `async` block, `?` ends that block with `None`: a check that fails or runs out
+    // adds no entry, and the others go on.
+    let listings = lowest_offsets.into_iter().map(|(topic, lowest_offset)| async move {
+        let listing = state.wal.list_segments_from(topic, lowest_offset, &state.shutdown);
+        let segments = tokio::time::timeout(LINK_CHECK_TIMEOUT, listing).await.ok()?.ok()?;
+        let held_offsets: Vec<u64> = segments.iter().map(|segment| segment.id.offset).collect();
+        Some((topic, held_offsets))
+    });
+    let loads = table_names.into_iter().map(|table_name| async move {
+        let ident = icegate_table_ident(table_name);
+        let table = tokio::time::timeout(LINK_CHECK_TIMEOUT, state.catalog.load_table(&ident))
             .await
-            .ok()
-            .and_then(Result::ok)
-            .map(|record| record.history)
-    };
-    let (segments, history) = futures::join!(listing, history);
-    WorkLinks {
-        signal: Some(signal),
-        held_offsets: segments.iter().map(|segment| segment.id.offset).collect(),
-        history,
+            .ok()?
+            .ok()?;
+        let url = build_table_url(&ident);
+        Some((table_name, LinkedTable { url, table }))
+    });
+    let (listed, loaded) =
+        futures::future::join(futures::future::join_all(listings), futures::future::join_all(loads)).await;
+    BaggageLinks {
+        held_offsets: listed.into_iter().flatten().collect(),
+        tables: loaded.into_iter().flatten().collect(),
     }
 }
 
@@ -252,19 +361,17 @@ fn render_run_fields(service: &str, code: &JobCode, job_url: &str, run: &JobRun,
     }
 }
 
-/// Renders `tasks` of `run` in the order given, with `works`, what each worked on, in the same
-/// order.
+/// Renders `rows`, the tasks of `run`, in the order given.
 ///
 /// A column per subject, what a reader comes for first: the task with what it waits for, its
 /// condition with its attempts, its work, its last error, its execution - lease holder and times,
-/// listed in one cell - and its trace. Below `sm` each task is a block of stacked cells
+/// listed in one cell - and its baggage. Below `sm` each task is a block of stacked cells
 /// (`data-stack-rows` in `assets/app.css`), every cell opening with its column's label. Each
 /// row's id is the anchor other jobs screens link the task by.
 fn render_tasks(
     run: &JobRun,
-    tasks: &[&TaskRun],
-    works: &[TaskWork],
-    links: &WorkLinks,
+    rows: &[TaskRow<'_>],
+    links: &BaggageLinks<'_>,
     trace_link_template: Option<&str>,
     now: DateTime<Utc>,
 ) -> Markup {
@@ -279,11 +386,11 @@ fn render_tasks(
                         th { (WORK_COLUMN) }
                         th { (LAST_ERROR_COLUMN) }
                         th { (EXECUTION_COLUMN) }
-                        th { (TRACE_COLUMN) }
+                        th { (BAGGAGE_COLUMN) }
                     }
                 }
                 tbody {
-                    @for (task, work) in tasks.iter().zip(works) {
+                    @for TaskRow { task, work, baggage } in rows {
                         tr id=(build_task_anchor(task.id())) {
                             td class="align-top" {
                                 (render_cell_label(TASK_COLUMN))
@@ -302,10 +409,11 @@ fn render_tasks(
                                     "attempt " (task.attempt()) "/" (task.max_attempts())
                                 }
                             }
-                            // Offsets, file names and errors wrap rather than widen the table.
+                            // Offsets, file names, errors and stored values wrap rather than
+                            // widen the table.
                             td class="align-top whitespace-normal" {
                                 (render_cell_label(WORK_COLUMN))
-                                (render_work(work, links))
+                                (render_work(work))
                             }
                             td class="align-top whitespace-normal" {
                                 (render_cell_label(LAST_ERROR_COLUMN))
@@ -315,9 +423,9 @@ fn render_tasks(
                                 (render_cell_label(EXECUTION_COLUMN))
                                 (render_execution(task, now))
                             }
-                            td class="align-top" {
-                                (render_cell_label(TRACE_COLUMN))
-                                (render_trace_link(trace_link_template, task))
+                            td class="align-top whitespace-normal" {
+                                (render_cell_label(BAGGAGE_COLUMN))
+                                (render_baggage(baggage, links, trace_link_template))
                             }
                         }
                     }
@@ -374,21 +482,15 @@ fn render_dependencies(task: &TaskRun, codes: &HashMap<Uuid, &TaskCode>) -> Mark
     }
 }
 
-/// Renders a WAL offset `work` names, linking to its segment while the WAL holds it.
-fn render_offset(offset: u64, links: &WorkLinks) -> Markup {
+/// Renders WAL `offset`, linking to `segment_url` when there is one.
+fn render_offset(offset: u64, segment_url: Option<&str>) -> Markup {
     html! {
-        @if let Some(topic) = links.find_held_topic(offset) {
-            a class="font-mono" href=(build_segment_url(topic, offset)) { (format_offset(offset)) }
+        @if let Some(segment_url) = segment_url {
+            a class="font-mono" href=(segment_url) { (format_offset(offset)) }
         } @else {
             span class="font-mono" { (format_offset(offset)) }
         }
     }
-}
-
-/// Renders a link to the page of `table`, a table of the `icegate` namespace that a compaction
-/// payload names.
-fn render_table_link(table: &str) -> Markup {
-    html! { a class="font-mono" href=(build_table_url(&icegate_table_ident(table))) { (table) } }
 }
 
 /// Renders the files of `paths` by name, one per line, each with its whole path on hover and a
@@ -402,9 +504,9 @@ fn render_file_names(paths: &[String]) -> Markup {
 }
 
 /// Renders `offsets`, ascending as [`TaskWork::ShiftSegments`] holds them, as runs of
-/// consecutive offsets: `#7–#9, #12`. Only the ends of a run are written, each linking to its
-/// segment while the WAL holds it; the offsets between them are in the task's payload.
-fn render_offset_runs(offsets: &[u64], links: &WorkLinks) -> Markup {
+/// consecutive offsets: `#7–#9, #12`. Only the ends of a run are written; the offsets between
+/// them are in the task's payload.
+fn render_offset_runs(offsets: &[u64]) -> Markup {
     // `chunk_by` cuts the slice where two neighbours are not consecutive, so each chunk is one
     // run, never empty; it allocates nothing.
     let offset_runs = offsets.chunk_by(|lower, upper| lower.checked_add(1) == Some(*upper));
@@ -412,9 +514,9 @@ fn render_offset_runs(offsets: &[u64], links: &WorkLinks) -> Markup {
         @for (position, offset_run) in offset_runs.enumerate() {
             @if position > 0 { ", " }
             @if let (Some(first_offset), Some(last_offset)) = (offset_run.first(), offset_run.last()) {
-                (render_offset(*first_offset, links))
+                (render_offset(*first_offset, None))
                 @if last_offset != first_offset {
-                    "–" (render_offset(*last_offset, links))
+                    "–" (render_offset(*last_offset, None))
                 }
             }
         }
@@ -427,20 +529,16 @@ fn format_quantity(count: usize, noun: &str) -> String {
     format!("{} {noun}{plural_suffix}", format_count(count as u64))
 }
 
-/// Renders what a task worked on, as [`describe_task_work`] decoded it.
+/// Renders what a task worked on, as [`describe_task_work`] decoded it, all as text: what the
+/// task links to comes from its baggage ([`render_baggage`]).
 ///
 /// A payload that did not decode is shown shortened to the console's long-text length with a
 /// button that copies it whole, and marked `raw`, so it is never read as a decoded value.
-fn render_work(work: &TaskWork, links: &WorkLinks) -> Markup {
+fn render_work(work: &TaskWork) -> Markup {
     html! {
         @match work {
             TaskWork::ShiftSegments { offsets, files } => {
-                div {
-                    (render_offset_runs(offsets, links))
-                    @if let Some(signal) = links.signal {
-                        " of " a href=(build_topic_url(signal.topic)) { (signal.topic) }
-                    }
-                }
+                div { (render_offset_runs(offsets)) }
                 div class="text-muted-foreground" { (format_quantity(offsets.len(), "segment")) }
                 @if !files.is_empty() {
                     div { "wrote " (format_quantity(files.len(), "file")) }
@@ -448,19 +546,16 @@ fn render_work(work: &TaskWork, links: &WorkLinks) -> Markup {
                 }
             }
             TaskWork::Commit { last_offset } => {
-                "up to " (render_offset(*last_offset, links))
-                @if let Some((table_url, snapshot_id)) = links.find_commit_snapshot(*last_offset) {
-                    ", recorded by snapshot " (render_snapshot_link(&table_url, snapshot_id))
-                }
+                "up to " (render_offset(*last_offset, None))
             }
             TaskWork::CompactFiles { table, partition_key, files } => {
-                div { "table " (render_table_link(table)) }
+                div { "table " span class="font-mono" { (table) } }
                 div { "partition " (render_long_value(partition_key)) }
                 div { (format_quantity(files.len(), "input file")) }
                 (render_file_names(files))
             }
             TaskWork::CompactManifest { table } => {
-                "manifests of table " (render_table_link(table))
+                "manifests of table " span class="font-mono" { (table) }
             }
             TaskWork::Nothing => {
                 span class="text-muted-foreground" { "nothing" }
@@ -468,6 +563,85 @@ fn render_work(work: &TaskWork, links: &WorkLinks) -> Markup {
             TaskWork::Raw(text) => {
                 (render_long_value(text)) (render_raw_badge())
             }
+        }
+    }
+}
+
+/// Renders a task's `baggage` as a list of labelled entries: the trace, the WAL segments, the
+/// table and the snapshot it names, each linking where `links` found its target, then every
+/// other entry as stored, labelled by its key. A dash when the task carries no baggage.
+fn render_baggage(baggage: &TaskBaggage, links: &BaggageLinks<'_>, trace_link_template: Option<&str>) -> Markup {
+    if baggage.is_empty() {
+        return html! { (ABSENT_VALUE) };
+    }
+    let linked_table = baggage.table.as_deref().and_then(|table_name| links.tables.get(table_name));
+    html! {
+        dl class=(CELL_FIELDS_CLASS) {
+            @if let Some(trace_id) = &baggage.trace_id {
+                dt class="text-muted-foreground" { "trace" }
+                dd { (render_trace_id(trace_id, trace_link_template)) }
+            }
+            @if let Some(wal) = &baggage.wal {
+                dt class="text-muted-foreground" { "WAL" }
+                dd { (render_wal_range(wal, links)) }
+            }
+            @if let Some(table_name) = &baggage.table {
+                dt class="text-muted-foreground" { "table" }
+                dd {
+                    @if let Some(linked_table) = linked_table {
+                        a class="font-mono" href=(linked_table.url) { (table_name) }
+                    } @else {
+                        span class="font-mono" { (table_name) }
+                    }
+                }
+            }
+            @if let Some(snapshot_id) = baggage.snapshot_id {
+                dt class="text-muted-foreground" { "snapshot" }
+                dd {
+                    @if let Some(linked_table) = linked_table {
+                        (render_snapshot_reference(linked_table.table.metadata(), &linked_table.url, snapshot_id))
+                    } @else {
+                        // No table was read to say whether it holds the snapshot.
+                        (render_unlinked_snapshot_id(snapshot_id))
+                    }
+                }
+            }
+            @for (key, value) in &baggage.other_entries {
+                dt class="text-muted-foreground" { (render_long_value(key)) }
+                dd { (render_long_value(value)) }
+            }
+        }
+    }
+}
+
+/// Renders `trace_id`, a task's recorded trace id, shortened as ids are, linking to the trace
+/// through `template` when there is one and the id is a trace id ([`build_trace_link`]).
+fn render_trace_id(trace_id: &str, template: Option<&str>) -> Markup {
+    let link = template.and_then(|template| build_trace_link(template, trace_id));
+    html! {
+        span class="font-mono" { (render_shortened(trace_id, ID_MAX_CHARS, link.as_deref(), "trace id")) }
+    }
+}
+
+/// Renders the WAL segments `wal` names: how many, when the baggage counts them, within the range
+/// from its first offset to its last, each end linking to its segment where `links` found the
+/// WAL holding it, and the topic, linking to its page when it is a WAL signal's.
+fn render_wal_range(wal: &WalRange, links: &BaggageLinks<'_>) -> Markup {
+    let (first_offset, last_offset) = (wal.offsets.first(), wal.offsets.last());
+    let render_end = |offset: u64| render_offset(offset, links.find_segment_url(&wal.topic, offset).as_deref());
+    html! {
+        @if let Some(segment_count) = wal.segment_count {
+            (format_quantity(segment_count, "segment")) " within "
+        }
+        (render_end(first_offset))
+        @if last_offset != first_offset {
+            "–" (render_end(last_offset))
+        }
+        " of "
+        @if let Some(topic) = find_signal_topic(&wal.topic) {
+            a href=(build_topic_url(topic)) { (topic) }
+        } @else {
+            (render_long_value(&wal.topic))
         }
     }
 }
@@ -535,7 +709,7 @@ mod tests {
         // the whole of it.
         let payload = format!("{{{}}}", "x".repeat(10_000));
 
-        let rendered = render_work(&TaskWork::Raw(payload.clone()), &WorkLinks::default()).into_string();
+        let rendered = render_work(&TaskWork::Raw(payload.clone())).into_string();
 
         let shown = format!("{{{}…{}}}", "x".repeat(23), "x".repeat(22));
         assert!(rendered.contains(&format!(">{shown}</span>")), "{rendered}");
@@ -547,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn compaction_work_links_its_table_and_names_its_files() {
+    fn compaction_work_names_its_table_and_files_unlinked() {
         let path = "s3://warehouse/logs/data/00000-0-input.parquet";
         let files = TaskWork::CompactFiles {
             table: "logs".to_string(),
@@ -558,56 +732,48 @@ mod tests {
             table: "spans".to_string(),
         };
 
-        let files = render_work(&files, &WorkLinks::default()).into_string();
-        let manifest = render_work(&manifest, &WorkLinks::default()).into_string();
-        let nothing = render_work(&TaskWork::Nothing, &WorkLinks::default()).into_string();
+        let files = render_work(&files).into_string();
+        let manifest = render_work(&manifest).into_string();
+        let nothing = render_work(&TaskWork::Nothing).into_string();
 
-        assert!(files.contains(r#"href="/catalog/icegate/logs""#), "{files}");
+        assert!(
+            files.contains(r#"<div>table <span class="font-mono">logs</span></div>"#),
+            "{files}"
+        );
         assert!(files.contains("acme|2026-12-01"), "{files}");
         assert!(
             files.contains(&format!(r#"title="{path}">00000-0-input.parquet</span>"#)),
             "{files}"
         );
         assert!(files.contains(&format!(r#"data-copy="{path}""#)), "{files}");
-        assert!(manifest.contains(r#"href="/catalog/icegate/spans""#), "{manifest}");
+        assert!(!files.contains("href"), "{files}");
+        assert_eq!(manifest, r#"manifests of table <span class="font-mono">spans</span>"#);
         assert!(nothing.contains(">nothing</span>"), "{nothing}");
     }
 
-    /// Links for the logs shift job, the WAL holding `held_offsets`.
-    fn build_logs_links(held_offsets: Vec<u64>) -> WorkLinks {
-        WorkLinks {
-            signal: WAL_SIGNALS.iter().find(|signal| signal.topic == "logs").copied(),
-            held_offsets,
-            history: None,
-        }
-    }
-
     #[test]
-    fn shift_work_reads_as_runs_of_consecutive_segments() {
+    fn shift_work_reads_as_runs_of_consecutive_segments_unlinked() {
         let work = TaskWork::ShiftSegments {
             offsets: vec![7, 8, 9, 12, 13, 14, 20],
             files: Vec::new(),
         };
-        // Held: one end of each run, and 8 and 13 inside runs, which are not shown on their own.
-        let links = build_logs_links(vec![7, 8, 13, 14, 20]);
 
-        let rendered = render_work(&work, &links).into_string();
+        let rendered = render_work(&work).into_string();
 
-        let render_linked_offset =
-            |offset: u64| format!(r#"<a class="font-mono" href="/queue/logs/segments/{offset}">#{offset}</a>"#);
         let render_unlinked_offset = |offset: u64| format!(r#"<span class="font-mono">#{offset}</span>"#);
         let runs = format!(
-            "{}–{}, {}–{}, {} of ",
-            render_linked_offset(7),
+            "<div>{}–{}, {}–{}, {}</div>",
+            render_unlinked_offset(7),
             render_unlinked_offset(9),
             render_unlinked_offset(12),
-            render_linked_offset(14),
-            render_linked_offset(20)
+            render_unlinked_offset(14),
+            render_unlinked_offset(20)
         );
         assert!(rendered.contains(&runs), "{rendered}");
         assert!(rendered.contains(">7 segments<"), "{rendered}");
         assert!(!rendered.contains("#8<"), "{rendered}");
         assert!(!rendered.contains("#13<"), "{rendered}");
+        assert!(!rendered.contains("href"), "{rendered}");
     }
 
     #[test]
@@ -617,10 +783,10 @@ mod tests {
             files: Vec::new(),
         };
 
-        let rendered = render_work(&work, &build_logs_links(Vec::new())).into_string();
+        let rendered = render_work(&work).into_string();
 
         assert!(
-            rendered.contains(r#"<span class="font-mono">#5</span> of "#),
+            rendered.contains(r#"<div><span class="font-mono">#5</span></div>"#),
             "{rendered}"
         );
         assert!(rendered.contains(">1 segment<"), "{rendered}");
@@ -643,7 +809,7 @@ mod tests {
         };
 
         for work in [shift, compaction] {
-            let rendered = render_work(&work, &WorkLinks::default()).into_string();
+            let rendered = render_work(&work).into_string();
 
             // Each name opens its own line, and no separator sits between two of them.
             assert!(
@@ -686,16 +852,202 @@ mod tests {
         );
     }
 
+    /// `entries` as a map of baggage entries, the form a task's baggage is read in.
+    fn build_entries(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    /// A task's baggage of `entries`, keyed as stored.
+    fn build_baggage(entries: &[(&str, &str)]) -> TaskBaggage {
+        TaskBaggage::from_entries(build_entries(entries))
+    }
+
     #[test]
-    fn offsets_of_a_job_that_shifts_no_topic_are_not_linked() {
-        let work = TaskWork::ShiftSegments {
-            offsets: vec![7],
-            files: Vec::new(),
+    fn baggage_reads_the_entries_of_its_keys_and_keeps_the_rest_as_stored() {
+        let baggage = build_baggage(&[
+            ("icegate.trace.id", "4bf92f3577b34da6a3ce929d0e0e4736"),
+            ("icegate.wal.topic", "logs"),
+            ("icegate.wal.offsets", "120472-120609"),
+            ("icegate.wal.segments", "136"),
+            ("icegate.table", "logs"),
+            ("icegate.snapshot.id", "4242"),
+            ("x.custom", "v"),
+        ]);
+
+        assert_eq!(
+            baggage,
+            TaskBaggage {
+                trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".to_string()),
+                wal: Some(WalRange {
+                    topic: "logs".to_string(),
+                    offsets: OffsetRange::new(120_472, 120_609).expect("first precedes last"),
+                    segment_count: Some(136),
+                }),
+                table: Some("logs".to_string()),
+                snapshot_id: Some(4242),
+                other_entries: build_entries(&[("x.custom", "v")]),
+            }
+        );
+    }
+
+    #[test]
+    fn baggage_keeps_an_entry_it_cannot_read_as_stored() {
+        let cases: [(&[(&str, &str)], &[(&str, &str)]); 6] = [
+            // Not a range, or one that ends before it starts: the topic has no range to name.
+            (
+                &[("icegate.wal.topic", "logs"), ("icegate.wal.offsets", "7-x")],
+                &[("icegate.wal.offsets", "7-x"), ("icegate.wal.topic", "logs")],
+            ),
+            (
+                &[("icegate.wal.topic", "logs"), ("icegate.wal.offsets", "9-7")],
+                &[("icegate.wal.offsets", "9-7"), ("icegate.wal.topic", "logs")],
+            ),
+            // A range without its topic names no segments.
+            (&[("icegate.wal.offsets", "7-9")], &[("icegate.wal.offsets", "7-9")]),
+            // A count without a range counts nothing.
+            (&[("icegate.wal.segments", "3")], &[("icegate.wal.segments", "3")]),
+            (
+                &[("icegate.snapshot.id", "latest")],
+                &[("icegate.snapshot.id", "latest")],
+            ),
+            (&[("x.custom", "v")], &[("x.custom", "v")]),
+        ];
+
+        for (entries, expected_other_entries) in cases {
+            let baggage = build_baggage(entries);
+
+            assert_eq!(
+                baggage,
+                TaskBaggage {
+                    other_entries: build_entries(expected_other_entries),
+                    ..TaskBaggage::default()
+                },
+                "{entries:?}"
+            );
+        }
+        let unreadable_count = build_baggage(&[
+            ("icegate.wal.topic", "logs"),
+            ("icegate.wal.offsets", "7-9"),
+            ("icegate.wal.segments", "three"),
+        ]);
+        assert_eq!(unreadable_count.wal.and_then(|wal| wal.segment_count), None);
+        assert_eq!(
+            unreadable_count.other_entries,
+            build_entries(&[("icegate.wal.segments", "three")])
+        );
+    }
+
+    /// Links that found the WAL holding `held_offsets` of the logs topic.
+    fn build_logs_links(held_offsets: Vec<u64>) -> BaggageLinks<'static> {
+        BaggageLinks {
+            held_offsets: HashMap::from([("logs", held_offsets)]),
+            tables: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn wal_range_counts_its_segments_and_links_each_held_end() {
+        let one_segment = WalRange {
+            topic: "logs".to_string(),
+            offsets: OffsetRange::new(7, 7).expect("one offset"),
+            segment_count: Some(1),
+        };
+        let run = WalRange {
+            topic: "logs".to_string(),
+            offsets: OffsetRange::new(7, 9).expect("first precedes last"),
+            segment_count: None,
+        };
+        let links = build_logs_links(vec![7, 8]);
+
+        let one_segment = render_wal_range(&one_segment, &links).into_string();
+        let run = render_wal_range(&run, &links).into_string();
+
+        assert_eq!(
+            one_segment,
+            r#"1 segment within <a class="font-mono" href="/queue/logs/segments/7">#7</a> of <a href="/queue/logs">logs</a>"#
+        );
+        assert_eq!(
+            run,
+            r#"<a class="font-mono" href="/queue/logs/segments/7">#7</a>–<span class="font-mono">#9</span> of <a href="/queue/logs">logs</a>"#
+        );
+    }
+
+    #[test]
+    fn wal_range_of_a_topic_no_signal_reads_is_not_linked() {
+        let wal = WalRange {
+            topic: "audit".to_string(),
+            offsets: OffsetRange::new(7, 7).expect("one offset"),
+            segment_count: None,
+        };
+        let links = BaggageLinks {
+            held_offsets: HashMap::from([("logs", vec![7])]),
+            tables: HashMap::new(),
         };
 
-        let rendered = render_work(&work, &WorkLinks::default()).into_string();
+        let rendered = render_wal_range(&wal, &links).into_string();
 
-        assert!(rendered.contains(r#"<span class="font-mono">#7</span>"#), "{rendered}");
-        assert!(!rendered.contains("href"), "{rendered}");
+        assert_eq!(
+            rendered,
+            r#"<span class="font-mono">#7</span> of <span class="wrap-anywhere" title="audit">audit</span>"#
+        );
+    }
+
+    #[test]
+    fn trace_id_links_only_through_a_template_and_only_a_trace_id() {
+        let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        #[allow(
+            clippy::literal_string_with_formatting_args,
+            reason = "the placeholder is the console's template syntax, not a format argument"
+        )]
+        let template = "https://grafana.test/explore?trace={trace_id}";
+
+        let linked = render_trace_id(trace_id, Some(template)).into_string();
+        let without_template = render_trace_id(trace_id, None).into_string();
+        let not_a_trace_id = render_trace_id("not-a-trace", Some(template)).into_string();
+
+        assert!(
+            linked.contains(&format!(
+                r#"<a href="https://grafana.test/explore?trace={trace_id}"><span class="wrap-anywhere" title="{trace_id}">"#
+            )),
+            "{linked}"
+        );
+        assert!(linked.contains(&format!(r#"data-copy="{trace_id}""#)), "{linked}");
+        assert!(!without_template.contains("href"), "{without_template}");
+        assert!(
+            without_template.contains(&format!(r#"title="{trace_id}""#)),
+            "{without_template}"
+        );
+        assert!(!not_a_trace_id.contains("href"), "{not_a_trace_id}");
+        assert!(not_a_trace_id.contains(r#"title="not-a-trace""#), "{not_a_trace_id}");
+    }
+
+    #[test]
+    fn task_without_baggage_reads_as_a_dash() {
+        let rendered = render_baggage(&TaskBaggage::default(), &BaggageLinks::default(), None).into_string();
+
+        assert_eq!(rendered, ABSENT_VALUE);
+    }
+
+    #[test]
+    fn snapshot_without_a_table_read_is_shown_unlinked() {
+        // No table named, and a table named that was not read: neither says whether it holds
+        // the snapshot, so neither links nor marks it gone.
+        let without_table = build_baggage(&[("icegate.snapshot.id", "4242")]);
+        let table_not_read = build_baggage(&[("icegate.table", "logs"), ("icegate.snapshot.id", "4242")]);
+
+        for baggage in [without_table, table_not_read] {
+            let rendered = render_baggage(&baggage, &BaggageLinks::default(), None).into_string();
+
+            assert!(
+                rendered.contains(
+                    r#"<dt class="text-muted-foreground">snapshot</dt><dd><span class="font-mono"><span class="wrap-anywhere" title="4242">4242</span></span></dd>"#
+                ),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("href"), "{rendered}");
+        }
     }
 }

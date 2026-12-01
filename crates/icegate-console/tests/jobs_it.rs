@@ -20,7 +20,9 @@ use axum::response::{IntoResponse, Response};
 use chrono::{TimeDelta, Utc};
 use futures::{StreamExt, TryStreamExt};
 use http_body_util::BodyExt;
-use icegate_common::job_baggage::TraceStartBaggage;
+use icegate_common::job_baggage::{
+    SNAPSHOT_ID_KEY, TABLE_KEY, TraceStartBaggage, WAL_OFFSETS_KEY, WAL_SEGMENTS_KEY, WAL_TOPIC_KEY,
+};
 use icegate_common::job_payload::{CommitInput, SegmentToRead, ShiftInput, ShiftOutput};
 use icegate_common::jobs_storage::JobsStorageConfig;
 use icegate_common::testing::{S3TestContainer, create_s3_bucket, create_s3_object_store};
@@ -28,10 +30,10 @@ use icegate_common::{LOGS_TABLE, icegate_table_ident};
 use icegate_console::config::{JobServiceConfig, JobsConfig};
 use icegate_console::jobs::find_culprit;
 use icegate_console::jobs::web::JobsSection;
-use icegate_console::queue::read::WAL_LINK_CHECK_TIMEOUT;
+use icegate_console::queue::read::LINK_CHECK_TIMEOUT;
 use icegate_console::server::{REQUEST_TIMEOUT, build_router};
 use jobmanager::{
-    DependencyTolerance, Error as JobError, JobCode, JobRun, JobStateReader, JobStatus, JobsManager,
+    Baggage, DependencyTolerance, Error as JobError, JobCode, JobRun, JobStateReader, JobStatus, JobsManager,
     JobsManagerBuilder, JobsManagerHandle, MetricsSink, NoopMetrics, TaskCode, TaskCondition, TaskDefinition,
     TaskExecutor, TaskOutcome, TaskResolution, task_fn,
 };
@@ -156,6 +158,45 @@ fn complete_at_once() -> Arc<dyn TaskExecutor> {
 
 fn refuse_every_time() -> Arc<dyn TaskExecutor> {
     task_fn(|_ctx| async { Err(JobError::Other(REFUSAL.to_string()).into()) })
+}
+
+/// Runs `job` once over `storage` on one worker: one task, `work`, whose definition carries
+/// `definition_entries` as its baggage and whose execution sets `execution_entries` in its own,
+/// as a service's task records what it read before it runs and what it committed after.
+async fn run_job_with_baggage(
+    storage: &JobsStorageConfig,
+    job: &str,
+    definition_entries: &[(&str, &str)],
+    execution_entries: Vec<(&'static str, String)>,
+) {
+    let mut definition_baggage = Baggage::new();
+    for (key, value) in definition_entries {
+        definition_baggage
+            .insert(*key, *value)
+            .expect("the entry is within the baggage limits");
+    }
+    let execution_entries = Arc::new(execution_entries);
+    let recording = task_fn(move |ctx| {
+        let execution_entries = Arc::clone(&execution_entries);
+        async move {
+            for (key, value) in execution_entries.iter() {
+                ctx.set_baggage(key, value)?;
+            }
+            Ok(TaskOutcome::empty())
+        }
+    });
+    let pool = start_pool(storage, 1, Arc::new(NoopMetrics), |builder| {
+        builder.job(job, |job| {
+            job.add_task(
+                TaskDefinition::new("work", TASK_TIMEOUT).with_baggage(definition_baggage),
+                recording,
+            );
+            job.max_iterations(1);
+        })
+    })
+    .await;
+    wait_for_job(&pool, job).await;
+    pool.shutdown().await.expect("pool stops");
 }
 
 /// Counts the refusals a pool stored, so a case stops the pool as soon as its refusals are in.
@@ -496,7 +537,7 @@ async fn run_page_stacks_each_task_with_every_field_labelled() {
     let heads = collect_task_table_heads(&body);
     assert_eq!(
         heads,
-        ["Task", "Condition", "Worked on", "Last error", "Execution", "Trace"],
+        ["Task", "Condition", "Worked on", "Last error", "Execution", "Baggage"],
         "{body}"
     );
     let row = extract_row(&body, ">work</span>");
@@ -668,7 +709,9 @@ async fn run_page_orders_tasks_by_first_start() {
 }
 
 #[tokio::test]
-async fn run_page_links_the_segments_the_wal_holds_and_the_commit_snapshot() {
+async fn run_page_links_nothing_from_the_payloads_of_a_run_without_baggage() {
+    // A run written before tasks carried baggage: its payloads name a segment the WAL holds and
+    // the offset a snapshot recorded, but links come from baggage alone.
     let store = JobStore::start().await;
     let shift = store.storage("shift-state");
     let pool = start_pool(&shift, 1, Arc::new(NoopMetrics), |builder| {
@@ -678,27 +721,212 @@ async fn run_page_links_the_segments_the_wal_holds_and_the_commit_snapshot() {
     wait_for_job(&pool, "shift_logs").await;
     pool.shutdown().await.expect("pool stops");
     let console = Console::start(Some(connect_section(vec![("shift", shift)], None).await)).await;
-    // The WAL still holds the first segment; cleanup removed the second, which the commit recorded.
     support::put_segment(console.wal.as_ref(), "logs", 7)
         .await
         .expect("segment is written");
-    let snapshot_id = support::commit_logs_shift(&console.catalog.catalog, 8)
+    support::commit_logs_shift(&console.catalog.catalog, 8)
         .await
         .expect("shift commit");
 
     let (status, body) = console.get("/jobs/shift/shift_logs/runs/1").await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.contains(r#"href="/queue/logs/segments/7""#), "{body}");
-    assert!(!body.contains(r#"href="/queue/logs/segments/8""#), "{body}");
     assert!(
-        body.contains(&format!(r#"href="/catalog/icegate/logs/snapshots/{snapshot_id}""#)),
+        body.contains(r#"<div><span class="font-mono">#7</span></div>"#),
         "{body}"
     );
+    assert!(body.contains(r#"up to <span class="font-mono">#8</span>"#), "{body}");
+    assert!(!body.contains("/queue/logs"), "{body}");
+    assert!(!body.contains("/catalog/icegate/logs"), "{body}");
     assert!(
         body.contains("shifted-7.parquet"),
         "the files a shift wrote are named: {body}"
     );
+}
+
+#[tokio::test]
+async fn run_page_links_a_task_to_the_snapshot_its_baggage_names() {
+    let store = JobStore::start().await;
+    let storage = store.storage("shift-state");
+    let console = Console::start(Some(connect_section(vec![("shift", storage.clone())], None).await)).await;
+    let snapshot_id = support::commit_logs_shift(&console.catalog.catalog, 8)
+        .await
+        .expect("shift commit");
+    run_job_with_baggage(
+        &storage,
+        "committing",
+        &[(TABLE_KEY, LOGS_TABLE)],
+        vec![(SNAPSHOT_ID_KEY, snapshot_id.to_string())],
+    )
+    .await;
+
+    let (status, body) = console.get("/jobs/shift/committing/runs/1").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = extract_row(&body, ">work</span>");
+    assert!(
+        row.contains(
+            r#"<dt class="text-muted-foreground">table</dt><dd><a class="font-mono" href="/catalog/icegate/logs">logs</a></dd>"#
+        ),
+        "{row}"
+    );
+    assert!(
+        row.contains(&format!(r#"href="/catalog/icegate/logs/snapshots/{snapshot_id}""#)),
+        "{row}"
+    );
+}
+
+#[tokio::test]
+async fn run_page_leaves_a_snapshot_the_table_lost_unlinked() {
+    // The table reads, so it links; it holds no snapshot 4242, which shows as text.
+    let store = JobStore::start().await;
+    let storage = store.storage("shift-state");
+    let console = Console::start(Some(connect_section(vec![("shift", storage.clone())], None).await)).await;
+    support::commit_logs_shift(&console.catalog.catalog, 8)
+        .await
+        .expect("shift commit");
+    run_job_with_baggage(
+        &storage,
+        "committing",
+        &[(TABLE_KEY, LOGS_TABLE)],
+        vec![(SNAPSHOT_ID_KEY, "4242".to_string())],
+    )
+    .await;
+
+    let (status, body) = console.get("/jobs/shift/committing/runs/1").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = extract_row(&body, ">work</span>");
+    assert!(row.contains(r#"href="/catalog/icegate/logs""#), "{row}");
+    assert!(
+        row.contains(
+            r#"<dt class="text-muted-foreground">snapshot</dt><dd><span class="font-mono"><span class="wrap-anywhere" title="4242">4242</span></span><span class="whitespace-normal text-muted-foreground"> (no longer in the table)</span></dd>"#
+        ),
+        "{row}"
+    );
+    assert!(!row.contains("/snapshots/"), "{row}");
+}
+
+#[tokio::test]
+async fn run_page_links_a_held_offset_range() {
+    let store = JobStore::start().await;
+    let storage = store.storage("shift-state");
+    let console = Console::start(Some(connect_section(vec![("shift", storage.clone())], None).await)).await;
+    for offset in [7, 8, 9] {
+        support::put_segment(console.wal.as_ref(), "logs", offset)
+            .await
+            .expect("segment is written");
+    }
+    run_job_with_baggage(
+        &storage,
+        "shifting",
+        &[
+            (WAL_TOPIC_KEY, "logs"),
+            (WAL_OFFSETS_KEY, "7-9"),
+            (WAL_SEGMENTS_KEY, "3"),
+        ],
+        Vec::new(),
+    )
+    .await;
+
+    let (status, body) = console.get("/jobs/shift/shifting/runs/1").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = extract_row(&body, ">work</span>");
+    assert!(
+        row.contains(
+            r#"<dt class="text-muted-foreground">WAL</dt><dd>3 segments within <a class="font-mono" href="/queue/logs/segments/7">#7</a>–<a class="font-mono" href="/queue/logs/segments/9">#9</a> of <a href="/queue/logs">logs</a></dd>"#
+        ),
+        "{row}"
+    );
+}
+
+#[tokio::test]
+async fn run_page_leaves_a_cleaned_segment_unlinked() {
+    // WAL cleanup removed the first segment of the range; the last is still held.
+    let store = JobStore::start().await;
+    let storage = store.storage("shift-state");
+    let console = Console::start(Some(connect_section(vec![("shift", storage.clone())], None).await)).await;
+    for offset in [8, 9] {
+        support::put_segment(console.wal.as_ref(), "logs", offset)
+            .await
+            .expect("segment is written");
+    }
+    run_job_with_baggage(
+        &storage,
+        "committing",
+        &[(WAL_TOPIC_KEY, "logs"), (WAL_OFFSETS_KEY, "7-9")],
+        Vec::new(),
+    )
+    .await;
+
+    let (status, body) = console.get("/jobs/shift/committing/runs/1").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = extract_row(&body, ">work</span>");
+    assert!(
+        row.contains(
+            r#"<dd><span class="font-mono">#7</span>–<a class="font-mono" href="/queue/logs/segments/9">#9</a> of <a href="/queue/logs">logs</a></dd>"#
+        ),
+        "{row}"
+    );
+    assert!(!row.contains("/queue/logs/segments/7"), "{row}");
+}
+
+#[tokio::test]
+async fn run_page_shows_an_unknown_baggage_key_as_text() {
+    let store = JobStore::start().await;
+    let storage = store.storage("maintain-state");
+    let console = Console::start(Some(connect_section(vec![("maintain", storage.clone())], None).await)).await;
+    run_job_with_baggage(&storage, "custom", &[("x.custom", "v")], Vec::new()).await;
+
+    let (status, body) = console.get("/jobs/maintain/custom/runs/1").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = extract_row(&body, ">work</span>");
+    assert!(
+        row.contains(
+            r#"<dt class="text-muted-foreground"><span class="wrap-anywhere" title="x.custom">x.custom</span></dt><dd><span class="wrap-anywhere" title="v">v</span></dd>"#
+        ),
+        "{row}"
+    );
+}
+
+#[tokio::test]
+async fn run_page_shows_a_baggage_value_it_cannot_read_as_text() {
+    // A range that is no range and a snapshot id that is no number: each entry stays as stored,
+    // and nothing links, though the WAL holds segment 7 and the table reads.
+    let store = JobStore::start().await;
+    let storage = store.storage("shift-state");
+    let console = Console::start(Some(connect_section(vec![("shift", storage.clone())], None).await)).await;
+    support::put_segment(console.wal.as_ref(), "logs", 7)
+        .await
+        .expect("segment is written");
+    run_job_with_baggage(
+        &storage,
+        "committing",
+        &[(WAL_TOPIC_KEY, "logs"), (WAL_OFFSETS_KEY, "7-x")],
+        vec![(SNAPSHOT_ID_KEY, "latest".to_string())],
+    )
+    .await;
+
+    let (status, body) = console.get("/jobs/shift/committing/runs/1").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = extract_row(&body, ">work</span>");
+    // In key order, each key past twelve characters free to wrap, as every long value is.
+    let entries = [
+        ("icegate.snapshot.id", "latest"),
+        ("icegate.wal.offsets", "7-x"),
+        ("icegate.wal.topic", "logs"),
+    ]
+    .map(|(key, value)| {
+        format!(
+            r#"<dt class="text-muted-foreground"><span class="inline-block min-w-[12ch] whitespace-normal"><span class="wrap-anywhere" title="{key}">{key}</span></span></dt><dd><span class="wrap-anywhere" title="{value}">{value}</span></dd>"#
+        )
+    });
+    assert!(row.contains(&entries.concat()), "{row}");
+    assert!(!row.contains("href="), "{row}");
 }
 
 /// Installs, once for the whole test binary, a `tracing-opentelemetry` layer over an SDK tracer
@@ -1628,43 +1856,63 @@ async fn run_page_orders_a_retried_task_by_its_first_start() {
     assert!(find_position("retried") < find_position("after_gate"), "{codes:?}");
 }
 
-/// The request timeout of a case whose WAL link checks fail or stall: longer than such a check
-/// may take, so a page that bounds its checks answers.
+/// The request timeout of a case whose link checks fail or stall: longer than such a check may
+/// take, so a page that bounds its checks answers.
 const LINK_CHECK_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[tokio::test]
 async fn run_page_does_not_wait_on_a_stalled_wal_listing_or_a_missing_table() {
-    // The WAL holds the segment a shift read, but its listing never answers; the table the
-    // commit recorded into is gone. Both checks only decide links: the page answers unlinked.
-    assert!(LINK_CHECK_REQUEST_TIMEOUT > WAL_LINK_CHECK_TIMEOUT);
+    // The WAL holds the segment the baggage names, but its listing never answers; the table it
+    // names is gone. Both checks only decide links: the page answers with the entries as text.
+    assert!(LINK_CHECK_REQUEST_TIMEOUT > LINK_CHECK_TIMEOUT);
     let store = JobStore::start().await;
-    let shift = store.storage("shift-state");
-    let pool = start_pool(&shift, 1, Arc::new(NoopMetrics), |builder| {
-        add_shift_shaped_job(builder, "shift_logs", 7, complete_at_once())
-    })
-    .await;
-    wait_for_job(&pool, "shift_logs").await;
-    pool.shutdown().await.expect("pool stops");
+    let storage = store.storage("shift-state");
     let console = Console::start_with_stalled_wal_listings(
-        Some(connect_section(vec![("shift", shift)], None).await),
+        Some(connect_section(vec![("shift", storage.clone())], None).await),
         LINK_CHECK_REQUEST_TIMEOUT,
     )
     .await;
     support::put_segment(console.wal.as_ref(), "logs", 7)
         .await
         .expect("segment is written");
+    let snapshot_id = support::commit_logs_shift(&console.catalog.catalog, 7)
+        .await
+        .expect("shift commit");
     console
         .catalog
         .catalog
         .drop_table(&icegate_table_ident(LOGS_TABLE))
         .await
         .expect("logs table is dropped");
+    run_job_with_baggage(
+        &storage,
+        "committing",
+        &[
+            (WAL_TOPIC_KEY, "logs"),
+            (WAL_OFFSETS_KEY, "7-7"),
+            (TABLE_KEY, LOGS_TABLE),
+        ],
+        vec![(SNAPSHOT_ID_KEY, snapshot_id.to_string())],
+    )
+    .await;
 
-    let (status, body) = console.get("/jobs/shift/shift_logs/runs/1").await;
+    let (status, body) = console.get("/jobs/shift/committing/runs/1").await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.contains(r#"<span class="font-mono">#7</span> of "#), "{body}");
-    assert!(!body.contains("/queue/logs/segments/"), "{body}");
-    assert!(body.contains(r#"up to <span class="font-mono">#8</span>"#), "{body}");
-    assert!(!body.contains("recorded by snapshot"), "{body}");
+    let row = extract_row(&body, ">work</span>");
+    assert!(
+        row.contains(r#"<dd><span class="font-mono">#7</span> of <a href="/queue/logs">logs</a></dd>"#),
+        "{row}"
+    );
+    assert!(
+        row.contains(r#"<dt class="text-muted-foreground">table</dt><dd><span class="font-mono">logs</span></dd>"#),
+        "{row}"
+    );
+    assert!(row.contains(&format!(r#"title="{snapshot_id}""#)), "{row}");
+    assert!(!row.contains("/queue/logs/segments/"), "{row}");
+    assert!(!row.contains("/catalog/icegate/logs"), "{row}");
+    assert!(
+        !row.contains("no longer in the table"),
+        "a table that could not be read says nothing of its snapshots: {row}"
+    );
 }

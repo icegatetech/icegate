@@ -40,8 +40,9 @@ const LAST_ERROR_COLUMN: &str = "Last error";
 /// Head of the column of a task's trace link, and that cell's label on a phone.
 const TRACE_COLUMN: &str = "Trace";
 
-/// Longest worker or task id a page shows whole: an id is 36 characters, and its head and tail
-/// tell the ids of one run apart. A shortened id has a button that copies it whole.
+/// Longest worker, task or trace id a page shows whole: such an id is 32 or 36 characters, and
+/// its head and tail tell the ids of one run apart. A shortened id has a button that copies it
+/// whole.
 const ID_MAX_CHARS: usize = 13;
 
 /// What the jobs screens read and link to. The console shows a Jobs section only when it has one.
