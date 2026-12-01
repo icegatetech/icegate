@@ -649,6 +649,15 @@ const fn describe_status(status: ManifestStatus) -> &'static str {
     }
 }
 
+/// The label of the snapshot an entry of `status` names: the one that deleted the file for a
+/// deleted entry, as Iceberg records it, and the one that added it otherwise.
+const fn describe_entry_snapshot(status: ManifestStatus) -> &'static str {
+    match status {
+        ManifestStatus::Added | ManifestStatus::Existing => "Added by snapshot",
+        ManifestStatus::Deleted => "Deleted by snapshot",
+    }
+}
+
 /// Describes the partition tuple as one `name=value` pair per field, each value shown by its
 /// transform.
 ///
@@ -721,7 +730,9 @@ fn render_entry_headings() -> Markup {
     html! {
         th { "#" }
         th { "Status" }
-        th { "Added by" }
+        // An entry's snapshot added the file, or deleted it for a deleted entry: the status
+        // beside it says which.
+        th { "By snapshot" }
         th class="whitespace-normal" { "Sequence (file)" }
         th { "File" }
         th { "Content" }
@@ -935,8 +946,9 @@ pub async fn show_data_file(
 
 /// Renders what the manifest records about the file: its facts and per-column metrics.
 ///
-/// The snapshot that added the file, its partition spec and its sort order link to their pages
-/// while the table's `metadata` still holds them.
+/// The snapshot the entry names (the one that added the file, or deleted it for a deleted
+/// entry), its partition spec and its sort order link to their pages while the table's
+/// `metadata` still holds them.
 fn render_iceberg_view(detail: &DataFileDetail, metadata: &TableMetadata, table_url: &str) -> Markup {
     let file = detail.entry.data_file();
     let column_ids: BTreeSet<i32> = file
@@ -960,7 +972,7 @@ fn render_iceberg_view(detail: &DataFileDetail, metadata: &TableMetadata, table_
             }
             dt { "Status" }
             dd { (describe_status(detail.entry.status())) }
-            dt { "Added by snapshot" }
+            dt { (describe_entry_snapshot(detail.entry.status())) }
             dd {
                 (OptionalValue(detail.entry.snapshot_id().map(|id| render_snapshot_reference(metadata, table_url, id))))
             }
@@ -1025,6 +1037,26 @@ mod tests {
 
     fn render_bound_text(bytes: Option<&[u8]>, field_type: Option<&Type>) -> String {
         render_bound(bytes, field_type).into_string()
+    }
+
+    #[test]
+    fn entry_snapshot_is_named_by_what_it_did_to_the_file() {
+        // Iceberg records on a deleted entry the snapshot that deleted the file; on an added or
+        // existing one, the snapshot that added it.
+        let labels =
+            [ManifestStatus::Added, ManifestStatus::Existing, ManifestStatus::Deleted].map(describe_entry_snapshot);
+
+        assert_eq!(
+            labels,
+            ["Added by snapshot", "Added by snapshot", "Deleted by snapshot"]
+        );
+    }
+
+    #[test]
+    fn entry_headings_leave_the_snapshot_s_role_to_the_status_beside_it() {
+        let headings = render_entry_headings().into_string();
+
+        assert!(headings.contains("<th>Status</th><th>By snapshot</th>"), "{headings}");
     }
 
     #[test]

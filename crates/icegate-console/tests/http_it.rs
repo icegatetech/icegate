@@ -1075,9 +1075,9 @@ async fn snapshot_page_lists_every_data_file_marked_extracted() {
         "{snapshot}"
     );
     assert!(snapshot.contains(">extracted</span></h2>"), "{snapshot}");
-    // The entry column names the snapshot that added the file, as the manifest list does.
+    // The entry's snapshot follows its status, which says whether it added or deleted the file.
     assert!(
-        snapshot.contains("<th>Manifest</th><th>#</th><th>Status</th><th>Added by</th>"),
+        snapshot.contains("<th>Manifest</th><th>#</th><th>Status</th><th>By snapshot</th>"),
         "{snapshot}"
     );
     // Files read by their names: the link shows the path's last segment, the path is the title.
