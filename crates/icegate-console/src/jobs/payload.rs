@@ -52,10 +52,14 @@ pub enum TaskWork {
 /// Describes what a task worked on from its stored input and output.
 ///
 /// Never fails: bytes that are not the payload the task's code promises become
-/// [`TaskWork::Raw`] as lossy UTF-8 text. A known code whose input does not decode shows the
-/// input; a shift task whose input decoded but whose non-empty output did not shows the output.
-/// An empty input is [`TaskWork::Nothing`] for every code, and so is an empty input and output
-/// of a code this function does not know; a code it does not know with an input shows that input.
+/// [`TaskWork::Raw`] as lossy UTF-8 text, so a non-empty payload is never hidden.
+///
+/// - An empty input and an empty output give [`TaskWork::Nothing`] for every code.
+/// - For a known code, an empty input with a non-empty output shows the output as `Raw`, and an
+///   input that does not decode shows the input as `Raw`.
+/// - A shift task whose input decoded but whose non-empty output did not shows the output as `Raw`.
+/// - For a code this function does not know, a non-empty input is shown as `Raw` and an empty one
+///   gives `Nothing`; the output is not looked at.
 #[must_use]
 pub fn describe_task_work(code: &TaskCode, input: &[u8], output: &[u8]) -> TaskWork {
     if input.is_empty() && output.is_empty() {
@@ -63,16 +67,16 @@ pub fn describe_task_work(code: &TaskCode, input: &[u8], output: &[u8]) -> TaskW
     }
     match code.as_str() {
         SHIFT_TASK_CODE => describe_shift_work(input, output),
-        SHIFT_COMMIT_TASK_CODE => decode_or_raw(input, |payload: CommitInput| TaskWork::Commit {
+        SHIFT_COMMIT_TASK_CODE => decode_or_raw(input, output, |payload: CommitInput| TaskWork::Commit {
             last_offset: payload.last_offset,
         }),
-        COMPACT_FILES_TASK_CODE => decode_or_raw(input, |payload: RewriteInput| TaskWork::CompactFiles {
+        COMPACT_FILES_TASK_CODE => decode_or_raw(input, output, |payload: RewriteInput| TaskWork::CompactFiles {
             table: payload.table,
             partition_key: payload.partition_key,
             files: payload.input_file_paths,
         }),
-        COMPACT_MANIFEST_TASK_CODE => decode_or_raw(input, |payload: ManifestCompactInput| TaskWork::CompactManifest {
-            table: payload.table,
+        COMPACT_MANIFEST_TASK_CODE => decode_or_raw(input, output, |payload: ManifestCompactInput| {
+            TaskWork::CompactManifest { table: payload.table }
         }),
         _ => describe_unknown_work(input),
     }
@@ -80,6 +84,9 @@ pub fn describe_task_work(code: &TaskCode, input: &[u8], output: &[u8]) -> TaskW
 
 /// Shift work needs both payloads: the segments come from the input, the files from the output.
 fn describe_shift_work(input: &[u8], output: &[u8]) -> TaskWork {
+    if input.is_empty() {
+        return TaskWork::Raw(to_text(output));
+    }
     let Ok(shift_input) = serde_json::from_slice::<ShiftInput>(input) else {
         return TaskWork::Raw(to_text(input));
     };
@@ -106,8 +113,16 @@ fn describe_unknown_work(input: &[u8]) -> TaskWork {
     }
 }
 
-/// Decodes `input` as `P` and maps it, or shows the input as [`TaskWork::Raw`].
-fn decode_or_raw<P: serde::de::DeserializeOwned>(input: &[u8], describe: impl FnOnce(P) -> TaskWork) -> TaskWork {
+/// Decodes `input` as `P` and maps it, or shows the input as [`TaskWork::Raw`]; an empty input
+/// shows the output instead, which the caller has checked is not empty.
+fn decode_or_raw<P: serde::de::DeserializeOwned>(
+    input: &[u8],
+    output: &[u8],
+    describe: impl FnOnce(P) -> TaskWork,
+) -> TaskWork {
+    if input.is_empty() {
+        return TaskWork::Raw(to_text(output));
+    }
     serde_json::from_slice::<P>(input).map_or_else(|_| TaskWork::Raw(to_text(input)), describe)
 }
 
@@ -209,6 +224,9 @@ mod tests {
             describe("shift", input, br#"{"y":2}"#),
             TaskWork::Raw(r#"{"y":2}"#.to_string())
         );
+        // A non-empty output is never hidden by an empty input of a known code.
+        assert_eq!(describe("commit", b"", b"x"), TaskWork::Raw("x".to_string()));
+        assert_eq!(describe("shift", b"", b"{}"), TaskWork::Raw("{}".to_string()));
         // A code the console does not know shows its input as it is.
         assert_eq!(describe("other", b"abc", b""), TaskWork::Raw("abc".to_string()));
     }
