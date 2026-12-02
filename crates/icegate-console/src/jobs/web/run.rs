@@ -27,7 +27,7 @@ use crate::web::format::{
     render_long_value, render_raw_badge, render_time_and_age, truncate_middle,
 };
 use crate::web::panel::{
-    Ancestor, FIELD_LIST_CLASS, PanelSpec, SECTION_HEADING_CLASS, render_empty_with_link, render_panel,
+    Ancestor, FIELD_LIST_CLASS, PanelSpec, SECTION_HEADING_CLASS, render_empty, render_empty_with_link, render_panel,
 };
 use crate::web::shell::{Area, respond, respond_error};
 
@@ -91,13 +91,19 @@ pub async fn show_run(
         Ok((_, RunDetail::NoLongerKept { newest_iter })) => {
             // Cleanup does not bring a run back, so there is nothing for a Refresh to read.
             spec.refresh_url = None;
-            let body = render_empty_with_link(
-                &format!(
-                    "Run {} is no longer kept: the job's cleanup removed it.",
-                    format_run_number(iteration)
-                ),
-                &build_run_url(&service, &code, newest_iter),
-                &format!("Open the newest run, {}", format_run_number(newest_iter)),
+            let message = format!(
+                "Run {} is no longer kept: the job's cleanup removed it.",
+                format_run_number(iteration)
+            );
+            let body = newest_iter.map_or_else(
+                || render_empty(&format!("{message} The store keeps no other run of the job.")),
+                |newest_iter| {
+                    render_empty_with_link(
+                        &message,
+                        &build_run_url(&service, &code, newest_iter),
+                        &format!("Open the newest run, {}", format_run_number(newest_iter)),
+                    )
+                },
             );
             return respond(&headers, StatusCode::NOT_FOUND, &page, render_panel(&spec, body));
         }

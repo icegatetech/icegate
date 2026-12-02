@@ -1560,6 +1560,12 @@ async fn run_cleaned_up_between_listing_and_read_is_no_longer_kept() {
         !body.contains(r#"role="alert""#),
         "a run gone after the listing named it is not a failure: {body}"
     );
+    // The listing named run #1 as the newest, and cleanup removed every run: there is none to
+    // point to instead, least of all #1.
+    assert!(
+        !body.contains(r#"href="/jobs/shift/cleaned/runs/"#),
+        "no run is linked: {body}"
+    );
 }
 
 #[tokio::test]
