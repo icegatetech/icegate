@@ -65,6 +65,7 @@ goes in `icegate-common`, never copied into a component.
 | `icegate-ingest`     | OTLP receivers (gRPC/HTTP), transform, WAL write.                                              | per-tenant task model [README](crates/icegate-ingest/README.md)                                                   |
 | `icegate-query-grammar` | Generated ANTLR parsers of the query languages (Lucene query string, PPL) and one parse entry point per start rule; no query semantics. | [README](crates/icegate-query-grammar/README.md) |
 | `icegate-query`      | Query APIs (Loki/Prometheus/Tempo, Flight SQL, OpenSearch with Query DSL, Lucene and PPL; OpenSearch Dashboards saved objects), query engine, LogQL, query CLI. | [README](crates/icegate-query/README.md), LogQL [logql/README](crates/icegate-query/src/logql/README.md), Query DSL [query_dsl/README](crates/icegate-query/src/query_dsl/README.md), PPL [ppl/README](crates/icegate-query/src/ppl/README.md), system indices [system_index/README](crates/icegate-query/src/opensearch/system_index/README.md) |
+| `icegate-console`    | Read-only internal web console over catalog metadata, WAL and shift state.                     | [AGENTS](crates/icegate-console/AGENTS.md), [README](crates/icegate-console/README.md)                   |
 | `icegate-maintain`   | Background maintenance: compaction, GC, WAL cleanup, schema migration, maintain CLI.           | [README](crates/icegate-maintain/README.md), compaction [compact/README](crates/icegate-maintain/src/compact/README.md), retention [migrate/README](crates/icegate-maintain/src/migrate/README.md), WAL cleanup [wal_cleanup/README](crates/icegate-maintain/src/wal_cleanup/README.md) |
 
 ### Dependency rules
@@ -140,7 +141,7 @@ together in the same change:
   (`values.yaml` plus the per-component `templates/configmap-*.yaml`), and any
   kustomize overlay in [`config/kustomize`](config/kustomize) that pins the value.
 - Docker Compose: the per-component files in [`config/docker`](config/docker)
-  (`ingest.yaml`, `query.yaml`, `maintain.yaml`) and `docker-compose.yml`.
+  (`ingest.yaml`, `query.yaml`, `maintain.yaml`, `console.yaml`) and `docker-compose.yml`.
 
 So: adding, renaming, removing, or re-defaulting a config field, an env var, a
 port, or a service URL is not done until both sides are updated. Updating one

@@ -1,0 +1,38 @@
+catalog:
+  backend: !s3
+    warehouse: catalog
+  warehouse: s3://warehouse/
+  properties:
+    bucket: warehouse
+    region: us-east-1
+    endpoint: http://s3:9000
+    # Catalog creds are set inline (unlike storage, which uses AWS_* env) to
+    # de-risk first run: the catalog's S3 client and its FileIO are a separate
+    # path from storage, so explicit dev creds guarantee both are authenticated.
+    access_key_id: rustfsadmin
+    secret_access_key: rustfsadmin
+
+storage:
+  backend: !s3
+    bucket: warehouse
+    region: us-east-1
+    endpoint: http://s3:9000
+
+# WAL queue location. Must match the ingest service's `queue.common.base_path`
+# (config/docker/ingest.yaml): the console reads the same bucket ingest writes.
+queue:
+  common:
+    base_path: s3://queue/
+
+# HTTP listener. Keys and defaults: `icegate_console::config::HttpConfig`.
+http:
+  host: 0.0.0.0
+  port: 8282
+
+# Where the image ships the stylesheet and scripts the pages link to. It is
+# also the crate's default; stated here so the Compose file shows the path.
+static_dir: /usr/local/share/icegate/console/static
+
+# The console runs without a trace exporter in the demo stack.
+tracing:
+  enabled: false

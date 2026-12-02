@@ -458,6 +458,51 @@ pub async fn execute(config_path: PathBuf) -> Result<()> {
     result
 }
 
+/// Build the shift job for every WAL signal, in [`icegate_common::WAL_SIGNALS`] order.
+///
+/// Each job's topic/table pair is pinned to that list by a test; the rest of the spec is
+/// per-signal tuning that has no shared home.
+fn build_shift_job_specs() -> Result<[ShiftJobSpec; 4]> {
+    Ok([
+        ShiftJobSpec {
+            job_name: "shift_logs",
+            topic: LOGS_TOPIC,
+            table: LOGS_TABLE,
+            descriptor: SortColumnsDescriptor::logs()?,
+            planner_partition_spec: &crate::shift::CURRENT_PLANNER_PARTITION_SPEC,
+            bloom_filter_columns: LOGS_BLOOM_COLUMNS,
+            column_encodings: LOGS_COLUMN_ENCODINGS,
+        },
+        ShiftJobSpec {
+            job_name: "shift_spans",
+            topic: SPANS_TOPIC,
+            table: SPANS_TABLE,
+            descriptor: SortColumnsDescriptor::spans()?,
+            planner_partition_spec: &crate::shift::CURRENT_PLANNER_PARTITION_SPEC,
+            bloom_filter_columns: SPANS_BLOOM_COLUMNS,
+            column_encodings: SPANS_COLUMN_ENCODINGS,
+        },
+        ShiftJobSpec {
+            job_name: "shift_metrics",
+            topic: METRICS_TOPIC,
+            table: METRICS_TABLE,
+            descriptor: SortColumnsDescriptor::metrics()?,
+            planner_partition_spec: &crate::shift::CURRENT_PLANNER_PARTITION_SPEC,
+            bloom_filter_columns: METRICS_BLOOM_COLUMNS,
+            column_encodings: METRICS_COLUMN_ENCODINGS,
+        },
+        ShiftJobSpec {
+            job_name: "shift_operations",
+            topic: OPERATIONS_TOPIC,
+            table: OPERATIONS_TABLE,
+            descriptor: SortColumnsDescriptor::operations()?,
+            planner_partition_spec: &crate::shift::CURRENT_PLANNER_PARTITION_SPEC,
+            bloom_filter_columns: OPERATIONS_BLOOM_COLUMNS,
+            column_encodings: OPERATIONS_COLUMN_ENCODINGS,
+        },
+    ])
+}
+
 /// Start all services (WAL writer, shifter, OTLP servers) and run until
 /// shutdown, returning the combined result.
 ///
@@ -537,45 +582,8 @@ async fn run_services(
     // same handle, so nothing is constructed twice.
     tracing::info!("Initializing catalog");
     let catalog = CatalogBuilder::from_config(&config.catalog, io_cache, cancel_token.clone()).await?;
-    let jobs: &[ShiftJobSpec] = &[
-        ShiftJobSpec {
-            job_name: "shift_logs",
-            topic: LOGS_TOPIC,
-            table: LOGS_TABLE,
-            descriptor: SortColumnsDescriptor::logs()?,
-            planner_partition_spec: &crate::shift::CURRENT_PLANNER_PARTITION_SPEC,
-            bloom_filter_columns: LOGS_BLOOM_COLUMNS,
-            column_encodings: LOGS_COLUMN_ENCODINGS,
-        },
-        ShiftJobSpec {
-            job_name: "shift_spans",
-            topic: SPANS_TOPIC,
-            table: SPANS_TABLE,
-            descriptor: SortColumnsDescriptor::spans()?,
-            planner_partition_spec: &crate::shift::CURRENT_PLANNER_PARTITION_SPEC,
-            bloom_filter_columns: SPANS_BLOOM_COLUMNS,
-            column_encodings: SPANS_COLUMN_ENCODINGS,
-        },
-        ShiftJobSpec {
-            job_name: "shift_metrics",
-            topic: METRICS_TOPIC,
-            table: METRICS_TABLE,
-            descriptor: SortColumnsDescriptor::metrics()?,
-            planner_partition_spec: &crate::shift::CURRENT_PLANNER_PARTITION_SPEC,
-            bloom_filter_columns: METRICS_BLOOM_COLUMNS,
-            column_encodings: METRICS_COLUMN_ENCODINGS,
-        },
-        ShiftJobSpec {
-            job_name: "shift_operations",
-            topic: OPERATIONS_TOPIC,
-            table: OPERATIONS_TABLE,
-            descriptor: SortColumnsDescriptor::operations()?,
-            planner_partition_spec: &crate::shift::CURRENT_PLANNER_PARTITION_SPEC,
-            bloom_filter_columns: OPERATIONS_BLOOM_COLUMNS,
-            column_encodings: OPERATIONS_COLUMN_ENCODINGS,
-        },
-    ];
-    let committed_offsets = resolve_wal_committed_offsets(&catalog, jobs, COMMITTED_OFFSET_TIMEOUT).await;
+    let jobs = build_shift_job_specs()?;
+    let committed_offsets = resolve_wal_committed_offsets(&catalog, &jobs, COMMITTED_OFFSET_TIMEOUT).await;
 
     let writer = QueueWriter::new(queue_config.clone(), queue_writer_store)
         .with_events(Arc::new(wal_writer_metrics))
@@ -631,7 +639,7 @@ async fn run_services(
         jobs_storage,
         shift_metrics,
         jobsmanager_metrics,
-        jobs,
+        &jobs,
     )
     .await?;
     let runtime_plan = compute_runtime_threads();
@@ -721,7 +729,7 @@ async fn run_services(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::future::pending;
     use std::io;
     use std::sync::Arc;
@@ -730,13 +738,15 @@ mod tests {
     use iceberg::transaction::ApplyTransactionAction;
     use iceberg::{Namespace, NamespaceIdent, Result as IcebergResult, TableCommit, TableCreation, TableIdent};
     use icegate_common::{
-        DEFAULT_TLS_RELOAD_INTERVAL_SECS, LOGS_TABLE, LOGS_TOPIC, TlsConfig, parquet_encoding::LOGS_BLOOM_COLUMNS,
+        DEFAULT_TLS_RELOAD_INTERVAL_SECS, LOGS_TABLE, LOGS_TOPIC, TlsConfig, WAL_SIGNALS,
+        parquet_encoding::LOGS_BLOOM_COLUMNS,
     };
     use tempfile::TempDir;
 
     use super::{
         COMMITTED_OFFSET_TIMEOUT, CancellationToken, IngestError, LOGS_COLUMN_ENCODINGS, ShiftJobSpec,
-        SortColumnsDescriptor, resolve_shift_startup_failure, resolve_wal_committed_offsets, start_listener_runtime,
+        SortColumnsDescriptor, build_shift_job_specs, resolve_shift_startup_failure, resolve_wal_committed_offsets,
+        start_listener_runtime,
     };
 
     #[test]
@@ -778,6 +788,19 @@ mod tests {
         let result = start_listener_runtime(Some(&tls), &CancellationToken::new()).map_err(IngestError::from);
 
         assert!(matches!(result, Err(IngestError::Config(_))), "got {result:?}");
+    }
+
+    /// The shift jobs and `WAL_SIGNALS` are two lists of the same pairs; this keeps a new
+    /// signal from being added to one and missed in the other.
+    #[test]
+    fn shift_job_specs_cover_every_wal_signal() {
+        let specs = build_shift_job_specs().expect("shift job specs");
+
+        let from_specs: BTreeSet<(&str, &str)> = specs.iter().map(|spec| (spec.topic, spec.table)).collect();
+        let from_signals: BTreeSet<(&str, &str)> =
+            WAL_SIGNALS.iter().map(|signal| (signal.topic, signal.table)).collect();
+        assert_eq!(from_specs, from_signals);
+        assert_eq!(specs.len(), WAL_SIGNALS.len());
     }
 
     /// One shift job over the `logs` table, enough to drive

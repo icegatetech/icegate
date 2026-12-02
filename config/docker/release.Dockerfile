@@ -55,6 +55,11 @@ RUN RUST_TARGET=$(cat /tmp/rust-target) && \
 COPY ./crates ./crates
 COPY Cargo.toml Cargo.lock ./
 
+# Builds the console's CSS/JS into crates/icegate-console/static. Tailwind scans the crate
+# sources, so this runs after the crates are copied. It downloads checksum-pinned tools for
+# the build platform (`curl`, `tar` and `sha256sum` ship with the `rust:bookworm` image).
+RUN crates/icegate-console/scripts/build-assets.sh
+
 # Build workspace binaries and copy to a fixed output path so the runtime
 # stage doesn't need to know the target triple.
 RUN <<EOF
@@ -66,6 +71,7 @@ cp /app/target/${RUST_TARGET}/release/query    /app/output/
 cp /app/target/${RUST_TARGET}/release/ingest   /app/output/
 cp /app/target/${RUST_TARGET}/release/maintain /app/output/
 cp /app/target/${RUST_TARGET}/release/catalog  /app/output/
+cp /app/target/${RUST_TARGET}/release/console  /app/output/
 EOF
 
 # ── Binary staging ──────────────────────────────────────────────────────────
@@ -82,6 +88,12 @@ test -n "${BINARY}" || { echo "ERROR: BINARY build-arg is required" >&2; exit 1;
 mkdir -p /stage
 cp "/app/output/${BINARY}" "/stage/${BINARY}"
 ln -s "/usr/local/bin/${BINARY}" /stage/entrypoint
+# Always created so the runtime COPY below has a source for every binary.
+mkdir -p /stage-share
+if [ "${BINARY}" = "console" ]; then
+  mkdir -p /stage-share/console
+  cp -r /app/crates/icegate-console/static /stage-share/console/static
+fi
 EOF
 
 # ── Runtime (one binary per image) ──────────────────────────────────────────
@@ -114,6 +126,7 @@ LABEL org.opencontainers.image.title="icegate-${BINARY}" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 COPY --from=stager /stage/ /usr/local/bin/
+COPY --from=stager /stage-share/ /usr/local/share/icegate/
 
 # Numeric, because the image has no user database to resolve a name against.
 # 65532 is the distroless `nonroot` uid; the chart pins its own uid through

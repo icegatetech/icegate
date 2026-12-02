@@ -41,6 +41,13 @@ build:
         buildArgs:
           BINARY: catalog
         target: runtime
+    - image: ghcr.io/icegatetech/icegate-console
+      context: .
+      docker:
+        dockerfile: config/docker/release.Dockerfile
+        buildArgs:
+          BINARY: console
+        target: runtime
 
 manifests:
   kustomize:

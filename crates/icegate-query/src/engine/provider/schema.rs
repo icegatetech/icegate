@@ -15,24 +15,13 @@ use datafusion::prelude::SessionContext;
 use futures::future::try_join_all;
 use iceberg::{Catalog, NamespaceIdent};
 use iceberg_datafusion::IcebergStaticTableProvider;
+use icegate_common::WAL_SIGNALS;
 use icegate_common::schema::{COL_MAX_WEEK_MINUTE, COL_MIN_WEEK_MINUTE, COL_VALID_FROM, PRICES_KEY_COLUMNS};
 use icegate_queue::ParquetQueueReader;
 
 use super::WalQueryConfig;
 use super::iceberg_only::IcebergOnlyTableProvider;
 use super::table::IcegateTableProvider;
-
-/// Tables that have a corresponding WAL topic and therefore use the merged
-/// Iceberg + WAL provider. The slice value doubles as the WAL topic name —
-/// table name == topic name by convention. Tables not listed here (e.g.
-/// `events`, which has no WAL topic) fall through to the standard Iceberg-only
-/// provider.
-const WAL_MERGED_TABLES: &[&str] = &[
-    icegate_common::LOGS_TOPIC,
-    icegate_common::SPANS_TOPIC,
-    icegate_common::METRICS_TOPIC,
-    icegate_common::OPERATIONS_TOPIC,
-];
 
 /// SQL defining [`icegate_common::PRICES_EFFECTIVE_BY_TIME_OF_DAY_TABLE`]
 /// over the raw `prices` observation log.
@@ -127,7 +116,7 @@ impl std::fmt::Debug for IcegateSchemaProvider {
 impl IcegateSchemaProvider {
     /// Creates a new schema provider for the given namespace.
     ///
-    /// Tables listed in [`WAL_MERGED_TABLES`] are wrapped in
+    /// Tables listed in [`WAL_SIGNALS`] are wrapped in
     /// [`IcegateTableProvider`] (merged Iceberg + WAL). All other tables use
     /// `IcebergStaticTableProvider` inside [`IcebergOnlyTableProvider`].
     ///
@@ -155,19 +144,22 @@ impl IcegateSchemaProvider {
             async move {
                 // Look up the WAL topic in the allowlist; absence routes the
                 // table through the standard Iceberg-only provider.
-                let provider: Arc<dyn TableProvider> =
-                    if let Some(topic) = WAL_MERGED_TABLES.iter().copied().find(|t| *t == name) {
-                        // WAL-backed table: use our merged provider
-                        let table_ident = iceberg::TableIdent::new(namespace, name.clone());
-                        let provider =
-                            IcegateTableProvider::try_new(catalog, table_ident, topic, wal_reader, wal_config).await?;
-                        Arc::new(provider)
-                    } else {
-                        // Other tables: standard Iceberg static provider
-                        let table = catalog.load_table(ident).await?;
-                        let provider = IcebergStaticTableProvider::try_new_from_table(table).await?;
-                        Arc::new(IcebergOnlyTableProvider::new(Arc::new(provider)))
-                    };
+                let provider: Arc<dyn TableProvider> = if let Some(topic) = WAL_SIGNALS
+                    .iter()
+                    .find(|signal| signal.table == name)
+                    .map(|signal| signal.topic)
+                {
+                    // WAL-backed table: use our merged provider
+                    let table_ident = iceberg::TableIdent::new(namespace, name.clone());
+                    let provider =
+                        IcegateTableProvider::try_new(catalog, table_ident, topic, wal_reader, wal_config).await?;
+                    Arc::new(provider)
+                } else {
+                    // Other tables: standard Iceberg static provider
+                    let table = catalog.load_table(ident).await?;
+                    let provider = IcebergStaticTableProvider::try_new_from_table(table).await?;
+                    Arc::new(IcebergOnlyTableProvider::new(Arc::new(provider)))
+                };
                 Ok::<_, iceberg::Error>((name, provider))
             }
         }))
@@ -232,26 +224,13 @@ mod tests {
     use datafusion::datasource::MemTable;
     use datafusion::prelude::SessionContext;
 
-    use super::{
-        COL_VALID_FROM, COL_VALID_TO, PRICES_EFFECTIVE_BY_TIME_OF_DAY_SQL, PRICES_EFFECTIVE_SQL, WAL_MERGED_TABLES,
-    };
-
-    /// Guard against accidental drift in the WAL-merged table allowlist.
-    /// The dispatch in `IcegateSchemaProvider::try_new` keys off this slice;
-    /// removing an entry silently disables WAL merging for that table.
-    #[test]
-    fn wal_merged_tables_covers_logs_spans_metrics_and_operations() {
-        assert!(WAL_MERGED_TABLES.contains(&icegate_common::LOGS_TOPIC));
-        assert!(WAL_MERGED_TABLES.contains(&icegate_common::SPANS_TOPIC));
-        assert!(WAL_MERGED_TABLES.contains(&icegate_common::METRICS_TOPIC));
-        assert!(WAL_MERGED_TABLES.contains(&icegate_common::OPERATIONS_TOPIC));
-    }
+    use super::{COL_VALID_FROM, COL_VALID_TO, PRICES_EFFECTIVE_BY_TIME_OF_DAY_SQL, PRICES_EFFECTIVE_SQL, WAL_SIGNALS};
 
     /// `prices` has no WAL topic, so it must fall through to the plain Iceberg
     /// provider exactly as `events` does.
     #[test]
     fn prices_is_not_wal_merged() {
-        assert!(!WAL_MERGED_TABLES.contains(&icegate_common::PRICES_TABLE));
+        assert!(WAL_SIGNALS.iter().all(|signal| signal.table != icegate_common::PRICES_TABLE));
     }
 
     /// `valid_from` of the older and newer revisions of one key, and of the

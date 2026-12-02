@@ -23,7 +23,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::union::UnionExec;
 use iceberg::table::Table;
 use iceberg::{Catalog, TableIdent};
-use icegate_common::resolve_committed_offset;
+use icegate_common::{next_offset_to_shift, resolve_committed_offset};
 use icegate_queue::{ParquetQueueReader, QueueError, SegmentFile};
 use tokio_util::sync::CancellationToken;
 
@@ -158,9 +158,8 @@ impl TableProvider for IcegateTableProvider {
         };
 
         // 4. Build WAL scan plan
-        // Start from offset + 1 (or 0 if no offset found = fresh system)
         let wal_plan = if wal_enabled {
-            let wal_start = wal_offset.map_or(0, |o| o.saturating_add(1));
+            let wal_start = next_offset_to_shift(wal_offset);
             self.build_wal_plan(state, projection, filters, wal_start).await?
         } else {
             None

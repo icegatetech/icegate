@@ -1,0 +1,65 @@
+[package]
+name = "icegate-console"
+description = "Read-only web console for the IceGate Iceberg catalog, WAL queue, and shift status"
+readme = "../../README.md"
+keywords = ["iceberg", "observability", "console"]
+categories = ["database"]
+version = { workspace = true }
+rust-version = { workspace = true }
+edition = { workspace = true }
+authors = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "console"
+path = "src/main.rs"
+
+[dependencies]
+icegate-common = { workspace = true }
+icegate-queue = { workspace = true }
+
+# Read paths the console wraps in `ConsoleError`
+iceberg = { workspace = true }
+parquet = { workspace = true }
+object_store = { workspace = true }
+
+# Namespace identifiers as URL path segments
+percent-encoding = { workspace = true }
+
+# HTTP server; `fs` is enabled here rather than workspace-wide because only the
+# console serves files.
+axum = { workspace = true }
+tower-http = { workspace = true, features = ["fs"] }
+
+# Page rendering; `maud`'s `axum` feature makes `Markup` a response body.
+maud = { workspace = true }
+chrono = { workspace = true }
+
+# Error handling
+thiserror = { workspace = true }
+
+# CLI and configuration
+clap = { workspace = true }
+serde = { workspace = true }
+
+# Async runtime and logging
+futures = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+arrow = { workspace = true }
+# A paused clock, so a test of a timeout neither sleeps nor races the real clock.
+tokio = { workspace = true, features = ["test-util"] }
+# Implements `ObjectStore` for the listing-counting test store.
+async-trait = { workspace = true }
+serde_yaml = { workspace = true }
+tempfile = { workspace = true }
+tower = { workspace = true, features = ["util"] }
+# Collects a response body in the server tests.
+http-body-util = "0.1"

@@ -47,6 +47,7 @@ thiserror = { workspace = true }
 
 # Utilities
 bytes = { workspace = true }
+chrono = { workspace = true }
 lru = { workspace = true }
 
 [dev-dependencies]

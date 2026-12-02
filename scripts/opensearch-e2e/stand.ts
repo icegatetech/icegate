@@ -43,8 +43,18 @@ export function runCompose(args: string[], env: Record<string, string | undefine
 
 /** The part of `docker compose config --format json` the suite reads. */
 export type ComposeModel = {
-  services: Record<string, { image?: string; ports?: Array<{ target: number; published?: string }> }>;
+  services: Record<
+    string,
+    { image?: string; ports?: Array<{ target: number; published?: string }>; logging?: { driver?: string } }
+  >;
 };
+
+/**
+ * The profiles of the Dashboards variants `versions.spec.ts` starts. A command that must see
+ * those services too (`down`, `logs`, the Compose model of every service the suite starts)
+ * names them.
+ */
+export const VARIANT_PROFILES = ['--profile', 'upgrade', '--profile', 'strict'];
 
 /**
  * The stand's Compose model as `docker compose config` resolves it. Services gated behind a
