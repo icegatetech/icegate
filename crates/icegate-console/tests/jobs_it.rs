@@ -1141,7 +1141,9 @@ async fn job_page_shows_the_newest_run_and_every_kept_run_newest_first() {
         newest_summary.contains(&format!(r#"href="{job_url}/runs/3""#)),
         "{body}"
     );
-    assert!(newest_summary.contains(">ok</span>"), "{body}");
+    // No health label is asserted: the pool writes the three runs milliseconds apart, so the job
+    // turns quiet milliseconds after its last run, and the label depends on how soon the page is
+    // read. The rule itself is pinned by the health module's own tests.
     assert_eq!(collect_run_numbers(&body, job_url), [3, 2, 1], "{body}");
 }
 
