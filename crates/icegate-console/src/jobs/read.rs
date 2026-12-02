@@ -92,10 +92,12 @@ pub struct JobHistory {
 pub enum RunDetail {
     /// The run as its state object holds it.
     Kept(JobRun),
-    /// The store keeps the job but no longer this run: cleanup deleted it.
+    /// The store kept the job when it was listed, but no longer keeps this run: cleanup deleted
+    /// it.
     NoLongerKept {
-        /// Number of the newest run the store keeps, for the page to point to instead.
-        newest_iter: u64,
+        /// Number of the newest run the store still keeps, for the page to point to instead;
+        /// `None` when it keeps no other run of the job.
+        newest_iter: Option<u64>,
     },
 }
 
@@ -302,7 +304,8 @@ impl JobsReader {
     ///
     /// One listing of the job, and one read when the listing names the run. A run the store no
     /// longer keeps, including one deleted between the listing and the read, is
-    /// [`RunDetail::NoLongerKept`].
+    /// [`RunDetail::NoLongerKept`]. When that deleted run was the newest the listing named, the
+    /// job is listed a second time, so the newest run named instead is one the store still keeps.
     ///
     /// # Errors
     ///
@@ -333,13 +336,28 @@ impl JobsReader {
                         what: format!("run #{iter_num} of job {code}"),
                     });
                 }
-                return Ok(RunDetail::NoLongerKept { newest_iter });
+                return Ok(RunDetail::NoLongerKept {
+                    newest_iter: Some(newest_iter),
+                });
             };
-            Ok(kept_iterations
-                .store
-                .read_iteration(code, iteration, cancel)
-                .await?
-                .map_or(RunDetail::NoLongerKept { newest_iter }, RunDetail::Kept))
+            if let Some(run) = kept_iterations.store.read_iteration(code, iteration, cancel).await? {
+                return Ok(RunDetail::Kept(run));
+            }
+            if iter_num != newest_iter {
+                return Ok(RunDetail::NoLongerKept {
+                    newest_iter: Some(newest_iter),
+                });
+            }
+            // The listing's newest run is the one that went, so only a fresh listing can name
+            // another; cleanup may also have left none.
+            let newest_kept_iter = match service.list_kept_iterations(code, cancel).await {
+                Ok(relisted) => Some(relisted.newest.iter_num()).filter(|relisted_newest| *relisted_newest != iter_num),
+                Err(ConsoleError::NotFound { .. }) => None,
+                Err(error) => return Err(error),
+            };
+            Ok(RunDetail::NoLongerKept {
+                newest_iter: newest_kept_iter,
+            })
         })
         .await
     }

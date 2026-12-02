@@ -11,7 +11,7 @@ mod support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -34,8 +34,8 @@ use icegate_console::queue::read::LINK_CHECK_TIMEOUT;
 use icegate_console::server::{REQUEST_TIMEOUT, build_router};
 use jobmanager::{
     Baggage, DependencyTolerance, Error as JobError, JobCode, JobRun, JobStateReader, JobStatus, JobsManager,
-    JobsManagerBuilder, JobsManagerHandle, MetricsSink, NoopMetrics, TaskCode, TaskCondition, TaskDefinition,
-    TaskExecutor, TaskOutcome, TaskResolution, task_fn,
+    JobsManagerBuilder, JobsManagerHandle, MetricsSink, NoopMetrics, TaskCondition, TaskDefinition, TaskExecutor,
+    TaskOutcome, task_fn,
 };
 use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory};
@@ -197,44 +197,6 @@ async fn run_job_with_baggage(
     .await;
     wait_for_job(&pool, job).await;
     pool.shutdown().await.expect("pool stops");
-}
-
-/// Counts the refusals a pool stored, so a case stops the pool as soon as its refusals are in.
-///
-/// A refusal with attempts left is retried no sooner than jobmanager's `FAILED_TASK_RETRY_PAUSE`
-/// after it, so a case that stops the pool on the count reads the refusal, not the retry.
-struct RefusalCount {
-    count: watch::Sender<usize>,
-}
-
-impl RefusalCount {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            count: watch::Sender::new(0),
-        })
-    }
-
-    async fn wait_for(&self, refusals: usize) {
-        let mut receiver = self.count.subscribe();
-        tokio::time::timeout(WAIT_LIMIT, receiver.wait_for(|count| *count >= refusals))
-            .await
-            .expect("the refusals are stored within the wait limit")
-            .expect("the counter lives");
-    }
-}
-
-impl MetricsSink for RefusalCount {
-    fn record_task_processed(
-        &self,
-        _job_code: &JobCode,
-        _task_code: &TaskCode,
-        resolution: TaskResolution,
-        _duration: Duration,
-    ) {
-        if resolution == TaskResolution::Failed {
-            self.count.send_modify(|count| *count += 1);
-        }
-    }
 }
 
 /// A task executor that holds its task until the case releases it, ignoring its token: a lease
@@ -570,23 +532,17 @@ async fn jobs_page_lists_each_service_and_job_with_health() {
     let shift = store.storage("shift-state");
     let compaction = store.storage("compaction-state");
     run_completed_job(&shift, "steady").await;
-    let refusals = RefusalCount::new();
-    let flaky_pool = start_pool(
-        &compaction,
-        1,
-        Arc::clone(&refusals) as Arc<dyn MetricsSink>,
-        |builder| {
-            builder.job("flaky", |job| {
-                job.add_task(
-                    TaskDefinition::new("merge", TASK_TIMEOUT).with_max_attempts(3),
-                    refuse_every_time(),
-                );
-                job.max_iterations(1);
-            })
-        },
-    )
+    let flaky_pool = start_pool(&compaction, 1, Arc::new(NoopMetrics), |builder| {
+        builder.job("flaky", |job| {
+            job.add_task(
+                TaskDefinition::new("merge", TASK_TIMEOUT).with_max_attempts(3),
+                refuse_every_time(),
+            );
+            job.max_iterations(1);
+        })
+    })
     .await;
-    refusals.wait_for(1).await;
+    wait_for_run(&compaction, "flaky", |run| is_retry_pending(run, "merge")).await;
     flaky_pool.shutdown().await.expect("pool stops");
     let console = Console::start(Some(
         connect_section(vec![("shift", shift), ("compaction", compaction)], None).await,
@@ -1607,6 +1563,18 @@ fn find_culprit_code(run: &JobRun, now: chrono::DateTime<Utc>) -> Option<&str> {
     find_culprit(run, now).map(|task| task.code().as_str())
 }
 
+/// Whether the task of `run` coded `code` was refused and now waits out its retry pause.
+///
+/// A case waits for this stored condition rather than for a count of refusals: jobmanager retries
+/// a refusal once its `FAILED_TASK_RETRY_PAUSE` has passed, so a read timed by a count can land on
+/// the retry, and a count does not say which task was refused.
+fn is_retry_pending(run: &JobRun, code: &str) -> bool {
+    matches!(
+        find_task(run, code).condition(Utc::now()),
+        TaskCondition::RetryPending { .. }
+    )
+}
+
 /// The task of `run` coded `code`.
 fn find_task<'a>(run: &'a JobRun, code: &str) -> &'a jobmanager::TaskRun {
     run.tasks()
@@ -1620,8 +1588,7 @@ async fn culprit_ranks_stuck_over_failed_for_good_over_retrying() {
     let store = JobStore::start().await;
     let storage = store.storage("maintain-state");
     let held_task = HeldTask::new();
-    let refusals = RefusalCount::new();
-    let pool = start_pool(&storage, 3, Arc::clone(&refusals) as Arc<dyn MetricsSink>, |builder| {
+    let pool = start_pool(&storage, 3, Arc::new(NoopMetrics), |builder| {
         builder.job("ranked", |job| {
             job.add_task(TaskDefinition::new("held", HELD_TASK_TIMEOUT), held_task.executor());
             job.add_task(
@@ -1637,8 +1604,10 @@ async fn culprit_ranks_stuck_over_failed_for_good_over_retrying() {
     })
     .await;
     held_task.wait_until_started().await;
-    refusals.wait_for(2).await;
-    let run = read_newest_run(&storage, "ranked").await.expect("the run is stored");
+    let run = wait_for_run(&storage, "ranked", |run| {
+        find_task(run, "final").condition(Utc::now()) == TaskCondition::FailedForGood && is_retry_pending(run, "flaky")
+    })
+    .await;
     let read_at = Utc::now();
     held_task.release();
     pool.shutdown().await.expect("pool stops");
@@ -1681,8 +1650,7 @@ async fn culprit_in_trouble_outranks_the_slowest_task() {
     let store = JobStore::start().await;
     let storage = store.storage("maintain-state");
     let held_task = HeldTask::new();
-    let refusals = RefusalCount::new();
-    let pool = start_pool(&storage, 2, Arc::clone(&refusals) as Arc<dyn MetricsSink>, |builder| {
+    let pool = start_pool(&storage, 2, Arc::new(NoopMetrics), |builder| {
         builder.job("outranked", |job| {
             job.add_task(TaskDefinition::new("held", HELD_TASK_TIMEOUT), held_task.executor());
             job.add_task(
@@ -1694,8 +1662,7 @@ async fn culprit_in_trouble_outranks_the_slowest_task() {
     })
     .await;
     held_task.wait_until_started().await;
-    refusals.wait_for(1).await;
-    let run = read_newest_run(&storage, "outranked").await.expect("the run is stored");
+    let run = wait_for_run(&storage, "outranked", |run| is_retry_pending(run, "flaky")).await;
     held_task.release();
     pool.shutdown().await.expect("pool stops");
     let judged_at = find_task(&run, "held").started_at().expect("held task started") + JUDGED_LATER;
@@ -1904,6 +1871,12 @@ async fn run_cleaned_up_between_listing_and_read_is_no_longer_kept() {
         !body.contains(r#"role="alert""#),
         "a run gone after the listing named it is not a failure: {body}"
     );
+    // The listing named run #1 as the newest, and cleanup removed every run: there is none to
+    // point to instead, least of all #1.
+    assert!(
+        !body.contains(r#"href="/jobs/shift/cleaned/runs/"#),
+        "no run is linked: {body}"
+    );
 }
 
 #[tokio::test]
@@ -1976,11 +1949,16 @@ async fn run_page_orders_a_retried_task_by_its_first_start() {
 /// take, so a page that bounds its checks answers.
 const LINK_CHECK_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// What a page whose link checks run out may take beyond `LINK_CHECK_TIMEOUT`: its own
+/// reads of the job store and the catalog. A real clock, since the page reads a store and a
+/// catalog over the network, where a paused tokio clock would fire every timeout at once.
+const LINK_CHECK_MARGIN: Duration = Duration::from_secs(3);
+
 #[tokio::test]
 async fn run_page_does_not_wait_on_a_stalled_wal_listing_or_a_missing_table() {
     // The WAL holds the segment the baggage names, but its listing never answers; the table it
     // names is gone. Both checks only decide links: the page answers with the entries as text.
-    assert!(LINK_CHECK_REQUEST_TIMEOUT > LINK_CHECK_TIMEOUT);
+    assert!(LINK_CHECK_REQUEST_TIMEOUT > LINK_CHECK_TIMEOUT + LINK_CHECK_MARGIN);
     let store = JobStore::start().await;
     let storage = store.storage("shift-state");
     let console = Console::start_with_stalled_wal_listings(
@@ -2012,9 +1990,15 @@ async fn run_page_does_not_wait_on_a_stalled_wal_listing_or_a_missing_table() {
     )
     .await;
 
+    let requested_at = Instant::now();
     let (status, body) = console.get("/jobs/shift/committing/runs/1").await;
+    let answered_in = requested_at.elapsed();
 
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        answered_in < LINK_CHECK_TIMEOUT + LINK_CHECK_MARGIN,
+        "the stalled check gave up at its own timeout, not the request's: {answered_in:?}"
+    );
     let row = extract_row(&body, ">work</span>");
     assert!(
         row.contains(r#"<dd><span class="font-mono">#7</span> of <a href="/queue/logs">logs</a></dd>"#),

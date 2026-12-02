@@ -64,7 +64,8 @@ pub struct JobsConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobServiceConfig {
-    /// Name the console shows for the service. Unique among the services.
+    /// Name the console shows for the service. Unique among the services, and neither `.` nor
+    /// `..`, since it is a path segment of the service's job pages.
     pub label: String,
     /// Where the service keeps its job state. The `prefix` is required: it is the service's,
     /// not the console's, so there is no default to fall back to.
@@ -153,6 +154,14 @@ impl JobsConfig {
             if service.label.trim().is_empty() {
                 return Err(ConsoleError::Config(format!(
                     "jobs.services[{index}].label must not be empty"
+                )));
+            }
+            // The label is one path segment of the job pages, and a browser resolves a dot
+            // segment, even a percent-encoded one, before it requests the page.
+            if matches!(service.label.as_str(), "." | "..") {
+                return Err(ConsoleError::Config(format!(
+                    "jobs.services[{index}].label must not be {:?}: links to its jobs would lose it",
+                    service.label
                 )));
             }
             if !labels.insert(service.label.as_str()) {

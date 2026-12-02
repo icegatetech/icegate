@@ -182,6 +182,17 @@ fn jobs_block_rejects_a_blank_label() {
     expect_config_error(&body, "label");
 }
 
+/// A label is one segment of the job pages' paths, and a browser resolves a `.` or `..` segment,
+/// percent-encoded or not, before it requests the page: the link would reach another path.
+#[test]
+fn jobs_block_rejects_a_dot_segment_label() {
+    for label in [".", ".."] {
+        let body = JOBS_BODY.replace("label: GC", &format!("label: '{label}'"));
+
+        expect_config_error(&body, "jobs.services[2].label");
+    }
+}
+
 /// The console reads other services' state, so a missing prefix must not fall back to a guess.
 #[test]
 fn jobs_block_rejects_a_service_without_a_prefix() {

@@ -22,7 +22,7 @@ The console is an operator tool for one deployment.
 
 | Screen | Path | Shows |
 |--------|------|-------|
-| Pipeline | `/` | One row per signal, left to right as the data flows: the WAL topic with what waits in it, the shift as an arrow from topic to table carrying the shift state, and the table led by the age of its last shift commit. A signal whose read fails shows the failure in its own row and leaves the others intact. When the `jobs` block names its `shift_service`, the shift also links to the newest run of the signal's shift job; the link is resolved when followed, and answers not found while no store keeps a run of that job. |
+| Pipeline | `/` | One row per signal, left to right as the data flows: the WAL topic with what waits in it, the shift as an arrow from topic to table carrying the shift state, and the table led by the age of its last shift commit. A signal whose read fails shows the failure in its own row and leaves the others intact. When the `jobs` block names its `shift_service`, the shift also links to the newest run of the signal's shift job; the link is resolved when followed, and answers not found only when every store answers that it keeps no run of that job; when none keeps it and a store cannot be read, the link answers that store's failure instead, since the job may be in it. |
 | Queue | `/queue` | One summary per WAL topic. |
 | Topic | `/queue/{topic}` | The whole listing of one topic, newest first, paginated, and a link to the table it shifts into. Each segment is marked `shifted` or `pending` against the committed offset, and a shifted one names the snapshot that moved it while the table still records that. |
 | Segment | `/queue/{topic}/segments/{offset}` | The segment's object facts, whether it is shifted and by which snapshot, the segments beside it, and its Parquet footer. A segment below the oldest the WAL holds, or above the newest, gets a page saying so with a link to that segment; one missing from inside the WAL is shown as a failure. |
@@ -35,7 +35,7 @@ The console is an operator tool for one deployment.
 | Data file | `.../entries/{entry_index}` | One data file as the manifest records it, then its Parquet footer; when the file is gone or its footer unreadable, the record still shows and the footer's section says why. How the footer shows column statistics, including a bound the file does not record as exact, is documented on `render_statistic` in [`src/parquet_footer/view.rs`](src/parquet_footer/view.rs). |
 | Jobs | `/jobs` | One table of every configured service's jobs, grouped by service in configuration order: each job's latest run with its age, status and [health](#health), and the task to read first (the one in the worst trouble, or else the slowest) with its last error and trace. A service whose store cannot be read shows the failure in its own group, and a job whose newest run cannot be read in its own row; the others render. Present only with a `jobs` block, as is its sidebar entry. |
 | Job | `/jobs/{service}/{job}` | The newest run summarized, with its health, then every run the store keeps, newest first, paginated, each linking to its run. |
-| Run | `.../runs/{iteration}` | The run's own fields, then its tasks in the order they first started, never-started tasks last: each one's condition, attempts, last error, [what it worked on](#what-a-task-worked-on), timings, lease holder, dependencies and [baggage](#baggage), which carries its trace; then each task's input and output, expandable. A run that cleanup removed answers 404 with a link to the newest run; a run newer than the newest is not found. |
+| Run | `.../runs/{iteration}` | The run's own fields, then its tasks in the order they first started, never-started tasks last: each one's condition, attempts, last error, [what it worked on](#what-a-task-worked-on), timings, lease holder, dependencies and [baggage](#baggage), which carries its trace; then each task's input and output, expandable. A run that cleanup removed answers 404 with a link to the newest run the store still keeps, or with none when cleanup left no other; a run newer than the newest is not found. |
 | Newest run | `/jobs/newest-run?job={job}` | Redirects to the newest run of the job, in the first configured service whose store keeps it: the pipeline's way to a shift job without reading job state itself. |
 | Run task | `/jobs/run?job={job}&iteration={n}&task={id}` | Redirects to the task's row on the page of the requested run, in the first configured service whose store keeps the job: the snapshot page's way to the task that wrote it without reading job state itself. A missing or unparseable parameter is a 400. |
 
@@ -131,7 +131,9 @@ A task's payloads are decoded by its code with the shared payload types of `iceg
 commit's last offset, a compaction's table, partition and input files. A shift's segments read
 as runs of consecutive offsets (the payload lists every offset). What a payload names is shown
 as text: what a task links to comes from its [baggage](#baggage). A payload that does not decode
-is shown shortened, with a button that copies it whole, and marked `raw`, never as a guess.
+is shown as text, shortened, with a button that copies that text whole, and marked `raw`, never
+as a guess. Bytes that are not UTF-8 show as replacement characters, so the copy is the text
+shown, not the payload's bytes.
 
 ### Baggage
 
