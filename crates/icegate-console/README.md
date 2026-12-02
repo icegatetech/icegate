@@ -22,7 +22,7 @@ The console is an operator tool for one deployment.
 
 | Screen | Path | Shows |
 |--------|------|-------|
-| Pipeline | `/` | One row per signal, left to right as the data flows: the WAL topic with what waits in it, the shift as an arrow from topic to table carrying the shift state, and the table led by the age of its last shift commit. A signal whose read fails shows the failure in its own row and leaves the others intact. When the `jobs` block names its `shift_service`, the shift also links to the newest run of the signal's shift job; the link is resolved when followed, and answers not found while no store keeps a run of that job. |
+| Pipeline | `/` | One row per signal, left to right as the data flows: the WAL topic with what waits in it, the shift as an arrow from topic to table carrying the shift state, and the table led by the age of its last shift commit. A signal whose read fails shows the failure in its own row and leaves the others intact. When the `jobs` block names its `shift_service`, the shift also links to the newest run of the signal's shift job; the link is resolved when followed, and answers not found only when every store answers that it keeps no run of that job; when none keeps it and a store cannot be read, the link answers that store's failure instead, since the job may be in it. |
 | Queue | `/queue` | One summary per WAL topic. |
 | Topic | `/queue/{topic}` | The whole listing of one topic, newest first, paginated, and a link to the table it shifts into. Each segment is marked `shifted` or `pending` against the committed offset, and a shifted one names the snapshot that moved it while the table still records that. |
 | Segment | `/queue/{topic}/segments/{offset}` | The segment's object facts, whether it is shifted and by which snapshot, the segments beside it, and its Parquet footer. A segment below the oldest the WAL holds, or above the newest, gets a page saying so with a link to that segment; one missing from inside the WAL is shown as a failure. |
@@ -130,8 +130,9 @@ A task's payloads are decoded by its code with the shared payload types of `iceg
 commit's last offset, a compaction's table, partition and input files. A shift's segments read
 as runs of consecutive offsets, each end of a run linking to its segment while the WAL holds it
 (the payload lists every offset), and a commit's offset links to the snapshot that recorded it
-while the table holds it. A payload that does not decode is shown shortened, with a button that copies it
-whole, and marked `raw`, never as a guess.
+while the table holds it. A payload that does not decode is shown as text, shortened, with a button that copies that
+text whole, and marked `raw`, never as a guess. Bytes that are not UTF-8 show as replacement
+characters, so the copy is the text shown, not the payload's bytes.
 
 ### Traces
 
