@@ -35,7 +35,7 @@ use jobmanager::{
     TaskOutcome, task_fn,
 };
 use object_store::path::Path as StorePath;
-use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory};
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload, memory::InMemory};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
@@ -226,12 +226,7 @@ async fn read_newest_run(storage: &JobsStorageConfig, job: &str) -> Option<JobRu
 /// picks.
 async fn reorder_stored_tasks(store: &JobStore, job_prefix: &str, leading_codes: &[&str]) {
     let object_store = store.object_store();
-    let keys: Vec<StorePath> = object_store
-        .list(Some(&StorePath::from(job_prefix)))
-        .map_ok(|object| object.location)
-        .try_collect()
-        .await
-        .expect("the job's state objects list");
+    let keys = list_state_objects(object_store.as_ref(), job_prefix).await;
     let [key] = keys.as_slice() else {
         panic!("one state object under {job_prefix}, got {keys:?}");
     };
@@ -257,6 +252,51 @@ async fn reorder_stored_tasks(store: &JobStore, job_prefix: &str, leading_codes:
         .put(key, reordered_state.into())
         .await
         .expect("the reordered state is written back");
+}
+
+/// The keys of the state objects `object_store` keeps under `job_prefix`.
+async fn list_state_objects(object_store: &dyn ObjectStore, job_prefix: &str) -> Vec<StorePath> {
+    object_store
+        .list(Some(&StorePath::from(job_prefix)))
+        .map_ok(|object| object.location)
+        .try_collect()
+        .await
+        .expect("the job's state objects list")
+}
+
+/// The one state object `store` keeps under `job_prefix`, captured once the newest run of `job`
+/// under `storage` reads as one `is_ready` accepts: its key, and its body as the pool wrote it.
+///
+/// The body is that of the version the run was read from: the object's version is the same before
+/// and after the run is read. A case writes the body back once its pool has stopped, because a
+/// shutdown cancels the save of an execution it interrupts, so a retry the pool started after the
+/// capture can stay stored as running.
+async fn capture_state_object(
+    store: &JobStore,
+    storage: &JobsStorageConfig,
+    job_prefix: &str,
+    job: &str,
+    is_ready: impl Fn(&JobRun) -> bool + Send + Sync,
+) -> (StorePath, PutPayload) {
+    let object_store = store.object_store();
+    tokio::time::timeout(WAIT_LIMIT, async {
+        loop {
+            if let [key] = list_state_objects(object_store.as_ref(), job_prefix).await.as_slice() {
+                let state = object_store.get(key).await.expect("the state object reads");
+                let read_version = state.meta.e_tag.clone().expect("the store names each version of an object");
+                let state_body = state.bytes().await.expect("the state object's body reads");
+                if let Some(run) = read_newest_run(storage, job).await
+                    && is_ready(&run)
+                    && object_store.head(key).await.expect("the state object is described").e_tag == Some(read_version)
+                {
+                    return (key.clone(), PutPayload::from(state_body));
+                }
+            }
+            tokio::time::sleep(POLL_PAUSE).await;
+        }
+    })
+    .await
+    .expect("the run reaches the awaited state within the wait limit")
 }
 
 /// Waits until the newest run of `job` under `storage` is one `is_ready` accepts, and returns it.
@@ -500,8 +540,17 @@ async fn jobs_page_lists_each_service_and_job_with_health() {
         })
     })
     .await;
-    wait_for_run(&compaction, "flaky", |run| is_retry_pending(run, "merge")).await;
+    let (state_key, pool_written_state) =
+        capture_state_object(&store, &compaction, "compaction-state/flaky", "flaky", |run| {
+            is_retry_pending(run, "merge")
+        })
+        .await;
     flaky_pool.shutdown().await.expect("pool stops");
+    store
+        .object_store()
+        .put(&state_key, pool_written_state)
+        .await
+        .expect("the captured state is written back");
     let console = Console::start(Some(
         connect_section(vec![("shift", shift), ("compaction", compaction)], None).await,
     ))
