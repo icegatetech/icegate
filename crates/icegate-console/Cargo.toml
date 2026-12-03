@@ -68,10 +68,10 @@ tower = { workspace = true, features = ["util"] }
 # Collects a response body in the server tests.
 http-body-util = "0.1"
 # The jobs tests write job state with a real pool into an S3-compatible container. The pool and
-# its `storage-s3` and `trace-otel` features come with the `jobmanager` dependency above.
+# its `storage-s3` feature come with the `jobmanager` dependency above.
 icegate-common = { workspace = true, features = ["testing"] }
-# A tracer whose spans carry real trace ids, under the layer the pool's executions record theirs
-# from; nothing is exported.
+# A tracer whose spans carry real trace ids, under the layer the start hook reads an execution's
+# trace id from; nothing is exported.
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 tracing-opentelemetry = { workspace = true }

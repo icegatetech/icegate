@@ -1,18 +1,20 @@
 //! One job's page (`/jobs/{service}/{job}`), and the way to a job's newest run from a page that
-//! knows only its code (`/jobs/newest-run`).
+//! knows only its code (`/jobs/newest-run`), and to a task of a given run (`/jobs/run`).
 
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use chrono::{DateTime, Utc};
-use jobmanager::{IterationListing, JobCode};
+use jobmanager::{IterationListing, JobCode, Uuid};
 use maud::{Markup, html};
 use serde::Deserialize;
 
 use super::{
-    CULPRIT_LABEL, build_job_url, build_page, build_run_url, find_section, format_run_number, judge_run_health,
-    measure_read_budget, render_culprit, render_health, render_last_error, render_trace_link,
+    CULPRIT_LABEL, build_job_url, build_page, build_run_url, build_task_anchor, find_section, format_run_number,
+    judge_run_health, measure_read_budget, render_culprit, render_health, render_last_error, render_trace_link,
 };
+use crate::error::ConsoleError;
 use crate::jobs::{JobHistory, find_culprit};
 use crate::server::AppState;
 use crate::web::format::{OptionalValue, format_bytes, format_count, format_timestamp, render_time_and_age};
@@ -178,6 +180,60 @@ pub async fn show_newest_run(
     };
     match newest_run_lookup.await {
         Ok(run_url) => Redirect::to(&run_url).into_response(),
+        Err(error) => respond_error(&headers, &page, &spec, &error),
+    }
+}
+
+/// The query of `/jobs/run`.
+#[derive(Debug, Deserialize)]
+pub struct RunResolverQuery {
+    /// Code of the job that ran the task.
+    job: String,
+    /// Number of the run the task belongs to.
+    iteration: u64,
+    /// Id of the task.
+    task: Uuid,
+}
+
+/// Answer `GET /jobs/run?job={code}&iteration={n}&task={id}`: a redirect (303) to the row of task
+/// `id` on the page of run `n` of the job `code`.
+///
+/// The service is the first configured one whose store keeps the job. The resolver serves a page
+/// that knows a task but not its service, so that page reads no job state: a snapshot names the
+/// task that wrote it in its summary properties. The redirect goes to the run asked for, not the
+/// newest, so a run the store no longer keeps is answered by its run page. A missing or
+/// unparseable parameter answers 400, a job no store keeps 404, with the failure of a store that
+/// could not be read instead when there was one.
+pub async fn show_run_resolver(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    query: Result<Query<RunResolverQuery>, QueryRejection>,
+) -> Response {
+    let spec = PanelSpec {
+        title: "Task of a run".to_string(),
+        read_at: Utc::now(),
+        refresh_url: None,
+        ancestors: vec![Area::Jobs.to_ancestor()],
+    };
+    let page = build_page(&state, spec.title.clone());
+    let run_lookup = async {
+        let Query(query) = query.map_err(|rejection| ConsoleError::BadRequest {
+            reason: rejection.body_text(),
+        })?;
+        let code = JobCode::new(query.job);
+        let section = find_section(&state)?;
+        let location = section
+            .reader
+            .find_newest_run(&code, measure_read_budget(&state), &state.shutdown)
+            .await?;
+        Ok(format!(
+            "{}#{}",
+            build_run_url(location.service, &code, query.iteration),
+            build_task_anchor(query.task)
+        ))
+    };
+    match run_lookup.await {
+        Ok(task_url) => Redirect::to(&task_url).into_response(),
         Err(error) => respond_error(&headers, &page, &spec, &error),
     }
 }

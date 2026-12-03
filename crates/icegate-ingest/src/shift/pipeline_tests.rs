@@ -9,16 +9,18 @@
 use std::{sync::Arc, time::Duration};
 
 use iceberg::arrow::schema_to_arrow_schema;
-use icegate_common::parquet_encoding::{LOGS_BLOOM_COLUMNS, LOGS_COLUMN_ENCODINGS};
+use icegate_common::{
+    LOGS_TABLE,
+    parquet_encoding::{LOGS_BLOOM_COLUMNS, LOGS_COLUMN_ENCODINGS},
+};
 use icegate_queue::QueueReader;
 use jobmanager::{JobCode, JobsManager, TaskDefinition, TaskExecutor, TaskOutcome, task_fn};
 use opentelemetry::metrics::MeterProvider;
 use opentelemetry_sdk::metrics::InMemoryMetricExporter;
-use uuid::Uuid;
 
 use super::{
-    CURRENT_PLANNER_PARTITION_SPEC, CommitExecutor, CommitInput, PlanExecutor, SHIFT_COMMIT_TASK_CODE,
-    SHIFT_PLAN_TASK_CODE, SHIFT_TASK_CODE, ShiftConfig, ShiftExecutor,
+    CommitExecutor, CommitInput, PlanExecutor, SHIFT_COMMIT_TASK_CODE, SHIFT_PLAN_TASK_CODE, SHIFT_TASK_CODE,
+    ShiftConfig, ShiftExecutor, ShiftJobSpec,
     commit_runner::CommitTaskRunnerImpl,
     iceberg_storage::{IcebergStorage, Storage, writer_max_parquet_bytes},
     instrumentation::{
@@ -29,9 +31,9 @@ use super::{
     shift_runner::ShiftTaskRunnerImpl,
     test_utils::{
         IcebergStorageWithHistory, LogOutputRow, RecordingStorage, StorageCall, StorageFault, WalQueueReader,
-        WalSegment, assert_parquet_row_group_bounds_match_sorted_rows, expected_row_bodies, generous_timeouts,
-        log_sort_key_cmp, logs_ingest_batch_with_schema, read_parquet_output_rows, row_bodies_from_batches,
-        tenant_ids_from_batches, two_tenant_ingest_batches_with_schema,
+        WalSegment, assert_parquet_row_group_bounds_match_sorted_rows, build_logs_job_spec, expected_row_bodies,
+        generous_timeouts, log_sort_key_cmp, logs_ingest_batch_with_schema, read_parquet_output_rows,
+        row_bodies_from_batches, tenant_ids_from_batches, two_tenant_ingest_batches_with_schema,
     },
 };
 use crate::{
@@ -84,7 +86,7 @@ async fn run_shift_job<Q, S>(
     queue_reader: Arc<Q>,
     storage: Arc<S>,
     shift_config: Arc<ShiftConfig>,
-    table: &str,
+    table: &'static str,
     max_iterations: u64,
 ) -> InMemoryMetricExporter
 where
@@ -102,8 +104,11 @@ where
             Arc::clone(&storage),
             Arc::clone(&shift_config),
             timeouts,
-            table,
-            &CURRENT_PLANNER_PARTITION_SPEC,
+            &ShiftJobSpec {
+                topic: table,
+                table,
+                ..build_logs_job_spec()
+            },
         )),
         metrics.clone(),
         table,
@@ -747,8 +752,7 @@ async fn the_pipeline_commits_sorted_parquet_and_records_the_wal_offset() {
     // `IcebergTableMetadata::create` in `icegate-catalog-s3/src/domain/root.rs`). So the
     // fixture batches must be built against the table's own committed schema, not a freshly
     // derived one — see `two_tenant_wal_segments_with_schema`.
-    let table_name = format!("logs_e2e_{}", Uuid::new_v4().simple());
-    let (catalog, table) = super::test_utils::create_logs_table(&table_name).await;
+    let (catalog, table) = super::test_utils::create_logs_table(LOGS_TABLE).await;
     let table_arrow_schema = schema_to_arrow_schema(table.metadata().current_schema()).expect("table arrow schema");
     let wal_segments = two_tenant_wal_segments_with_schema(&table_arrow_schema);
     let queue_reader = Arc::new(WalQueueReader::new(&wal_segments));
@@ -758,7 +762,7 @@ async fn the_pipeline_commits_sorted_parquet_and_records_the_wal_offset() {
     let shift_config = Arc::new(shift_config);
     let storage = Arc::new(IcebergStorageWithHistory::new(IcebergStorage::new(
         Arc::clone(&catalog),
-        table_name.clone(),
+        LOGS_TABLE,
         shift_config.as_ref(),
         writer_max_parquet_bytes(shift_config.read.upper_bound_input_mb_per_task * 1024 * 1024),
         LOGS_BLOOM_COLUMNS,
@@ -769,7 +773,7 @@ async fn the_pipeline_commits_sorted_parquet_and_records_the_wal_offset() {
         queue_reader,
         Arc::clone(&storage),
         Arc::clone(&shift_config),
-        &table_name,
+        LOGS_TABLE,
         1,
     )
     .await;
@@ -825,7 +829,7 @@ async fn the_pipeline_commits_sorted_parquet_and_records_the_wal_offset() {
     let current_table = catalog
         .load_table(&iceberg::TableIdent::new(
             iceberg::NamespaceIdent::new(icegate_common::ICEGATE_NAMESPACE.to_string()),
-            table_name,
+            LOGS_TABLE.to_string(),
         ))
         .await
         .expect("current logs table");
@@ -863,8 +867,7 @@ async fn a_pathologically_small_writer_budget_rolls_the_shift_task_over_several_
     // The table is created before the WAL fixture — see the comment in
     // `the_pipeline_commits_sorted_parquet_and_records_the_wal_offset` for why the batch must
     // carry the table's own committed field ids rather than a freshly derived schema's.
-    let table_name = format!("logs_failover_{}", Uuid::new_v4().simple());
-    let (catalog, table) = super::test_utils::create_logs_table(&table_name).await;
+    let (catalog, table) = super::test_utils::create_logs_table(LOGS_TABLE).await;
     let table_arrow_schema = schema_to_arrow_schema(table.metadata().current_schema()).expect("table arrow schema");
 
     let ingest_segment = logs_ingest_batch_with_schema(
@@ -892,7 +895,7 @@ async fn a_pathologically_small_writer_budget_rolls_the_shift_task_over_several_
     let shift_config = Arc::new(shift_config);
     let storage = Arc::new(IcebergStorageWithHistory::new(IcebergStorage::new(
         Arc::clone(&catalog),
-        table_name.clone(),
+        LOGS_TABLE,
         shift_config.as_ref(),
         // 2 bytes: every row group the rolling writer flushes overshoots it and starts a new file.
         writer_max_parquet_bytes(1),
@@ -904,7 +907,7 @@ async fn a_pathologically_small_writer_budget_rolls_the_shift_task_over_several_
         queue_reader,
         Arc::clone(&storage),
         Arc::clone(&shift_config),
-        &table_name,
+        LOGS_TABLE,
         1,
     )
     .await;

@@ -20,7 +20,7 @@ use crate::catalog::web::{
 };
 use crate::config::HttpConfig;
 use crate::error::ConsoleError;
-use crate::jobs::web::{JobsSection, show_job, show_jobs, show_newest_run, show_run};
+use crate::jobs::web::{JobsSection, show_job, show_jobs, show_newest_run, show_run, show_run_resolver};
 use crate::pipeline::PipelineReader;
 use crate::pipeline::web::show_pipeline;
 use crate::queue::WalReader;
@@ -107,6 +107,7 @@ pub fn build_router(state: AppState, static_dir: &Path) -> Router {
         // One segment after `/jobs`, where no job or run page sits, so it shadows none of them
         // whatever a service is labelled.
         .route("/jobs/newest-run", get(show_newest_run))
+        .route("/jobs/run", get(show_run_resolver))
         .route("/jobs/{service}/{job}", get(show_job))
         .route("/jobs/{service}/{job}/runs/{iteration}", get(show_run))
         // `route_layer` bounds only the screens above; the routes added below stay unbounded.

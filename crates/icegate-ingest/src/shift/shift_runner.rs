@@ -550,6 +550,7 @@ mod tests {
     };
     use icegate_common::{
         OPERATIONS_TABLE, OPERATIONS_TOPIC,
+        job_baggage::TaskIdentity,
         parquet_encoding::{OPERATIONS_BLOOM_COLUMNS, OPERATIONS_COLUMN_ENCODINGS},
         resolve_committed_offset,
         schema::{
@@ -577,7 +578,7 @@ mod tests {
         shift::{
             IcebergStorage, PlannedRowGroup, SegmentToRead, ShiftInput, ShiftOutput,
             executor::TaskStatus,
-            iceberg_storage::{Storage, WriteTarget, WrittenDataFiles},
+            iceberg_storage::{CommittedSnapshot, Storage, WriteTarget, WrittenDataFiles},
             instrumentation::StorageWithMetrics,
             pipeline_it_tests::{
                 build_catalog, create_table, decode_evaluations, evaluated_traces_request, expected_stored_evaluations,
@@ -1031,8 +1032,9 @@ mod tests {
             _data_files: Vec<iceberg::spec::DataFile>,
             _record_type: &str,
             _last_offset: u64,
+            _writer: &TaskIdentity,
             _cancel_token: &CancellationToken,
-        ) -> Result<usize> {
+        ) -> Result<CommittedSnapshot> {
             panic!("commit is not expected in shift runner tests");
         }
     }
@@ -1214,7 +1216,6 @@ mod tests {
                     row_groups: planned_row_groups(&segment_3, &[0]),
                 },
             ],
-            trace_context: None,
         };
         let cancel = CancellationToken::new();
 
@@ -1265,7 +1266,6 @@ mod tests {
                 segment_offset: 1,
                 row_groups: planned_row_groups(&segment_1, &[0, 1]),
             }],
-            trace_context: None,
         };
         let cancel = CancellationToken::new();
 
@@ -1316,7 +1316,6 @@ mod tests {
                 segment_offset: 1,
                 row_groups: planned_row_groups(&segment_1, &[0, 1]),
             }],
-            trace_context: None,
         };
         let cancel = CancellationToken::new();
 
@@ -1374,7 +1373,6 @@ mod tests {
                 segment_offset: 1,
                 row_groups: planned_row_groups(&segment, &[0]),
             }],
-            trace_context: None,
         };
 
         let result = runner
@@ -1422,7 +1420,6 @@ mod tests {
                 segment_offset: 1,
                 row_groups: planned_row_groups(&segment, &[0]),
             }],
-            trace_context: None,
         };
 
         let failure = runner
@@ -1477,7 +1474,6 @@ mod tests {
                 segment_offset: 1,
                 row_groups: planned_row_groups(batches, &row_group_idxs),
             }],
-            trace_context: None,
         }
     }
 
@@ -1772,7 +1768,6 @@ mod tests {
                         segment_offset: 0,
                         row_groups: planned_row_groups,
                     }],
-                    trace_context: None,
                 },
                 &cancel,
             )
@@ -1786,7 +1781,13 @@ mod tests {
             .await
             .expect("data files of the shift output");
         storage
-            .commit(data_files, OPERATIONS_TABLE, 0, &cancel)
+            .commit(
+                data_files,
+                OPERATIONS_TABLE,
+                0,
+                &TaskIdentity::new("shift_operations", 1, uuid::Uuid::nil()),
+                &cancel,
+            )
             .await
             .expect("commit the shift output");
 
@@ -1858,7 +1859,6 @@ mod tests {
                     row_groups: planned_row_groups(&segment_3, &[0]),
                 },
             ],
-            trace_context: None,
         };
         let cancel = CancellationToken::new();
 
@@ -1918,7 +1918,6 @@ mod tests {
                 segment_offset: 1,
                 row_groups: planned_row_groups(&planned_segment, &[0]),
             }],
-            trace_context: None,
         };
 
         let Err(err) = runner.shift_segments(input, &CancellationToken::new()).await else {
@@ -1959,7 +1958,6 @@ mod tests {
                 segment_offset: 1,
                 row_groups: planned_row_groups(&planned_segment, &[0]),
             }],
-            trace_context: None,
         };
 
         let Err(err) = runner.shift_segments(input, &CancellationToken::new()).await else {
@@ -2004,7 +2002,6 @@ mod tests {
                 segment_offset: 1,
                 row_groups: planned_row_groups(&planned_segment, &[0]),
             }],
-            trace_context: None,
         };
 
         let Err(err) = runner.shift_segments(input, &CancellationToken::new()).await else {
@@ -2060,7 +2057,6 @@ mod tests {
                     row_groups: planned_row_groups(&segment_3, &[0]),
                 },
             ],
-            trace_context: None,
         };
         let cancel = CancellationToken::new();
 
@@ -2107,7 +2103,6 @@ mod tests {
                 segment_offset: 1,
                 row_groups: planned_row_groups(&segment_1, &[0, 1, 2]),
             }],
-            trace_context: None,
         };
         let cancel = CancellationToken::new();
 
@@ -2211,7 +2206,6 @@ mod tests {
                     row_groups: planned_row_groups(&segments[5], &[0]),
                 },
             ],
-            trace_context: None,
         };
         let cancel = CancellationToken::new();
 
@@ -2283,7 +2277,6 @@ mod tests {
                     row_groups: planned_row_groups(&segments[2], &[0]),
                 },
             ],
-            trace_context: None,
         };
         let cancel = CancellationToken::new();
 
@@ -2449,7 +2442,6 @@ mod tests {
                     row_groups: planned_row_groups(&segments[3], &[0]),
                 },
             ],
-            trace_context: None,
         };
         let cancel = CancellationToken::new();
         let cancel_for_task = cancel.clone();

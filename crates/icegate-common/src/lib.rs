@@ -144,6 +144,8 @@ pub mod config;
 pub mod error;
 /// Shared Iceberg Parquet write pipeline (Arrow batches → data files).
 pub mod iceberg_write;
+/// Baggage keys of the job tasks and the task identity a snapshot summary names.
+pub mod job_baggage;
 /// Task payloads and task codes of the shift and compaction jobs.
 pub mod job_payload;
 /// Job-state storage settings shared by every service that runs a jobmanager pool.

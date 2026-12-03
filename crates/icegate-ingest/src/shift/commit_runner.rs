@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use icegate_common::job_payload::{CommitInput, ShiftOutput};
+use icegate_common::{
+    job_baggage::{SNAPSHOT_ID_KEY, TaskIdentity, format_snapshot_id, record_execution_baggage},
+    job_payload::{CommitInput, ShiftOutput},
+};
 use icegate_queue::Topic;
 use jobmanager::{Error, TaskContext};
 
@@ -187,10 +190,17 @@ where
                 CommitTaskFailure::new(CommitFailureReason::GetDataFiles, Error::Other(err.to_string()))
             })?;
 
-        self.storage
-            .commit(data_files, &self.topic, input.last_offset, cancel_token)
+        let writer = TaskIdentity::from_task_context(ctx);
+        let committed_snapshot = self
+            .storage
+            .commit(data_files, &self.topic, input.last_offset, &writer, cancel_token)
             .await
             .map_err(|err| CommitTaskFailure::new(CommitFailureReason::Commit, Error::Other(err.to_string())))?;
+        record_execution_baggage(
+            ctx,
+            SNAPSHOT_ID_KEY,
+            &format_snapshot_id(committed_snapshot.snapshot_id),
+        );
 
         Ok(CommitResult {
             status: TaskStatus::Ok,

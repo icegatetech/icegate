@@ -12,6 +12,13 @@ pub enum ConsoleError {
         what: String,
     },
 
+    /// The request names no valid thing: a required query parameter is missing or unparseable.
+    #[error("bad request: {reason}")]
+    BadRequest {
+        /// What is wrong with the request, in the words the page shows.
+        reason: String,
+    },
+
     /// The Iceberg catalog could not be read.
     #[error("catalog error: {0}")]
     Catalog(#[from] iceberg::Error),
@@ -66,6 +73,7 @@ impl ConsoleError {
     pub const fn status(&self) -> StatusCode {
         match self {
             Self::NotFound { .. } => StatusCode::NOT_FOUND,
+            Self::BadRequest { .. } => StatusCode::BAD_REQUEST,
             Self::Config(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Catalog(_)
             | Self::Queue(_)
@@ -90,6 +98,9 @@ mod tests {
         let not_found = ConsoleError::NotFound {
             what: "table".to_string(),
         };
+        let bad_request = ConsoleError::BadRequest {
+            reason: "no job".to_string(),
+        };
         let config = ConsoleError::Config("bad".to_string());
         let read = ConsoleError::Io(std::io::Error::other("disk"));
         let job_state = ConsoleError::JobState(jobmanager::Error::Other("bucket denied".to_string()));
@@ -98,6 +109,7 @@ mod tests {
         };
 
         assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+        assert_eq!(bad_request.status(), StatusCode::BAD_REQUEST);
         assert_eq!(config.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(read.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(job_state.status(), StatusCode::BAD_GATEWAY);

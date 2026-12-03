@@ -5,7 +5,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use icegate_common::merge::MergePosition;
+use icegate_common::{job_baggage::TaskIdentity, merge::MergePosition};
 use icegate_queue::{ExtractField, QueueReader, RecordBatchStream, SegmentsPlan, Topic};
 use jobmanager::{Error, TaskContext};
 use tokio_util::sync::CancellationToken;
@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     commit_runner::{CommitResult, CommitTaskFailure, CommitTaskRunner},
     executor::TaskStatus,
-    iceberg_storage::{Storage, WrittenDataFiles},
+    iceberg_storage::{CommittedSnapshot, Storage, WrittenDataFiles},
     plan_runner::{PlanTaskResult, PlanTaskRunner},
     row_groups_merger::{RowGroupsMergerObserver, WalMergePosition},
     shift_runner::{ShiftTaskFailure, ShiftTaskFailureReason, ShiftTaskResult, ShiftTaskRunner},
@@ -473,10 +473,14 @@ where
         data_files: Vec<iceberg::spec::DataFile>,
         record_type: &str,
         last_offset: u64,
+        writer: &TaskIdentity,
         cancel_token: &CancellationToken,
-    ) -> crate::error::Result<usize> {
+    ) -> crate::error::Result<CommittedSnapshot> {
         let start = Instant::now();
-        let result = self.inner.commit(data_files, record_type, last_offset, cancel_token).await;
+        let result = self
+            .inner
+            .commit(data_files, record_type, last_offset, writer, cancel_token)
+            .await;
         self.metrics.record_commit_duration(
             start.elapsed(),
             &self.topic,

@@ -113,15 +113,6 @@ impl ShiftHistory {
     pub fn find_commit(&self, snapshot_id: i64) -> Option<&ShiftCommit> {
         self.commits.iter().find(|commit| commit.snapshot_id == snapshot_id)
     }
-
-    /// The oldest commit the table still holds that recorded `offset` as the last of its run,
-    /// whether or not where that run began is known.
-    #[must_use]
-    pub fn find_commit_recording(&self, offset: u64) -> Option<&ShiftCommit> {
-        // Recorded offsets ascend, so the first commit recording `offset` or later is the one.
-        let index = self.commits.partition_point(|commit| commit.last_offset < offset);
-        self.commits.get(index).filter(|commit| commit.last_offset == offset)
-    }
 }
 
 /// The sequence number of a table's first snapshot from format version 2 on, which sequence
@@ -356,24 +347,6 @@ mod tests {
         assert_eq!(history.find_commit_of(3), None);
         assert_eq!(list_run_starts(&history), [(300, None), (400, Some(5))]);
         assert_eq!(history.find_commit_of(5).map(|commit| commit.snapshot_id), Some(400));
-    }
-
-    #[test]
-    fn commit_recording_an_offset_is_found_without_its_run_start() {
-        // The first retained commit's parent is gone, so its run start is unknown; the offset it
-        // recorded still names it.
-        let metadata = build_metadata(
-            FormatVersion::V2,
-            vec![build_shift_commit(3, Some(2), "4"), build_shift_commit(4, Some(3), "9")],
-        );
-
-        let history = ShiftHistory::from_metadata(&metadata);
-
-        let found: Vec<_> = [3, 4, 5, 9, 10]
-            .into_iter()
-            .map(|offset| history.find_commit_recording(offset).map(|commit| commit.snapshot_id))
-            .collect();
-        assert_eq!(found, [None, Some(300), None, Some(400), None]);
     }
 
     #[test]

@@ -36,6 +36,7 @@ pub(crate) use executor::{CommitExecutor, PlanExecutor, ShiftExecutor};
 use iceberg::Catalog;
 pub(crate) use iceberg_storage::IcebergStorage;
 use iceberg_storage::writer_max_parquet_bytes;
+use icegate_common::job_baggage::TraceStartBaggage;
 pub(crate) use icegate_common::job_payload::{
     CommitInput, PlannedRowGroup, SHIFT_COMMIT_TASK_CODE, SHIFT_PLAN_TASK_CODE, SHIFT_TASK_CODE, SegmentToRead,
     ShiftInput, ShiftOutput,
@@ -165,7 +166,8 @@ impl Shifter {
             .s3(jobs_storage)
             .workers(shift_config.jobsmanager.worker_count)
             .poll_interval(Duration::from_millis(shift_config.jobsmanager.poll_interval_ms))
-            .metrics(jobs_manager_metrics);
+            .metrics(jobs_manager_metrics)
+            .start_baggage(Arc::new(TraceStartBaggage));
 
         for spec in jobs {
             let storage = Arc::new(IcebergStorage::new(
@@ -181,8 +183,7 @@ impl Shifter {
                 Arc::clone(&storage),
                 shift_config.clone(),
                 timeouts.clone(),
-                spec.topic,
-                spec.planner_partition_spec,
+                spec,
             ));
             let plan_runner = Arc::new(PlanTaskRunnerWithMetrics::new(
                 plan_runner,

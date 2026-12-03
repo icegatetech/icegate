@@ -29,14 +29,15 @@ The console is an operator tool for one deployment.
 | Catalog | `/catalog` | Every namespace's tables. A table whose metadata cannot be read shows the reason in its own row, and the other tables still render. A failure to list the namespaces or their tables leaves no complete list, so the whole panel shows that error instead. |
 | Namespace | `/catalog/{namespace}` | The namespace's properties and its tables, listed as the catalog lists them. |
 | Table | `/catalog/{namespace}/{table}` | Tabs: Overview, Schema, Partitioning, Sort order, Properties, Snapshots, Metadata log. Overview leads with the current snapshot, the WAL topic that feeds the table and its last shift commit, and the records, data files and size the current snapshot's summary records; the metadata file's identity follows. Only Snapshots paginates. |
-| Snapshot | `.../snapshots/{snapshot_id}` | The snapshot's summary (for a shift commit, the run of WAL segments it moved), its manifest list with each manifest's per-partition-field bounds, then every entry of every manifest as one paginated list, marked `extracted`: the console gathers it from the manifests, it is not a field of the snapshot. |
+| Snapshot | `.../snapshots/{snapshot_id}` | The snapshot's summary (for a shift commit, the run of WAL segments it moved; for a snapshot a job task wrote, that task under Written by, linked to its row on its run's page through Run task when there is a `jobs` block), its manifest list with each manifest's per-partition-field bounds, then every entry of every manifest as one paginated list, marked `extracted`: the console gathers it from the manifests, it is not a field of the snapshot. |
 | Metadata log entry | `.../metadata-log/{metadata_file}` | What an earlier metadata file of the table held, compared with the table as it is now, with links to the files written just before and after it. The file is addressed by its whole location, encoded as one path segment, so two files of one name in different directories each have their own page; a location the metadata log no longer retains is not found. |
 | Manifest | `.../manifests/{manifest_index}` | The manifest's entries, paginated. |
 | Data file | `.../entries/{entry_index}` | One data file as the manifest records it, then its Parquet footer; when the file is gone or its footer unreadable, the record still shows and the footer's section says why. How the footer shows column statistics, including a bound the file does not record as exact, is documented on `render_statistic` in [`src/parquet_footer/view.rs`](src/parquet_footer/view.rs). |
 | Jobs | `/jobs` | One table of every configured service's jobs, grouped by service in configuration order: each job's latest run with its age, status and [health](#health), and the task to read first (the one in the worst trouble, or else the slowest) with its last error and trace. A service whose store cannot be read shows the failure in its own group, and a job whose newest run cannot be read in its own row; the others render. Present only with a `jobs` block, as is its sidebar entry. |
 | Job | `/jobs/{service}/{job}` | The newest run summarized, with its health, then every run the store keeps, newest first, paginated, each linking to its run. |
-| Run | `.../runs/{iteration}` | The run's own fields, then its tasks in the order they first started, never-started tasks last: each one's condition, attempts, last error, [what it worked on](#what-a-task-worked-on), trace, timings, lease holder and dependencies; then each task's input and output, expandable. A run that cleanup removed answers 404 with a link to the newest run the store still keeps, or with none when cleanup left no other; a run newer than the newest is not found. |
+| Run | `.../runs/{iteration}` | The run's own fields, then its tasks in the order they first started, never-started tasks last: each one's condition, attempts, last error, [what it worked on](#what-a-task-worked-on), timings, lease holder, dependencies and [baggage](#baggage), which carries its trace; then each task's input and output, expandable. A run that cleanup removed answers 404 with a link to the newest run the store still keeps, or with none when cleanup left no other; a run newer than the newest is not found. |
 | Newest run | `/jobs/newest-run?job={job}` | Redirects to the newest run of the job, in the first configured service whose store keeps it: the pipeline's way to a shift job without reading job state itself. |
+| Run task | `/jobs/run?job={job}&iteration={n}&task={id}` | Redirects to the task's row on the page of the requested run, in the first configured service whose store keeps the job: the snapshot page's way to the task that wrote it without reading job state itself. A missing or unparseable parameter is a 400. |
 
 A snapshot id is shown whole only where the snapshot is the subject: its own page and its own row
 on the Snapshots tab. Everywhere else it is a reference, shortened. A list of files shows each
@@ -128,19 +129,41 @@ A task's payloads are decoded by its code with the shared payload types of `iceg
 ([`job_payload.rs`](../icegate-common/src/job_payload.rs)), by `describe_task_work` in
 [`src/jobs/payload.rs`](src/jobs/payload.rs): a shift's WAL segments and the files it wrote, a
 commit's last offset, a compaction's table, partition and input files. A shift's segments read
-as runs of consecutive offsets, each end of a run linking to its segment while the WAL holds it
-(the payload lists every offset), and a commit's offset links to the snapshot that recorded it
-while the table holds it. A payload that does not decode is shown as text, shortened, with a button that copies that
-text whole, and marked `raw`, never as a guess. Bytes that are not UTF-8 show as replacement
-characters, so the copy is the text shown, not the payload's bytes.
+as runs of consecutive offsets (the payload lists every offset). What a payload names is shown
+as text: what a task links to comes from its [baggage](#baggage). A payload that does not decode
+is shown as text, shortened, with a button that copies that text whole, and marked `raw`, never
+as a guess. Bytes that are not UTF-8 show as replacement characters, so the copy is the text
+shown, not the payload's bytes.
+
+### Baggage
+
+A task's baggage is the set of entries its service recorded beside the task in job state; the
+run page lists each task's entries with their labels. The entries of the keys
+`icegate_common::job_baggage` defines read as what they name, each linking only to a target the
+page's own read found:
+
+- the trace id (`TRACE_ID_KEY`), linking to its trace as [Traces](#traces) describes;
+- WAL segments (`WAL_TOPIC_KEY` with `WAL_OFFSETS_KEY`): the offset range, with how many
+  segments the task reads within it when `WAL_SEGMENTS_KEY` counts them, each end linking to its
+  segment while the WAL holds it, and the topic, when it is a WAL signal's, linking to its page.
+  A shift task's range covers the segments it reads, which need not be every segment inside it;
+  its payload lists them;
+- the table (`TABLE_KEY`) and the snapshot the task committed (`SNAPSHOT_ID_KEY`), each linking
+  to its page while the table holds it. A snapshot the table no longer holds is marked so; when
+  the table cannot be read, neither links.
+
+Every other entry, a key the console does not know or a value that does not read, is shown as
+stored and labelled by its key. Links come from baggage alone, so a run written before its
+service recorded baggage shows no links.
 
 ### Traces
 
 A task links to the trace of its latest execution when the configuration sets
 `trace_link_template`, a URL with `{trace_id}` standing for the trace id, and the task recorded
-one. The id is the one the worker recorded when it started the execution; the trace context a
-payload carries, the trace of the plan that created the task, is never linked. The Docker
-Compose config points the template at Grafana Explore on its Jaeger datasource
+one. The id is the one the service's start hook, `TraceStartBaggage` in
+`icegate_common::job_baggage`, recorded in the execution's baggage when the execution started;
+the trace context a payload carries, the trace of the plan that created the task, is never
+linked. The Docker Compose config points the template at Grafana Explore on its Jaeger datasource
 ([`config/docker/console.yaml`](../../config/docker/console.yaml)); whether the trace an id names
 was exported and is still kept is up to the tracing backend.
 
@@ -160,20 +183,20 @@ Every request reads storage; the costs differ by screen.
   leaves a count out, as a v1 one may, has every manifest read.
 - **Segment and data file** read one object's footer.
 - The snapshot page and the Snapshots tab also check the WAL, but only to decide which offsets
-  link to their segments. Those checks are bounded by `WAL_LINK_CHECK_TIMEOUT` in
-  [`src/queue/read.rs`](src/queue/read.rs); one that runs out leaves the offsets unlinked rather
-  than holding the page.
+  link to their segments. Those checks, and the run page's, are bounded by `LINK_CHECK_TIMEOUT`
+  in [`src/queue/read.rs`](src/queue/read.rs); one that runs out leaves its values unlinked
+  rather than holding the page.
 - **Catalog** loads every table's metadata, so its cost grows with the number of tables.
 - **Jobs** lists each service's store once and reads each job's newest state object. A state
   object holds the payloads of all its run's tasks, so a view downloads each object whole. How
   many are read at once from each store is `RUN_READ_CONCURRENCY` in
   [`src/jobs/read.rs`](src/jobs/read.rs).
 - **Job** lists the job's runs and reads the newest; the run history is the listing alone.
-- **Run** lists the job's runs and reads the one asked for. For a shift job it also lists the
-  signal's WAL topic from the lowest offset its tasks name and loads the signal's table, only to
-  decide what the work links to, bounded like the snapshot page's checks.
-- **Newest run** lists the job in every service's store when the link is followed; the pipeline
-  page itself reads no job state.
+- **Run** lists the job's runs and reads the one asked for. It also lists each WAL topic its
+  tasks' baggage names, once, from the lowest offset named, and loads each table named, once,
+  only to decide what the baggage links to, bounded like the snapshot page's checks.
+- **Newest run** and **Run task** each list the job in every service's store when the link is
+  followed; the pipeline and snapshot pages themselves read no job state.
 
 ## Assets
 
