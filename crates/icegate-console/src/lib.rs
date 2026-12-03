@@ -1,5 +1,5 @@
 //! Read-only web console for `IceGate`: the Iceberg catalog down to Parquet footers, the WAL
-//! queue, and the shift status inferred from both.
+//! queue, the shift status inferred from both, and the services' jobs.
 
 /// Read access to the Iceberg catalog, down to a data file's Parquet footer.
 pub mod catalog;
@@ -9,6 +9,8 @@ pub mod cli;
 pub mod config;
 /// Error type shared by every console read path.
 pub mod error;
+/// The services' job state: each job's runs, read-only, and the health judged from them.
+pub mod jobs;
 /// Parquet footer reading and rendering.
 pub mod parquet_footer;
 /// The pipeline from WAL topic to Iceberg table, read into one status per signal.

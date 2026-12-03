@@ -1,19 +1,20 @@
 # icegate-console
 
-A read-only internal web UI for an IceGate deployment. It shows three things, all from
+A read-only internal web UI for an IceGate deployment. It shows four things, all from
 persisted state:
 
 - the Iceberg catalog, down to the footer of a Parquet data file;
 - the WAL queue, down to the footer of a segment;
-- the shift status of each signal, inferred from the WAL and the table's snapshots.
+- the shift status of each signal, inferred from the WAL and the table's snapshots;
+- when the configuration names them, the jobs of the shift and maintain services, down to a
+  task's last error and trace (see [Jobs](#jobs)).
 
-It never writes to the catalog, the warehouse or the WAL. It does not see ingest's in-memory
-state, so a batch that ingest has accepted but not yet written to the WAL does not appear. There
-is no cache and no background polling: every request reads storage afresh. The pipeline, queue,
-topic, catalog, namespace and table panels have a Refresh button that repeats the read; the
-segment, snapshot, manifest, data-file and metadata-log-entry pages have none, since they show one
-fixed object. There is no
-live streaming.
+It never writes to the catalog, the warehouse, the WAL or a job-state store. It does not see
+ingest's in-memory state, so a batch that ingest has accepted but not yet written to the WAL does
+not appear. There is no cache and no background polling: every request reads storage afresh. The
+pipeline, queue, topic, catalog, namespace, table, jobs, job and run panels have a Refresh button
+that repeats the read; the segment, snapshot, manifest, data-file and metadata-log-entry pages have
+none, since they show one fixed object. There is no live streaming.
 
 The console is an operator tool for one deployment.
 
@@ -21,7 +22,7 @@ The console is an operator tool for one deployment.
 
 | Screen | Path | Shows |
 |--------|------|-------|
-| Pipeline | `/` | One row per signal, left to right as the data flows: the WAL topic with what waits in it, the shift as an arrow from topic to table carrying the shift state, and the table led by the age of its last shift commit. A signal whose read fails shows the failure in its own row and leaves the others intact. |
+| Pipeline | `/` | One row per signal, left to right as the data flows: the WAL topic with what waits in it, the shift as an arrow from topic to table carrying the shift state, and the table led by the age of its last shift commit. A signal whose read fails shows the failure in its own row and leaves the others intact. When the `jobs` block names its `shift_service`, the shift also links to the newest run of the signal's shift job; the link is resolved when followed, and answers not found only when every store answers that it keeps no run of that job; when none keeps it and a store cannot be read, the link answers that store's failure instead, since the job may be in it. |
 | Queue | `/queue` | One summary per WAL topic. |
 | Topic | `/queue/{topic}` | The whole listing of one topic, newest first, paginated, and a link to the table it shifts into. Each segment is marked `shifted` or `pending` against the committed offset, and a shifted one names the snapshot that moved it while the table still records that. |
 | Segment | `/queue/{topic}/segments/{offset}` | The segment's object facts, whether it is shifted and by which snapshot, the segments beside it, and its Parquet footer. A segment below the oldest the WAL holds, or above the newest, gets a page saying so with a link to that segment; one missing from inside the WAL is shown as a failure. |
@@ -32,6 +33,10 @@ The console is an operator tool for one deployment.
 | Metadata log entry | `.../metadata-log/{metadata_file}` | What an earlier metadata file of the table held, compared with the table as it is now, with links to the files written just before and after it. The file is addressed by its whole location, encoded as one path segment, so two files of one name in different directories each have their own page; a location the metadata log no longer retains is not found. |
 | Manifest | `.../manifests/{manifest_index}` | The manifest's entries, paginated. |
 | Data file | `.../entries/{entry_index}` | One data file as the manifest records it, then its Parquet footer; when the file is gone or its footer unreadable, the record still shows and the footer's section says why. How the footer shows column statistics, including a bound the file does not record as exact, is documented on `render_statistic` in [`src/parquet_footer/view.rs`](src/parquet_footer/view.rs). |
+| Jobs | `/jobs` | One table of every configured service's jobs, grouped by service in configuration order: each job's latest run with its age, status and [health](#health), and the task to read first (the one in the worst trouble, or else the slowest) with its last error and trace. A service whose store cannot be read shows the failure in its own group, and a job whose newest run cannot be read in its own row; the others render. Present only with a `jobs` block, as is its sidebar entry. |
+| Job | `/jobs/{service}/{job}` | The newest run summarized, with its health, then every run the store keeps, newest first, paginated, each linking to its run. |
+| Run | `.../runs/{iteration}` | The run's own fields, then its tasks in the order they first started, never-started tasks last: each one's condition, attempts, last error, [what it worked on](#what-a-task-worked-on), trace, timings, lease holder and dependencies; then each task's input and output, expandable. A run that cleanup removed answers 404 with a link to the newest run the store still keeps, or with none when cleanup left no other; a run newer than the newest is not found. |
+| Newest run | `/jobs/newest-run?job={job}` | Redirects to the newest run of the job, in the first configured service whose store keeps it: the pipeline's way to a shift job without reading job state itself. |
 
 A snapshot id is shown whole only where the snapshot is the subject: its own page and its own row
 on the Snapshots tab. Everywhere else it is a reference, shortened. A list of files shows each
@@ -90,6 +95,55 @@ commit" when the catalog returns only the current snapshot.
 Both are taken from the table, never from ingest, so the shift state is only as fresh as the
 last snapshot the catalog returns.
 
+## Jobs
+
+The shift and maintain services coordinate their jobs through job state that each keeps in its
+own store. The console only lists and reads that state, through jobmanager's `JobStateReader`; it
+builds no job pool, so it never takes a lease or changes a run. The `jobs` block of the
+configuration names each service's store and a label for it (`JobsConfig` in
+[`src/config.rs`](src/config.rs)); without the block there is no Jobs section. A store that
+cannot be reached at startup does not stop the console: its service shows the failure, and the
+next page tries the store again. A screen gives each service's reads a share of its request
+timeout (`measure_read_budget` in [`src/jobs/web/mod.rs`](src/jobs/web/mod.rs)), so a store
+that stops answering fails only its own rows.
+
+### Health
+
+A job's health is judged from its newest run and the spacing of its runs. When each label
+applies, and which wins when several do, is documented on `JobHealth`, `judge_health` and
+`QUIET_AFTER_GAPS` in [`src/jobs/health.rs`](src/jobs/health.rs). Red is kept for faults, as on
+the pipeline's arrow:
+
+| Health | Severity |
+|--------|----------|
+| ok | settled |
+| retrying | waiting |
+| stuck | fault |
+| failed | fault |
+| quiet | waiting |
+
+### What a task worked on
+
+A task's payloads are decoded by its code with the shared payload types of `icegate-common`
+([`job_payload.rs`](../icegate-common/src/job_payload.rs)), by `describe_task_work` in
+[`src/jobs/payload.rs`](src/jobs/payload.rs): a shift's WAL segments and the files it wrote, a
+commit's last offset, a compaction's table, partition and input files. A shift's segments read
+as runs of consecutive offsets, each end of a run linking to its segment while the WAL holds it
+(the payload lists every offset), and a commit's offset links to the snapshot that recorded it
+while the table holds it. A payload that does not decode is shown as text, shortened, with a button that copies that
+text whole, and marked `raw`, never as a guess. Bytes that are not UTF-8 show as replacement
+characters, so the copy is the text shown, not the payload's bytes.
+
+### Traces
+
+A task links to the trace of its latest execution when the configuration sets
+`trace_link_template`, a URL with `{trace_id}` standing for the trace id, and the task recorded
+one. The id is the one the worker recorded when it started the execution; the trace context a
+payload carries, the trace of the plan that created the task, is never linked. The Docker
+Compose config points the template at Grafana Explore on its Jaeger datasource
+([`config/docker/console.yaml`](../../config/docker/console.yaml)); whether the trace an id names
+was exported and is still kept is up to the tracing backend.
+
 ## What a read costs
 
 Every request reads storage; the costs differ by screen.
@@ -110,6 +164,16 @@ Every request reads storage; the costs differ by screen.
   [`src/queue/read.rs`](src/queue/read.rs); one that runs out leaves the offsets unlinked rather
   than holding the page.
 - **Catalog** loads every table's metadata, so its cost grows with the number of tables.
+- **Jobs** lists each service's store once and reads each job's newest state object. A state
+  object holds the payloads of all its run's tasks, so a view downloads each object whole. How
+  many are read at once from each store is `RUN_READ_CONCURRENCY` in
+  [`src/jobs/read.rs`](src/jobs/read.rs).
+- **Job** lists the job's runs and reads the newest; the run history is the listing alone.
+- **Run** lists the job's runs and reads the one asked for. For a shift job it also lists the
+  signal's WAL topic from the lowest offset its tasks name and loads the signal's table, only to
+  decide what the work links to, bounded like the snapshot page's checks.
+- **Newest run** lists the job in every service's store when the link is followed; the pipeline
+  page itself reads no job state.
 
 ## Assets
 
@@ -133,7 +197,8 @@ cargo run -p icegate-console -- run --config <file>
 ```
 
 The configuration shape, and what it rejects, is `ConsoleConfig` in
-[`src/config.rs`](src/config.rs). A working example for the Docker Compose stack is
+[`src/config.rs`](src/config.rs); the optional `jobs` block is described under [Jobs](#jobs). A
+working example for the Docker Compose stack is
 [`config/docker/console.yaml`](../../config/docker/console.yaml). The `queue` block must name the
 same location ingest writes to. `static_dir` must point at the assets directory; the default is
 where the image ships them, so a local run sets it to this crate's `static/`.

@@ -6,6 +6,7 @@ use maud::{Markup, html};
 use super::{GapKind, PendingRun, ShiftState};
 use crate::queue::web::build_segment_url;
 use crate::web::format::{ABSENT_VALUE, format_age, format_bytes, format_count, format_offset};
+use crate::web::severity::{Severity, render_severity_badge};
 
 /// The badge text naming `state`.
 const fn label_state(state: &ShiftState) -> &'static str {
@@ -19,54 +20,23 @@ const fn label_state(state: &ShiftState) -> &'static str {
     }
 }
 
-/// How much a state asks of an operator: the three answers to "is anything stuck?". The badge
-/// and the pipeline's arrow both show it, so the two never disagree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Severity {
-    /// Nothing waits and nothing is wrong.
-    Settled,
-    /// Segments wait in the WAL to be shifted ([`ShiftState::pending_run`]).
-    Waiting,
-    /// The shift cannot proceed, or its state could not be established
-    /// ([`ShiftState::is_fault`]).
-    Fault,
-}
-
-impl Severity {
-    const fn from_state(state: &ShiftState) -> Self {
-        if state.is_fault() {
-            Self::Fault
-        } else if state.pending_run().is_some() {
-            Self::Waiting
-        } else {
-            Self::Settled
-        }
-    }
-
-    /// The badge variant: destructive for a fault, solid while segments wait, quiet otherwise.
-    const fn to_badge_variant(self) -> &'static str {
-        match self {
-            Self::Settled => "secondary",
-            Self::Waiting => "primary",
-            Self::Fault => "destructive",
-        }
-    }
-
-    /// The `data-severity` value `.shift-arrow` in `assets/app.css` styles its line by.
-    const fn to_attribute(self) -> &'static str {
-        match self {
-            Self::Settled => "settled",
-            Self::Waiting => "waiting",
-            Self::Fault => "fault",
-        }
+/// How much `state` asks of an operator. The badge and the pipeline's arrow both show it, so the
+/// two never disagree: a fault ([`ShiftState::is_fault`]) when the shift cannot proceed or its
+/// state could not be established, waiting while segments wait in the WAL to be shifted
+/// ([`ShiftState::pending_run`]), settled otherwise.
+const fn judge_severity(state: &ShiftState) -> Severity {
+    if state.is_fault() {
+        Severity::Fault
+    } else if state.pending_run().is_some() {
+        Severity::Waiting
+    } else {
+        Severity::Settled
     }
 }
 
 /// Renders the badge naming `state`, in its severity's variant.
 fn render_state_badge(state: &ShiftState) -> Markup {
-    html! {
-        span class="badge" data-variant=(Severity::from_state(state).to_badge_variant()) { (label_state(state)) }
-    }
+    render_severity_badge(judge_severity(state), label_state(state))
 }
 
 /// Renders what `state` says about the shift itself: what it committed and, for a gap or an
@@ -185,7 +155,7 @@ pub fn render_shift_state(topic: &str, state: &ShiftState, is_committed_segment_
 #[must_use]
 pub fn render_shift_arrow(topic: &str, state: &ShiftState, is_committed_segment_held: bool) -> Markup {
     html! {
-        div class="shift-arrow" data-severity=(Severity::from_state(state).to_attribute()) {
+        div class="shift-arrow" data-severity=(judge_severity(state).to_attribute()) {
             (render_state_badge(state))
         }
         div class="mt-1 text-sm text-muted-foreground sm:text-center" {

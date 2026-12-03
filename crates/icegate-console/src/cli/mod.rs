@@ -8,7 +8,8 @@ use crate::error::ConsoleError;
 
 mod commands;
 
-/// `IceGate` console: a read-only web UI over the catalog, the WAL, and the shift status.
+/// `IceGate` console: a read-only web UI over the catalog, the WAL, the shift status, and the
+/// services' jobs.
 #[derive(Parser)]
 #[command(name = "console")]
 #[command(version, about, long_about = None)]

@@ -29,6 +29,53 @@ http:
   host: 0.0.0.0
   port: 8282
 
+# Job state of the services whose jobs the console shows. Each service keeps its
+# state under its own `prefix` in the `jobs` bucket; the prefixes below are the
+# ones `shift.jobsmanager.storage` of config/docker/ingest.yaml and the
+# `jobsmanager.storage` of each job in config/docker/maintain.yaml name, and the
+# console requires every one (it has no prefix of its own to default to). It
+# reads with the `AWS_*` credentials of its Compose service. Keys and defaults:
+# `icegate_console::config::JobsConfig`.
+jobs:
+  # The service whose store keeps ingest's shift jobs: the Pipeline links each
+  # signal's shift job only when one is named.
+  shift_service: shift
+  # A job's trace opens in Grafana Explore on the Jaeger datasource (`uid: jaeger`
+  # in config/docker/grafana/provisioning/datasources/datasources.yaml), where
+  # the services' own traces go (`tracing.otlp_endpoint` of the other configs).
+  trace_link_template: "http://localhost:3000/explore?schemaVersion=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22jaeger%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22jaeger%22%2C%22uid%22%3A%22jaeger%22%7D%2C%22query%22%3A%22{trace_id}%22%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-7d%22%2C%22to%22%3A%22now%22%7D%7D%7D&orgId=1"
+  services:
+    - label: shift
+      storage:
+        endpoint: http://s3:9000
+        bucket: jobs
+        prefix: shifter
+        region: us-east-1
+    - label: compaction
+      storage:
+        endpoint: http://s3:9000
+        bucket: jobs
+        prefix: compactor
+        region: us-east-1
+    - label: GC
+      storage:
+        endpoint: http://s3:9000
+        bucket: jobs
+        prefix: gc
+        region: us-east-1
+    - label: WAL cleanup
+      storage:
+        endpoint: http://s3:9000
+        bucket: jobs
+        prefix: wal_cleanup
+        region: us-east-1
+    - label: pricing
+      storage:
+        endpoint: http://s3:9000
+        bucket: jobs
+        prefix: pricing
+        region: us-east-1
+
 # Where the image ships the stylesheet and scripts the pages link to. It is
 # also the crate's default; stated here so the Compose file shows the path.
 static_dir: /usr/local/share/icegate/console/static

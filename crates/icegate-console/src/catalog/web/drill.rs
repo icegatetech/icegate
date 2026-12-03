@@ -55,7 +55,7 @@ pub async fn show_snapshot(
         refresh_url: None,
         ancestors: vec![Area::Catalog.to_ancestor()],
     };
-    let page = build_page(spec.title.clone());
+    let page = build_page(&state, spec.title.clone());
     let (ident, table_url) = match resolve_table_route(&namespace, &name, &mut spec) {
         Ok(resolved) => resolved,
         Err(error) => return respond_error(&headers, &page, &spec, &error),
@@ -135,7 +135,7 @@ pub async fn show_metadata_version(
         refresh_url: None,
         ancestors: vec![Area::Catalog.to_ancestor()],
     };
-    let page = build_page(spec.title.clone());
+    let page = build_page(&state, spec.title.clone());
     let (ident, table_url) = match resolve_table_route(&namespace, &name, &mut spec) {
         Ok(resolved) => resolved,
         Err(error) => return respond_error(&headers, &page, &spec, &error),
@@ -570,7 +570,7 @@ pub async fn show_manifest(
         refresh_url: None,
         ancestors: vec![Area::Catalog.to_ancestor()],
     };
-    let page = build_page(spec.title.clone());
+    let page = build_page(&state, spec.title.clone());
     let (ident, table_url) = match resolve_table_route(&namespace, &name, &mut spec) {
         Ok(resolved) => resolved,
         Err(error) => return respond_error(&headers, &page, &spec, &error),
@@ -1039,7 +1039,7 @@ pub async fn show_data_file(
         refresh_url: None,
         ancestors: vec![Area::Catalog.to_ancestor()],
     };
-    let page = build_page(spec.title.clone());
+    let page = build_page(&state, spec.title.clone());
     let (ident, table_url) = match resolve_table_route(&namespace, &name, &mut spec) {
         Ok(resolved) => resolved,
         Err(error) => return respond_error(&headers, &page, &spec, &error),

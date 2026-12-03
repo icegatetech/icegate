@@ -1,0 +1,1722 @@
+//! The jobs screens at their HTTP boundary, over job state a real jobmanager pool wrote into an
+//! S3-compatible store.
+//!
+//! Every case starts its own store container, so the cases run in parallel without sharing a
+//! bucket. The pools are the writers; the console under test only lists and reads.
+
+// Test setup `expect`s on steps that cannot fail in a healthy run.
+#![allow(clippy::expect_used)]
+
+mod support;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use chrono::{TimeDelta, Utc};
+use futures::{StreamExt, TryStreamExt};
+use http_body_util::BodyExt;
+use icegate_common::job_payload::{CommitInput, SegmentToRead, ShiftInput, ShiftOutput};
+use icegate_common::jobs_storage::JobsStorageConfig;
+use icegate_common::testing::{S3TestContainer, create_s3_bucket, create_s3_object_store};
+use icegate_common::{LOGS_TABLE, icegate_table_ident};
+use icegate_console::config::{JobServiceConfig, JobsConfig};
+use icegate_console::jobs::find_culprit;
+use icegate_console::jobs::web::JobsSection;
+use icegate_console::queue::read::WAL_LINK_CHECK_TIMEOUT;
+use icegate_console::server::{REQUEST_TIMEOUT, build_router};
+use jobmanager::{
+    DependencyTolerance, Error as JobError, JobCode, JobRun, JobStateReader, JobStatus, JobsManager,
+    JobsManagerBuilder, JobsManagerHandle, MetricsSink, NoopMetrics, TaskCondition, TaskDefinition, TaskExecutor,
+    TaskOutcome, task_fn,
+};
+use object_store::path::Path as StorePath;
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload, memory::InMemory};
+use tokio::sync::{Notify, watch};
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+
+/// Bucket every case's pools keep their job state in.
+const JOBS_BUCKET: &str = "jobs";
+
+/// Deadline of a task that completes or refuses at once: far longer than any case runs, so no
+/// lease expires under a case that does not ask for it.
+const TASK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Deadline of a task a case holds while it reads: its lease and its lifetime both outlast the
+/// moments a case judges the run at, up to [`JUDGED_LATER`].
+const HELD_TASK_TIMEOUT: Duration = Duration::from_hours(2);
+
+/// How far past a task's start a case judges a run when it needs one execution to have run
+/// longer than any other: within [`HELD_TASK_TIMEOUT`], so the held lease is still live.
+const JUDGED_LATER: TimeDelta = TimeDelta::hours(1);
+
+/// Longest a case waits for a pool, the cleaner or the router; only a hang reaches it.
+const WAIT_LIMIT: Duration = Duration::from_secs(60);
+
+/// The trace link template of the trace case: `{trace_id}` stands for the recorded id.
+#[allow(
+    clippy::literal_string_with_formatting_args,
+    reason = "the placeholder is the console's template syntax, not a format argument"
+)]
+const TRACE_LINK_TEMPLATE: &str = "https://grafana.test/explore?trace={trace_id}";
+
+/// What a refusing executor fails its task with, which the pages must show.
+const REFUSAL: &str = "the merge was refused on purpose";
+
+/// One store container per case, with [`JOBS_BUCKET`] created.
+struct JobStore {
+    container: S3TestContainer,
+}
+
+impl JobStore {
+    async fn start() -> Self {
+        let container = S3TestContainer::start().await.expect("store container starts");
+        create_s3_bucket(container.endpoint(), JOBS_BUCKET)
+            .await
+            .expect("jobs bucket is created");
+        Self { container }
+    }
+
+    fn endpoint(&self) -> &str {
+        self.container.endpoint()
+    }
+
+    /// Job state under `prefix` of [`JOBS_BUCKET`], reached at the store itself.
+    fn storage(&self, prefix: &str) -> JobsStorageConfig {
+        self.storage_at(self.endpoint(), JOBS_BUCKET, prefix)
+    }
+
+    /// Job state under `prefix` of `bucket`, reached at `endpoint`.
+    fn storage_at(&self, endpoint: &str, bucket: &str, prefix: &str) -> JobsStorageConfig {
+        let mut storage = JobsStorageConfig::with_default_prefix(prefix);
+        storage.endpoint = Some(endpoint.to_string());
+        storage.bucket = bucket.to_string();
+        storage.access_key_id = Some(self.container.username().to_string());
+        storage.secret_access_key = Some(self.container.password().to_string());
+        storage
+    }
+
+    fn object_store(&self) -> Arc<dyn ObjectStore> {
+        create_s3_object_store(self.endpoint(), JOBS_BUCKET).expect("object store over the jobs bucket")
+    }
+}
+
+/// A pool over `storage` with `workers` workers, reporting to `metrics`, running the jobs
+/// `describe` adds; started.
+async fn start_pool(
+    storage: &JobsStorageConfig,
+    workers: usize,
+    metrics: Arc<dyn MetricsSink>,
+    describe: impl FnOnce(JobsManagerBuilder) -> JobsManagerBuilder,
+) -> JobsManagerHandle {
+    let builder = JobsManager::builder()
+        .s3(storage.to_s3_config().expect("storage converts"))
+        .no_cache()
+        .workers(workers)
+        .poll_interval(Duration::from_millis(20))
+        .metrics(metrics);
+    describe(builder)
+        .build()
+        .await
+        .expect("pool builds")
+        .start()
+        .expect("pool starts")
+}
+
+/// Waits until the pool has run every iteration `job` is limited to.
+async fn wait_for_job(pool: &JobsManagerHandle, job: &str) {
+    tokio::time::timeout(WAIT_LIMIT, pool.wait_for_job_completion(&JobCode::new(job)))
+        .await
+        .expect("the job finishes within the wait limit")
+        .expect("the pool reports the job's end");
+}
+
+/// Runs `job` once over `storage` on one worker: one task that completes at once.
+async fn run_completed_job(storage: &JobsStorageConfig, job: &str) {
+    let pool = start_pool(storage, 1, Arc::new(NoopMetrics), |builder| {
+        builder.job(job, |job| {
+            job.add_task(TaskDefinition::new("work", TASK_TIMEOUT), complete_at_once());
+            job.max_iterations(1);
+        })
+    })
+    .await;
+    wait_for_job(&pool, job).await;
+    pool.shutdown().await.expect("pool stops");
+}
+
+fn complete_at_once() -> Arc<dyn TaskExecutor> {
+    task_fn(|_ctx| async { Ok(TaskOutcome::empty()) })
+}
+
+fn refuse_every_time() -> Arc<dyn TaskExecutor> {
+    task_fn(|_ctx| async { Err(JobError::Other(REFUSAL.to_string()).into()) })
+}
+
+/// A task executor that holds its task until the case releases it, ignoring its token: a lease
+/// that stays live, or runs out, while the case reads.
+struct HeldTask {
+    is_started: watch::Sender<bool>,
+    release: Notify,
+}
+
+impl HeldTask {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            is_started: watch::Sender::new(false),
+            release: Notify::new(),
+        })
+    }
+
+    fn executor(self: &Arc<Self>) -> Arc<dyn TaskExecutor> {
+        let held_task = Arc::clone(self);
+        task_fn(move |_ctx| {
+            let held_task = Arc::clone(&held_task);
+            async move {
+                held_task.is_started.send_replace(true);
+                held_task.release.notified().await;
+                Ok(TaskOutcome::empty())
+            }
+        })
+    }
+
+    async fn wait_until_started(&self) {
+        let mut receiver = self.is_started.subscribe();
+        tokio::time::timeout(WAIT_LIMIT, receiver.wait_for(|is_started| *is_started))
+            .await
+            .expect("the held task starts within the wait limit")
+            .expect("the gate lives");
+    }
+
+    fn release(&self) {
+        // A permit is stored when the executor is not waiting yet, so a release is never lost.
+        self.release.notify_one();
+    }
+}
+
+/// Pause between two reads of a case waiting for stored state to change.
+const POLL_PAUSE: Duration = Duration::from_millis(50);
+
+/// The newest run of `job` under `storage`, read the way the console reads it; `None` before the
+/// pool stored one.
+async fn read_newest_run(storage: &JobsStorageConfig, job: &str) -> Option<JobRun> {
+    let reader = JobStateReader::s3(storage.to_s3_config().expect("storage converts"))
+        .await
+        .expect("reader reaches the store");
+    let cancel = CancellationToken::new();
+    let code = JobCode::new(job);
+    let iterations = reader.list_iterations(&code, &cancel).await.expect("iterations list");
+    let newest_iteration = iterations.first()?;
+    reader
+        .read_iteration(&code, newest_iteration, &cancel)
+        .await
+        .expect("the run reads")
+}
+
+/// Rewrites the one state object `store` keeps under `job_prefix` so that its tasks coded in
+/// `leading_codes` come first, in that order, ahead of the rest.
+///
+/// [`JobRun::tasks`] gives a run's tasks in the order its state object holds them, which no pool
+/// fixes; a case whose outcome must not hang on that order sets it here, and asserts the order it
+/// reads back. The cases' pools write JSON, the codec [`JobsStorageConfig::with_default_prefix`]
+/// picks.
+async fn reorder_stored_tasks(store: &JobStore, job_prefix: &str, leading_codes: &[&str]) {
+    let object_store = store.object_store();
+    let keys = list_state_objects(object_store.as_ref(), job_prefix).await;
+    let [key] = keys.as_slice() else {
+        panic!("one state object under {job_prefix}, got {keys:?}");
+    };
+    let state_bytes = object_store
+        .get(key)
+        .await
+        .expect("the state object reads")
+        .bytes()
+        .await
+        .expect("the state object's body reads");
+    let mut state: serde_json::Value = serde_json::from_slice(&state_bytes).expect("the state object is JSON");
+    state["tasks"]
+        .as_array_mut()
+        .expect("the state holds its tasks")
+        .sort_by_key(|task| {
+            leading_codes
+                .iter()
+                .position(|code| task["code"] == *code)
+                .unwrap_or(leading_codes.len())
+        });
+    let reordered_state = serde_json::to_vec(&state).expect("the state serializes");
+    object_store
+        .put(key, reordered_state.into())
+        .await
+        .expect("the reordered state is written back");
+}
+
+/// The keys of the state objects `object_store` keeps under `job_prefix`.
+async fn list_state_objects(object_store: &dyn ObjectStore, job_prefix: &str) -> Vec<StorePath> {
+    object_store
+        .list(Some(&StorePath::from(job_prefix)))
+        .map_ok(|object| object.location)
+        .try_collect()
+        .await
+        .expect("the job's state objects list")
+}
+
+/// The one state object `store` keeps under `job_prefix`, captured once the newest run of `job`
+/// under `storage` reads as one `is_ready` accepts: its key, and its body as the pool wrote it.
+///
+/// The body is that of the version the run was read from: the object's version is the same before
+/// and after the run is read. A case writes the body back once its pool has stopped, because a
+/// shutdown cancels the save of an execution it interrupts, so a retry the pool started after the
+/// capture can stay stored as running.
+async fn capture_state_object(
+    store: &JobStore,
+    storage: &JobsStorageConfig,
+    job_prefix: &str,
+    job: &str,
+    is_ready: impl Fn(&JobRun) -> bool + Send + Sync,
+) -> (StorePath, PutPayload) {
+    let object_store = store.object_store();
+    tokio::time::timeout(WAIT_LIMIT, async {
+        loop {
+            if let [key] = list_state_objects(object_store.as_ref(), job_prefix).await.as_slice() {
+                let state = object_store.get(key).await.expect("the state object reads");
+                let read_version = state.meta.e_tag.clone().expect("the store names each version of an object");
+                let state_body = state.bytes().await.expect("the state object's body reads");
+                if let Some(run) = read_newest_run(storage, job).await
+                    && is_ready(&run)
+                    && object_store.head(key).await.expect("the state object is described").e_tag == Some(read_version)
+                {
+                    return (key.clone(), PutPayload::from(state_body));
+                }
+            }
+            tokio::time::sleep(POLL_PAUSE).await;
+        }
+    })
+    .await
+    .expect("the run reaches the awaited state within the wait limit")
+}
+
+/// Waits until the newest run of `job` under `storage` is one `is_ready` accepts, and returns it.
+async fn wait_for_run(
+    storage: &JobsStorageConfig,
+    job: &str,
+    is_ready: impl Fn(&JobRun) -> bool + Send + Sync,
+) -> JobRun {
+    tokio::time::timeout(WAIT_LIMIT, async {
+        loop {
+            if let Some(run) = read_newest_run(storage, job).await
+                && is_ready(&run)
+            {
+                return run;
+            }
+            tokio::time::sleep(POLL_PAUSE).await;
+        }
+    })
+    .await
+    .expect("the run reaches the awaited state within the wait limit")
+}
+
+/// How many of `run`'s tasks coded `code` have started.
+fn count_started(run: &JobRun, code: &str) -> usize {
+    run.tasks()
+        .iter()
+        .filter(|task| task.code().as_str() == code && task.started_at().is_some())
+        .count()
+}
+
+/// How many runs of `job` the store keeps under `storage`.
+async fn count_kept_runs(storage: &JobsStorageConfig, job: &str) -> usize {
+    let reader = JobStateReader::s3(storage.to_s3_config().expect("storage converts"))
+        .await
+        .expect("reader reaches the store");
+    reader
+        .list_iterations(&JobCode::new(job), &CancellationToken::new())
+        .await
+        .expect("iterations list")
+        .len()
+}
+
+/// The jobs section over `services`, each `(label, storage)`, none of them the shift service.
+async fn connect_section(services: Vec<(&str, JobsStorageConfig)>, trace_link_template: Option<&str>) -> JobsSection {
+    connect_section_with_shift(services, trace_link_template, None).await
+}
+
+/// The jobs section over `services`, each `(label, storage)`, with `shift_service` the label of
+/// the one that keeps the signals' shift jobs.
+async fn connect_section_with_shift(
+    services: Vec<(&str, JobsStorageConfig)>,
+    trace_link_template: Option<&str>,
+    shift_service: Option<&str>,
+) -> JobsSection {
+    let config = JobsConfig {
+        services: services
+            .into_iter()
+            .map(|(label, storage)| JobServiceConfig {
+                label: label.to_string(),
+                storage,
+            })
+            .collect(),
+        trace_link_template: trace_link_template.map(str::to_string),
+        shift_service: shift_service.map(str::to_string),
+    };
+    JobsSection::connect(&config).await.expect("the section's config is valid")
+}
+
+/// A router over a fresh catalog, an empty in-memory WAL and `jobs`.
+struct Console {
+    router: axum::Router,
+    wal: Arc<InMemory>,
+    catalog: support::CatalogFixture,
+    // Holds the static directory until the console drops.
+    _static_dir: tempfile::TempDir,
+}
+
+impl Console {
+    async fn start(jobs: Option<JobsSection>) -> Self {
+        Self::start_bounded(jobs, REQUEST_TIMEOUT).await
+    }
+
+    /// A console whose screens give up after `request_timeout`.
+    async fn start_bounded(jobs: Option<JobsSection>, request_timeout: Duration) -> Self {
+        let wal = Arc::new(InMemory::new());
+        Self::start_over(jobs, Arc::clone(&wal), wal, request_timeout).await
+    }
+
+    /// A console whose WAL listings never answer, giving up after `request_timeout`.
+    async fn start_with_stalled_wal_listings(jobs: Option<JobsSection>, request_timeout: Duration) -> Self {
+        let wal = Arc::new(InMemory::new());
+        let stalling_store = Arc::new(support::StallingStore::new(
+            Arc::clone(&wal) as Arc<dyn ObjectStore>,
+            support::StalledCalls::Listings,
+        ));
+        Self::start_over(jobs, wal, stalling_store, request_timeout).await
+    }
+
+    /// `wal` is the in-memory WAL cases write segments to; `wal_read` is what the console reads,
+    /// which is `wal` itself unless a case wraps it.
+    async fn start_over(
+        jobs: Option<JobsSection>,
+        wal: Arc<InMemory>,
+        wal_read: Arc<dyn ObjectStore>,
+        request_timeout: Duration,
+    ) -> Self {
+        let catalog = support::build_catalog().await.expect("catalog fixture");
+        let mut state = support::build_app_state(&catalog.catalog, wal_read).expect("app state");
+        state.jobs = jobs;
+        state.request_timeout = request_timeout;
+        let static_dir = tempfile::tempdir().expect("temp dir");
+        let router = build_router(state, static_dir.path());
+        Self {
+            router,
+            wal,
+            catalog,
+            _static_dir: static_dir,
+        }
+    }
+
+    async fn request(&self, path: &str) -> Response {
+        let request = axum::http::Request::get(path).body(Body::empty()).expect("request builds");
+        tokio::time::timeout(WAIT_LIMIT, self.router.clone().oneshot(request))
+            .await
+            .expect("the router answers within the wait limit")
+            .expect("router is infallible")
+    }
+
+    async fn get(&self, path: &str) -> (StatusCode, String) {
+        let response = self.request(path).await;
+        let status = response.status();
+        let body = response.into_body().collect().await.expect("body collects").to_bytes();
+        (status, String::from_utf8(body.to_vec()).expect("body is UTF-8"))
+    }
+}
+
+/// The table row of `body` that holds `marker`.
+fn extract_row<'a>(body: &'a str, marker: &str) -> &'a str {
+    let at = body.find(marker).unwrap_or_else(|| panic!("{marker} is on the page: {body}"));
+    let start = body[..at].rfind("<tr").expect("the marker is inside a row");
+    let end = at + body[at..].find("</tr>").expect("the row closes");
+    &body[start..end]
+}
+
+/// The row group of `body` the service labelled `label` heads.
+fn extract_service_group<'a>(body: &'a str, label: &str) -> &'a str {
+    let heading = format!(r#"scope="rowgroup">{label}</th>"#);
+    let at = body.find(&heading).unwrap_or_else(|| panic!("{label} heads a group: {body}"));
+    let start = body[..at].rfind("<tbody").expect("the heading is inside a group");
+    let end = at + body[at..].find("</tbody>").expect("the group closes");
+    &body[start..end]
+}
+
+/// The task codes of a run page's task table, in page order.
+fn collect_task_codes(body: &str) -> Vec<&str> {
+    let table_start = body.find(r#"id="tasks""#).expect("the run page has a task table");
+    let table = &body[table_start..];
+    let table = &table[..table.find("</table>").expect("the task table closes")];
+    let code_start = r#"<span class="font-mono">"#;
+    table
+        .match_indices(r#"<tr id="task-"#)
+        .map(|(row, _)| {
+            let cell = &table[row..];
+            let code = &cell[cell.find(code_start).expect("the row names its task") + code_start.len()..];
+            &code[..code.find('<').expect("the code closes")]
+        })
+        .collect()
+}
+
+/// The heads of a run page's task table, in page order.
+fn collect_task_table_heads(body: &str) -> Vec<&str> {
+    let table_start = body.find(r#"id="tasks""#).expect("the run page has a task table");
+    let head = &body[table_start..];
+    let head = &head[..head.find("</thead>").expect("the task table has a head")];
+    head.split("<th>")
+        .skip(1)
+        .map(|cell| &cell[..cell.find("</th>").expect("the head cell closes")])
+        .collect()
+}
+
+#[tokio::test]
+async fn run_page_stacks_each_task_with_every_field_labelled() {
+    // Six columns fit a laptop's panel; on a phone each task is a block of labelled cells.
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    run_completed_job(&shift, "steady").await;
+    let console = Console::start(Some(connect_section(vec![("shift", shift)], None).await)).await;
+
+    let (status, body) = console.get("/jobs/shift/steady/runs/1").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let tasks = &body[body.find(r#"id="tasks""#).expect("the run page has a task table")..];
+    assert!(
+        tasks.starts_with(r#"id="tasks" class="#)
+            && tasks.contains(r#"<div class="table-container" data-stack-rows><table class="table">"#),
+        "{body}"
+    );
+    let heads = collect_task_table_heads(&body);
+    assert_eq!(
+        heads,
+        ["Task", "Condition", "Worked on", "Last error", "Execution", "Trace"],
+        "{body}"
+    );
+    let row = extract_row(&body, ">work</span>");
+    for head in heads {
+        assert!(
+            row.contains(&format!(r#"sm:hidden">{head}</div>"#)),
+            "the {head} cell is labelled on a phone: {row}"
+        );
+    }
+    for field in [
+        ">attempt 1/",
+        ">lease holder</dt>",
+        ">started</dt>",
+        ">completed</dt>",
+        ">duration</dt>",
+        ">deadline</dt>",
+        ">lifetime deadline</dt>",
+    ] {
+        assert!(row.contains(field), "{field}: {row}");
+    }
+    assert!(
+        body.contains("<dt>Task count</dt>"),
+        "the count reads apart from the Tasks heading: {body}"
+    );
+}
+
+#[tokio::test]
+async fn jobs_page_lists_each_service_and_job_with_health() {
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    let compaction = store.storage("compaction-state");
+    run_completed_job(&shift, "steady").await;
+    let flaky_pool = start_pool(&compaction, 1, Arc::new(NoopMetrics), |builder| {
+        builder.job("flaky", |job| {
+            job.add_task(
+                TaskDefinition::new("merge", TASK_TIMEOUT).with_max_attempts(3),
+                refuse_every_time(),
+            );
+            job.max_iterations(1);
+        })
+    })
+    .await;
+    let (state_key, pool_written_state) =
+        capture_state_object(&store, &compaction, "compaction-state/flaky", "flaky", |run| {
+            is_retry_pending(run, "merge")
+        })
+        .await;
+    flaky_pool.shutdown().await.expect("pool stops");
+    store
+        .object_store()
+        .put(&state_key, pool_written_state)
+        .await
+        .expect("the captured state is written back");
+    let console = Console::start(Some(
+        connect_section(vec![("shift", shift), ("compaction", compaction)], None).await,
+    ))
+    .await;
+
+    let (status, body) = console.get("/jobs").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(r#"href="/jobs" aria-current="page""#), "{body}");
+    let steady_row = extract_row(&body, r#"href="/jobs/shift/steady""#);
+    assert!(steady_row.contains(">ok</span>"), "{steady_row}");
+    assert!(
+        steady_row.contains(r#"href="/jobs/shift/steady/runs/1""#),
+        "{steady_row}"
+    );
+    let flaky_row = extract_row(&body, r#"href="/jobs/compaction/flaky""#);
+    assert!(flaky_row.contains(">retrying</span>"), "{flaky_row}");
+    assert!(
+        flaky_row.contains(">merge</a>"),
+        "the refused task is named: {flaky_row}"
+    );
+    assert!(flaky_row.contains(REFUSAL), "the refusal is shown: {flaky_row}");
+    assert!(
+        extract_service_group(&body, "shift").contains("steady"),
+        "each job sits in its service's group: {body}"
+    );
+    assert!(extract_service_group(&body, "compaction").contains("flaky"), "{body}");
+}
+
+/// Builds a shift-shaped job, `code`: a plan that creates two shift tasks, reading segments
+/// `first_offset` and `first_offset + 1`, and a commit of both. The shift of the second segment
+/// runs `second_shift`.
+fn add_shift_shaped_job(
+    builder: JobsManagerBuilder,
+    code: &str,
+    first_offset: u64,
+    second_shift: Arc<dyn TaskExecutor>,
+) -> JobsManagerBuilder {
+    let shift = task_fn(move |ctx| {
+        let second_shift = Arc::clone(&second_shift);
+        async move {
+            let input: ShiftInput = serde_json::from_slice(ctx.input()).expect("the plan wrote a shift input");
+            if input.segments.iter().any(|segment| segment.segment_offset == first_offset + 1) {
+                return second_shift.execute(ctx).await;
+            }
+            let output = ShiftOutput {
+                parquet_files: vec![format!("s3://warehouse/logs/data/shifted-{first_offset}.parquet")],
+                trace_context: None,
+            };
+            Ok(TaskOutcome::Completed(
+                serde_json::to_vec(&output).expect("output serializes"),
+            ))
+        }
+    });
+    let plan = task_fn(move |ctx| async move {
+        let shift_input = |offset: u64| ShiftInput {
+            segments: vec![SegmentToRead {
+                segment_offset: offset,
+                row_groups: Vec::new(),
+            }],
+            trace_context: None,
+        };
+        let mut shifts = Vec::with_capacity(2);
+        for offset in [first_offset, first_offset + 1] {
+            shifts.push(
+                ctx.job().add_task(
+                    TaskDefinition::new("shift", HELD_TASK_TIMEOUT)
+                        .with_input(serde_json::to_vec(&shift_input(offset)).expect("input serializes")),
+                )?,
+            );
+        }
+        let commit_input = CommitInput {
+            last_offset: first_offset + 1,
+            trace_context: None,
+        };
+        ctx.job().add_task(
+            TaskDefinition::new("commit", TASK_TIMEOUT)
+                .with_input(serde_json::to_vec(&commit_input).expect("input serializes"))
+                .with_dependencies(shifts),
+        )?;
+        Ok(TaskOutcome::empty())
+    });
+    builder.job(code, |job| {
+        job.add_task(TaskDefinition::new("plan", TASK_TIMEOUT), plan);
+        job.add_task_executor("shift", shift);
+        job.add_task_executor("commit", complete_at_once());
+        job.max_iterations(1);
+    })
+}
+
+#[tokio::test]
+async fn run_page_orders_tasks_by_first_start() {
+    // The second shift is held, so the commit waiting on it has never started: an unstarted task
+    // comes last, after every started one. The run is stored with the commit first, so the page
+    // order comes from the page's own sort, not from the order the store holds the tasks in.
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    let held_task = HeldTask::new();
+    let pool = start_pool(&shift, 2, Arc::new(NoopMetrics), |builder| {
+        add_shift_shaped_job(builder, "shift_logs", 7, held_task.executor())
+    })
+    .await;
+    let (state_key, pool_written_state) =
+        capture_state_object(&store, &shift, "shift-state/shift_logs", "shift_logs", |run| {
+            count_started(run, "shift") == 2
+        })
+        .await;
+    held_task.release();
+    wait_for_job(&pool, "shift_logs").await;
+    pool.shutdown().await.expect("pool stops");
+    store
+        .object_store()
+        .put(&state_key, pool_written_state)
+        .await
+        .expect("the captured state is written back");
+    reorder_stored_tasks(&store, "shift-state/shift_logs", &["commit"]).await;
+    let stored_run = read_newest_run(&shift, "shift_logs").await.expect("the run is stored");
+    let console = Console::start(Some(connect_section(vec![("shift", shift.clone())], None).await)).await;
+
+    let (status, body) = console.get("/jobs/shift/shift_logs/runs/1").await;
+
+    assert_eq!(
+        stored_run.tasks().first().map(|task| task.code().as_str()),
+        Some("commit"),
+        "the store holds the waiting commit first"
+    );
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        collect_task_codes(&body),
+        ["plan", "shift", "shift", "commit"],
+        "{body}"
+    );
+    assert!(
+        extract_row(&body, ">commit</span>").contains(">waiting</span>"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn run_page_links_the_segments_the_wal_holds_and_the_commit_snapshot() {
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    let pool = start_pool(&shift, 1, Arc::new(NoopMetrics), |builder| {
+        add_shift_shaped_job(builder, "shift_logs", 7, complete_at_once())
+    })
+    .await;
+    wait_for_job(&pool, "shift_logs").await;
+    pool.shutdown().await.expect("pool stops");
+    let console = Console::start(Some(connect_section(vec![("shift", shift)], None).await)).await;
+    // The WAL still holds the first segment; cleanup removed the second, which the commit recorded.
+    support::put_segment(console.wal.as_ref(), "logs", 7)
+        .await
+        .expect("segment is written");
+    let snapshot_id = support::commit_logs_shift(&console.catalog.catalog, 8)
+        .await
+        .expect("shift commit");
+
+    let (status, body) = console.get("/jobs/shift/shift_logs/runs/1").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(r#"href="/queue/logs/segments/7""#), "{body}");
+    assert!(!body.contains(r#"href="/queue/logs/segments/8""#), "{body}");
+    assert!(
+        body.contains(&format!(r#"href="/catalog/icegate/logs/snapshots/{snapshot_id}""#)),
+        "{body}"
+    );
+    assert!(
+        body.contains("shifted-7.parquet"),
+        "the files a shift wrote are named: {body}"
+    );
+}
+
+/// Installs, once for the whole test binary, a `tracing-opentelemetry` layer over an SDK tracer
+/// as the global subscriber, so the pool's executions record the trace this layer gives them.
+/// The tracer exports nothing.
+///
+/// Global rather than the test thread's default: installed as the thread's default, the layer left
+/// the pool's spans unrecorded whenever other cases ran beside this one - the executor read an
+/// all-zero trace id - while this case alone read a real one. No other case reads a trace, so the
+/// layer changes nothing for them.
+fn install_opentelemetry_layer() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let tracer = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .build()
+            .tracer("icegate_console_test");
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer)),
+        )
+        .expect("no other case sets a global subscriber");
+    });
+}
+
+/// Trace id of the span the caller runs in, as the `OpenTelemetry` layer names it.
+fn read_current_trace_id() -> String {
+    use opentelemetry::trace::TraceContextExt as _;
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
+    tracing::Span::current().context().span().span_context().trace_id().to_string()
+}
+
+#[tokio::test]
+async fn task_with_a_recorded_trace_links_to_it() {
+    install_opentelemetry_layer();
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    let executed_trace_id = Arc::new(watch::Sender::new(None::<String>));
+    let executed_trace_id_for_executor = Arc::clone(&executed_trace_id);
+    let traced = task_fn(move |_ctx| {
+        let executed_trace_id = Arc::clone(&executed_trace_id_for_executor);
+        async move {
+            executed_trace_id.send_replace(Some(read_current_trace_id()));
+            Ok(TaskOutcome::empty())
+        }
+    });
+    let pool = start_pool(&shift, 1, Arc::new(NoopMetrics), |builder| {
+        builder.job("traced", |job| {
+            job.add_task(TaskDefinition::new("work", TASK_TIMEOUT), traced);
+            job.max_iterations(1);
+        })
+    })
+    .await;
+    wait_for_job(&pool, "traced").await;
+    pool.shutdown().await.expect("pool stops");
+    let trace_id = executed_trace_id.borrow().clone().expect("the executor read its trace");
+    let console = Console::start(Some(
+        connect_section(vec![("shift", shift)], Some(TRACE_LINK_TEMPLATE)).await,
+    ))
+    .await;
+
+    let (run_status, run_page) = console.get("/jobs/shift/traced/runs/1").await;
+    let (_, overview) = console.get("/jobs").await;
+
+    assert_eq!(run_status, StatusCode::OK, "{run_page}");
+    let link = format!(r#"href="https://grafana.test/explore?trace={trace_id}""#);
+    assert!(run_page.contains(&link), "{trace_id}: {run_page}");
+    assert!(
+        extract_row(&overview, r#"href="/jobs/shift/traced""#).contains(&link),
+        "{overview}"
+    );
+}
+
+/// An S3 endpoint in front of a case's store that forwards every request unchanged, the
+/// `Host` header included so the signature still holds, except where a case changes the answer.
+struct StoreProxy {
+    endpoint: String,
+    rules: Arc<ProxyRules>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+/// What a [`StoreProxy`] changes.
+struct ProxyRules {
+    upstream: String,
+    client: reqwest::Client,
+    /// Every object under this prefix is deleted once the first listing has passed through and
+    /// before the console gets it: cleanup between the console's listing and its read.
+    cleanup_after_listing: Option<(Arc<dyn ObjectStore>, StorePath)>,
+    is_cleanup_done: AtomicBool,
+    /// Reads of objects whose request path starts here are refused with `403`.
+    refused_reads: Option<String>,
+    /// Once set, no request is answered: a store that stopped answering.
+    is_stalled: AtomicBool,
+}
+
+/// An S3 `AccessDenied` answer.
+const ACCESS_DENIED: &str =
+    r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"#;
+
+impl StoreProxy {
+    async fn start(
+        upstream: &str,
+        cleanup_after_listing: Option<(Arc<dyn ObjectStore>, StorePath)>,
+        refused_reads: Option<String>,
+    ) -> Self {
+        let rules = Arc::new(ProxyRules {
+            upstream: upstream.to_string(),
+            client: reqwest::Client::builder().no_proxy().build().expect("client builds"),
+            cleanup_after_listing,
+            is_cleanup_done: AtomicBool::new(false),
+            refused_reads,
+            is_stalled: AtomicBool::new(false),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("proxy binds");
+        let endpoint = format!("http://{}", listener.local_addr().expect("proxy address"));
+        let router = axum::Router::new().fallback(forward).with_state(Arc::clone(&rules));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("proxy serves");
+        });
+        Self {
+            endpoint,
+            rules,
+            server,
+        }
+    }
+
+    /// From now on, answer no request.
+    fn stall(&self) {
+        self.rules.is_stalled.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for StoreProxy {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn forward(State(rules): State<Arc<ProxyRules>>, request: Request) -> Response {
+    match forward_request(&rules, request).await {
+        Ok(response) => response,
+        Err(error) => (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+    }
+}
+
+async fn forward_request(
+    rules: &ProxyRules,
+    request: Request,
+) -> Result<Response, Box<dyn std::error::Error + Send + Sync>> {
+    if rules.is_stalled.load(Ordering::SeqCst) {
+        return std::future::pending().await;
+    }
+    let (parts, body) = request.into_parts();
+    let path = parts.uri.path();
+    if parts.method == Method::GET && rules.refused_reads.as_deref().is_some_and(|refused| path.starts_with(refused)) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "application/xml")],
+            ACCESS_DENIED,
+        )
+            .into_response());
+    }
+    let is_listing = parts.uri.query().is_some_and(|query| query.contains("list-type=2"));
+    let body = axum::body::to_bytes(body, usize::MAX).await?;
+    let target = format!(
+        "{}{}",
+        rules.upstream,
+        parts.uri.path_and_query().map_or(path, |target| target.as_str())
+    );
+    let mut upstream_request = rules.client.request(parts.method.clone(), target).body(body);
+    for (name, value) in &parts.headers {
+        if name != header::CONTENT_LENGTH && name != header::CONNECTION && name != header::TRANSFER_ENCODING {
+            upstream_request = upstream_request.header(name, value);
+        }
+    }
+    let answer = upstream_request.send().await?;
+    let status = answer.status();
+    let headers: HeaderMap = answer.headers().clone();
+    let bytes = answer.bytes().await?;
+    if is_listing
+        && let Some((store, prefix)) = &rules.cleanup_after_listing
+        && !rules.is_cleanup_done.swap(true, Ordering::SeqCst)
+    {
+        let keys: Vec<StorePath> = store
+            .list(Some(prefix))
+            .map(|object| object.map(|object| object.location))
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<_, _>>()?;
+        for key in keys {
+            store.delete(&key).await?;
+        }
+    }
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = status;
+    for (name, value) in &headers {
+        if name != header::CONNECTION && name != header::TRANSFER_ENCODING {
+            response.headers_mut().append(name, value.clone());
+        }
+    }
+    Ok(response)
+}
+
+#[tokio::test]
+async fn overview_row_survives_a_run_cleaned_up_after_listing() {
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    run_completed_job(&shift, "kept").await;
+    run_completed_job(&shift, "cleaned").await;
+    let proxy = StoreProxy::start(
+        store.endpoint(),
+        Some((store.object_store(), StorePath::from("shift-state/cleaned"))),
+        None,
+    )
+    .await;
+    let proxied_storage = store.storage_at(&proxy.endpoint, JOBS_BUCKET, "shift-state");
+    let console = Console::start(Some(connect_section(vec![("shift", proxied_storage)], None).await)).await;
+
+    let (status, body) = console.get("/jobs").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        extract_row(&body, r#"href="/jobs/shift/kept""#).contains(">ok</span>"),
+        "{body}"
+    );
+    let cleaned_row = extract_row(&body, r#"href="/jobs/shift/cleaned""#);
+    assert!(cleaned_row.contains("no longer kept"), "{cleaned_row}");
+    assert!(
+        !cleaned_row.contains("/runs/"),
+        "a run that is gone is not linked: {cleaned_row}"
+    );
+}
+
+#[tokio::test]
+async fn unreachable_service_store_fails_only_its_rows() {
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    run_completed_job(&shift, "steady").await;
+    let absent_storage = store.storage_at(store.endpoint(), "absent-bucket", "compaction-state");
+    let console = Console::start(Some(
+        connect_section(vec![("shift", shift), ("compaction", absent_storage)], None).await,
+    ))
+    .await;
+
+    let (status, body) = console.get("/jobs").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        extract_row(&body, r#"href="/jobs/shift/steady""#).contains(">ok</span>"),
+        "{body}"
+    );
+    let compaction_group = extract_service_group(&body, "compaction");
+    assert!(compaction_group.contains(r#"role="alert""#), "{compaction_group}");
+    assert!(
+        !extract_service_group(&body, "shift").contains(r#"role="alert""#),
+        "{body}"
+    );
+}
+
+/// The request timeout of a console whose job store stops answering: short, so the case is quick,
+/// and far below what the store's own request timeout and retries add up to.
+const SHORT_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Request timeout of the storage behind a [`StoreProxy`] that stalls: one request alone outlasts
+/// every console request timeout a case uses.
+const STALLED_STORE_REQUEST_TIMEOUT_SECS: u64 = 120;
+
+/// A storage reached through a proxy over `store`'s jobs bucket under `prefix`, whose requests
+/// time out only after [`STALLED_STORE_REQUEST_TIMEOUT_SECS`].
+async fn start_stallable_storage(store: &JobStore, prefix: &str) -> (StoreProxy, JobsStorageConfig) {
+    let proxy = StoreProxy::start(store.endpoint(), None, None).await;
+    let mut storage = store.storage_at(&proxy.endpoint, JOBS_BUCKET, prefix);
+    storage.request_timeout_secs = STALLED_STORE_REQUEST_TIMEOUT_SECS;
+    (proxy, storage)
+}
+
+#[tokio::test]
+async fn store_that_stops_answering_fails_only_its_rows_in_time() {
+    // Whatever the store's own request timeout and retries add up to, the page answers within its
+    // own timeout, with the other services' rows.
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    run_completed_job(&shift, "steady").await;
+    let (proxy, compaction) = start_stallable_storage(&store, "compaction-state").await;
+    let console = Console::start_bounded(
+        Some(connect_section(vec![("shift", shift), ("compaction", compaction)], None).await),
+        SHORT_REQUEST_TIMEOUT,
+    )
+    .await;
+    proxy.stall();
+
+    let (status, body) = console.get("/jobs").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        extract_row(&body, r#"href="/jobs/shift/steady""#).contains(">ok</span>"),
+        "{body}"
+    );
+    assert!(
+        extract_service_group(&body, "compaction").contains(r#"role="alert""#),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn newest_run_is_found_without_waiting_for_later_services() {
+    // The first service in configuration order that keeps the job answers the link; a service
+    // listed after it that stopped answering is not waited for.
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    run_completed_job(&shift, "shift_logs").await;
+    let (proxy, compaction) = start_stallable_storage(&store, "compaction-state").await;
+    let console = Console::start(Some(
+        connect_section(vec![("shift", shift), ("compaction", compaction)], None).await,
+    ))
+    .await;
+    proxy.stall();
+
+    let newest_run = tokio::time::timeout(
+        SHORT_REQUEST_TIMEOUT,
+        console.request("/jobs/newest-run?job=shift_logs"),
+    )
+    .await
+    .expect("the newest run is found without waiting for the stalled store");
+
+    assert_eq!(newest_run.status(), StatusCode::SEE_OTHER);
+    assert_eq!(newest_run.headers()[header::LOCATION], "/jobs/shift/shift_logs/runs/1");
+}
+
+#[tokio::test]
+async fn job_whose_newest_run_cannot_be_read_shows_its_own_error() {
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    run_completed_job(&shift, "readable").await;
+    run_completed_job(&shift, "denied").await;
+    let proxy = StoreProxy::start(
+        store.endpoint(),
+        None,
+        Some(format!("/{JOBS_BUCKET}/shift-state/denied/")),
+    )
+    .await;
+    let proxied_storage = store.storage_at(&proxy.endpoint, JOBS_BUCKET, "shift-state");
+    let console = Console::start(Some(connect_section(vec![("shift", proxied_storage)], None).await)).await;
+
+    let (status, body) = console.get("/jobs").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let readable_row = extract_row(&body, r#"href="/jobs/shift/readable""#);
+    assert!(readable_row.contains(">ok</span>"), "{readable_row}");
+    assert!(!readable_row.contains(r#"role="alert""#), "{readable_row}");
+    assert!(
+        extract_row(&body, r#"href="/jobs/shift/denied""#).contains(r#"role="alert""#),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn stale_run_link_points_to_the_newest_run() {
+    // Seven runs, five kept: the pool's cleaner removes the first two, as it does on a stand.
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    let pool = start_pool(&shift, 1, Arc::new(NoopMetrics), |builder| {
+        builder.job("rolling", |job| {
+            job.add_task(TaskDefinition::new("work", TASK_TIMEOUT), complete_at_once());
+            job.max_iterations(7);
+            job.keep_iterations(5);
+        })
+    })
+    .await;
+    wait_for_job(&pool, "rolling").await;
+    tokio::time::timeout(WAIT_LIMIT, async {
+        while count_kept_runs(&shift, "rolling").await > 5 {
+            tokio::time::sleep(POLL_PAUSE).await;
+        }
+    })
+    .await
+    .expect("the cleaner trims the runs to five within the wait limit");
+    pool.shutdown().await.expect("pool stops");
+    let console = Console::start(Some(connect_section(vec![("shift", shift)], None).await)).await;
+
+    let (status, body) = console.get("/jobs/shift/rolling/runs/1").await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains(r#"class="empty""#), "{body}");
+    assert!(body.contains(r#"href="/jobs/shift/rolling/runs/7""#), "{body}");
+    assert!(
+        !body.contains(r#"role="alert""#),
+        "a stale link is not a failure: {body}"
+    );
+}
+
+/// The run numbers a job page's run history links to, in page order.
+fn collect_run_numbers(body: &str, job_url: &str) -> Vec<u64> {
+    let history_start = body.find(">Runs</h2>").expect("the job page has a run history");
+    let history = &body[history_start..];
+    let prefix = format!(r#"href="{job_url}/runs/"#);
+    history
+        .match_indices(&prefix)
+        .map(|(start, _)| {
+            let rest = &history[start + prefix.len()..];
+            rest[..rest.find('"').expect("href closes")]
+                .parse()
+                .expect("run number is a number")
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn job_page_shows_the_newest_run_and_every_kept_run_newest_first() {
+    // The label holds a space, so the links only work if each one stays one path segment.
+    let store = JobStore::start().await;
+    let wal_cleanup = store.storage("wal-cleanup-state");
+    let pool = start_pool(&wal_cleanup, 1, Arc::new(NoopMetrics), |builder| {
+        builder.job("clean_wal_logs", |job| {
+            job.add_task(TaskDefinition::new("clean", TASK_TIMEOUT), complete_at_once());
+            job.max_iterations(3);
+        })
+    })
+    .await;
+    wait_for_job(&pool, "clean_wal_logs").await;
+    pool.shutdown().await.expect("pool stops");
+    let console = Console::start(Some(connect_section(vec![("WAL cleanup", wal_cleanup)], None).await)).await;
+    let job_url = "/jobs/WAL%20cleanup/clean_wal_logs";
+
+    let (_, overview) = console.get("/jobs").await;
+    let (status, body) = console.get(job_url).await;
+
+    assert!(overview.contains(&format!(r#"href="{job_url}""#)), "{overview}");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let newest_summary = &body[..body.find(">Runs</h2>").expect("the job page has a run history")];
+    assert!(
+        newest_summary.contains(&format!(r#"href="{job_url}/runs/3""#)),
+        "{body}"
+    );
+    // No health label is asserted: the pool writes the three runs milliseconds apart, so the job
+    // turns quiet milliseconds after its last run, and the label depends on how soon the page is
+    // read. The rule itself is pinned by the health module's own tests.
+    assert_eq!(collect_run_numbers(&body, job_url), [3, 2, 1], "{body}");
+}
+
+#[tokio::test]
+async fn run_newer_than_the_newest_is_not_found() {
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    run_completed_job(&shift, "steady").await;
+    let console = Console::start(Some(connect_section(vec![("shift", shift)], None).await)).await;
+
+    let (status, body) = console.get("/jobs/shift/steady/runs/2").await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains(r#"role="alert""#), "{body}");
+    assert!(
+        !body.contains(r#"class="empty""#),
+        "a run never written is not stale: {body}"
+    );
+}
+
+#[tokio::test]
+async fn unknown_service_or_job_is_not_found() {
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    run_completed_job(&shift, "steady").await;
+    let console = Console::start(Some(connect_section(vec![("shift", shift)], None).await)).await;
+
+    for path in [
+        "/jobs/compaction/steady",
+        "/jobs/compaction/steady/runs/1",
+        "/jobs/shift/absent",
+        "/jobs/shift/absent/runs/1",
+    ] {
+        let (status, body) = console.get(path).await;
+
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn store_unreachable_at_startup_is_read_once_it_is_up() {
+    let store = JobStore::start().await;
+    let late_storage = store.storage_at(store.endpoint(), "late-bucket", "shift-state");
+    let console = Console::start(Some(connect_section(vec![("shift", late_storage.clone())], None).await)).await;
+    let (_, page_before) = console.get("/jobs").await;
+    create_s3_bucket(store.endpoint(), "late-bucket")
+        .await
+        .expect("late bucket is created");
+    run_completed_job(&late_storage, "steady").await;
+
+    let (status, page_after) = console.get("/jobs").await;
+
+    assert!(
+        extract_service_group(&page_before, "shift").contains(r#"role="alert""#),
+        "{page_before}"
+    );
+    assert_eq!(status, StatusCode::OK, "{page_after}");
+    assert!(
+        extract_row(&page_after, r#"href="/jobs/shift/steady""#).contains(">ok</span>"),
+        "{page_after}"
+    );
+}
+
+#[tokio::test]
+async fn sidebar_has_no_jobs_without_a_jobs_block() {
+    let console = Console::start(None).await;
+
+    let (_, pipeline) = console.get("/").await;
+    let (status, _) = console.get("/jobs").await;
+
+    assert!(!pipeline.contains(r#"href="/jobs""#), "{pipeline}");
+    assert!(!pipeline.contains("/jobs/newest-run"), "{pipeline}");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn pipeline_links_a_signal_to_its_shift_job() {
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    run_completed_job(&shift, "shift_logs").await;
+    let console = Console::start(Some(
+        connect_section_with_shift(vec![("shift", shift)], None, Some("shift")).await,
+    ))
+    .await;
+
+    let (_, pipeline) = console.get("/").await;
+    let newest_run = console.request("/jobs/newest-run?job=shift_logs").await;
+    let (missing_status, _) = console.get("/jobs/newest-run?job=shift_spans").await;
+
+    for signal in icegate_common::WAL_SIGNALS {
+        let link = format!(r#"href="/jobs/newest-run?job={}""#, signal.shift_job);
+        assert!(
+            extract_row(&pipeline, &format!(r#"href="/queue/{}""#, signal.topic)).contains(&link),
+            "{}: {pipeline}",
+            signal.topic
+        );
+    }
+    assert_eq!(newest_run.status(), StatusCode::SEE_OTHER);
+    assert_eq!(newest_run.headers()[header::LOCATION], "/jobs/shift/shift_logs/runs/1");
+    assert_eq!(missing_status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn pipeline_links_no_shift_job_without_a_shift_service() {
+    // Only maintain's services are listed, so no store keeps a shift job: a link would always
+    // land on "not found".
+    let store = JobStore::start().await;
+    let compaction = store.storage("compaction-state");
+    run_completed_job(&compaction, "compact_logs").await;
+    let console = Console::start(Some(connect_section(vec![("compaction", compaction)], None).await)).await;
+
+    let (status, pipeline) = console.get("/").await;
+
+    assert_eq!(status, StatusCode::OK, "{pipeline}");
+    assert!(
+        pipeline.contains(r#"href="/jobs""#),
+        "the Jobs section is shown: {pipeline}"
+    );
+    assert!(!pipeline.contains("/jobs/newest-run"), "{pipeline}");
+}
+
+/// The code of the task `find_culprit` picks in `run` at `now`.
+fn find_culprit_code(run: &JobRun, now: chrono::DateTime<Utc>) -> Option<&str> {
+    find_culprit(run, now).map(|task| task.code().as_str())
+}
+
+/// Whether the task of `run` coded `code` was refused and now waits out its retry pause.
+///
+/// A case waits for this stored condition rather than for a count of refusals: jobmanager retries
+/// a refusal once its `FAILED_TASK_RETRY_PAUSE` has passed, so a read timed by a count can land on
+/// the retry, and a count does not say which task was refused.
+fn is_retry_pending(run: &JobRun, code: &str) -> bool {
+    matches!(
+        find_task(run, code).condition(Utc::now()),
+        TaskCondition::RetryPending { .. }
+    )
+}
+
+/// The task of `run` coded `code`.
+fn find_task<'a>(run: &'a JobRun, code: &str) -> &'a jobmanager::TaskRun {
+    run.tasks()
+        .iter()
+        .find(|task| task.code().as_str() == code)
+        .unwrap_or_else(|| panic!("{code} is in the run"))
+}
+
+#[tokio::test]
+async fn culprit_ranks_stuck_over_failed_for_good_over_retrying() {
+    let store = JobStore::start().await;
+    let storage = store.storage("maintain-state");
+    let held_task = HeldTask::new();
+    let pool = start_pool(&storage, 3, Arc::new(NoopMetrics), |builder| {
+        builder.job("ranked", |job| {
+            job.add_task(TaskDefinition::new("held", HELD_TASK_TIMEOUT), held_task.executor());
+            job.add_task(
+                TaskDefinition::new("final", TASK_TIMEOUT).with_max_attempts(1),
+                refuse_every_time(),
+            );
+            job.add_task(
+                TaskDefinition::new("flaky", HELD_TASK_TIMEOUT).with_max_attempts(3),
+                refuse_every_time(),
+            );
+            job.max_iterations(1);
+        })
+    })
+    .await;
+    held_task.wait_until_started().await;
+    let run = wait_for_run(&storage, "ranked", |run| {
+        find_task(run, "final").condition(Utc::now()) == TaskCondition::FailedForGood && is_retry_pending(run, "flaky")
+    })
+    .await;
+    let read_at = Utc::now();
+    held_task.release();
+    pool.shutdown().await.expect("pool stops");
+    let held_lease_expired_at =
+        find_task(&run, "held").deadline_at().expect("held task has a deadline") + TimeDelta::milliseconds(1);
+
+    let culprit_while_held = find_culprit_code(&run, read_at);
+    let culprit_past_the_lease = find_culprit_code(&run, held_lease_expired_at);
+
+    assert_eq!(find_task(&run, "held").condition(read_at), TaskCondition::Running);
+    assert_eq!(
+        find_task(&run, "final").condition(read_at),
+        TaskCondition::FailedForGood
+    );
+    assert!(
+        matches!(
+            find_task(&run, "flaky").condition(read_at),
+            TaskCondition::RetryPending { .. }
+        ),
+        "a retry is in the run when the refusal outranks it"
+    );
+    assert!(matches!(
+        find_task(&run, "flaky").condition(held_lease_expired_at),
+        TaskCondition::RetryPending { .. }
+    ));
+    assert_eq!(
+        find_task(&run, "held").condition(held_lease_expired_at),
+        TaskCondition::LeaseExpired
+    );
+    assert_eq!(culprit_while_held, Some("final"), "refused for good outranks a retry");
+    assert_eq!(
+        culprit_past_the_lease,
+        Some("held"),
+        "an expired lease outranks a refusal"
+    );
+}
+
+#[tokio::test]
+async fn culprit_in_trouble_outranks_the_slowest_task() {
+    let store = JobStore::start().await;
+    let storage = store.storage("maintain-state");
+    let held_task = HeldTask::new();
+    let pool = start_pool(&storage, 2, Arc::new(NoopMetrics), |builder| {
+        builder.job("outranked", |job| {
+            job.add_task(TaskDefinition::new("held", HELD_TASK_TIMEOUT), held_task.executor());
+            job.add_task(
+                TaskDefinition::new("flaky", HELD_TASK_TIMEOUT).with_max_attempts(3),
+                refuse_every_time(),
+            );
+            job.max_iterations(1);
+        })
+    })
+    .await;
+    held_task.wait_until_started().await;
+    let run = wait_for_run(&storage, "outranked", |run| is_retry_pending(run, "flaky")).await;
+    held_task.release();
+    pool.shutdown().await.expect("pool stops");
+    let judged_at = find_task(&run, "held").started_at().expect("held task started") + JUDGED_LATER;
+
+    let culprit = find_culprit_code(&run, judged_at);
+
+    assert_eq!(find_task(&run, "held").condition(judged_at), TaskCondition::Running);
+    assert_eq!(culprit, Some("flaky"));
+}
+
+#[tokio::test]
+async fn culprit_without_trouble_is_the_slowest_started_task() {
+    // The quick task's execution ends at its completion, not at the moment judged: judged an hour
+    // into the slow one, the quick one would otherwise be the longer.
+    let store = JobStore::start().await;
+    let storage = store.storage("maintain-state");
+    let held_task = HeldTask::new();
+    let pool = start_pool(&storage, 1, Arc::new(NoopMetrics), |builder| {
+        builder.job("untroubled", |job| {
+            let quick = job.add_task(TaskDefinition::new("quick", TASK_TIMEOUT), complete_at_once());
+            let slow = job.add_task(TaskDefinition::new("slow", HELD_TASK_TIMEOUT), held_task.executor());
+            job.chain(&[quick, slow]);
+            job.max_iterations(1);
+        })
+    })
+    .await;
+    held_task.wait_until_started().await;
+    let run = read_newest_run(&storage, "untroubled").await.expect("the run is stored");
+    held_task.release();
+    pool.shutdown().await.expect("pool stops");
+    let judged_at = find_task(&run, "slow").started_at().expect("slow task started") + JUDGED_LATER;
+
+    let culprit = find_culprit_code(&run, judged_at);
+
+    assert_eq!(find_task(&run, "quick").condition(judged_at), TaskCondition::Completed);
+    assert_eq!(find_task(&run, "slow").condition(judged_at), TaskCondition::Running);
+    assert_eq!(culprit, Some("slow"));
+}
+
+/// The refusals of [`culprit_among_one_trouble_is_the_task_started_first`] that start only once
+/// `first` has refused for good.
+const LATER_REFUSALS: [&str; 2] = ["later_0", "later_1"];
+
+#[tokio::test]
+async fn culprit_among_one_trouble_is_the_task_started_first() {
+    // One worker runs `first` alone; `gate` survives its refusal and only then lets the later
+    // refusals start, so `first` started before every other task refused for good. The stored run
+    // is rewritten to hold `first` between the later refusals: a tie settled by the run's order
+    // then picks a later refusal, from either end of the run.
+    let store = JobStore::start().await;
+    let storage = store.storage("maintain-state");
+    let pool = start_pool(&storage, 1, Arc::new(NoopMetrics), |builder| {
+        builder.job("refusals", |job| {
+            let first_refusal = job.add_task(
+                TaskDefinition::new("first", TASK_TIMEOUT).with_max_attempts(1),
+                refuse_every_time(),
+            );
+            let gate = job.add_task(
+                TaskDefinition::new("gate", TASK_TIMEOUT).with_dependency_tolerance(DependencyTolerance {
+                    allows_failed: true,
+                    allows_skipped: false,
+                }),
+                complete_at_once(),
+            );
+            job.depends_on(gate, &[first_refusal]);
+            for code in LATER_REFUSALS {
+                let later_refusal = job.add_task(
+                    TaskDefinition::new(code, TASK_TIMEOUT).with_max_attempts(1),
+                    refuse_every_time(),
+                );
+                job.depends_on(later_refusal, &[gate]);
+            }
+            job.max_iterations(1);
+        })
+    })
+    .await;
+    wait_for_job(&pool, "refusals").await;
+    pool.shutdown().await.expect("pool stops");
+    let [refusal_before_first, refusal_after_first] = LATER_REFUSALS;
+    let refusals_in_stored_order = [refusal_before_first, "first", refusal_after_first];
+    reorder_stored_tasks(&store, "maintain-state/refusals", &refusals_in_stored_order).await;
+    let run = read_newest_run(&storage, "refusals").await.expect("the run is stored");
+    let read_at = Utc::now();
+    let first_started_at = find_task(&run, "first").started_at().expect("first started");
+
+    let culprit = find_culprit_code(&run, read_at);
+
+    let refusals: Vec<_> = run
+        .tasks()
+        .iter()
+        .filter(|task| task.condition(read_at) == TaskCondition::FailedForGood)
+        .collect();
+    let refusal_codes: Vec<&str> = refusals.iter().map(|task| task.code().as_str()).collect();
+    assert_eq!(
+        refusal_codes, refusals_in_stored_order,
+        "every refusal is final, held in the order the run was rewritten to"
+    );
+    assert!(
+        refusals
+            .iter()
+            .filter(|task| task.code().as_str() != "first")
+            .all(|task| task.started_at() > Some(first_started_at)),
+        "every later refusal started after the first"
+    );
+    assert_eq!(culprit, Some("first"));
+}
+
+#[tokio::test]
+async fn culprit_refused_for_good_is_named_in_a_run_that_completed() {
+    // The dependent survives the refusal and outlasts it, so the run completes and its slowest
+    // task is not the refused one: the refusal is still the task to read.
+    let store = JobStore::start().await;
+    let storage = store.storage("maintain-state");
+    let slow_completion = task_fn(|_ctx| async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Ok(TaskOutcome::empty())
+    });
+    let pool = start_pool(&storage, 1, Arc::new(NoopMetrics), |builder| {
+        builder.job("survived", |job| {
+            let refusal = job.add_task(
+                TaskDefinition::new("refused", TASK_TIMEOUT).with_max_attempts(1),
+                refuse_every_time(),
+            );
+            let survivor = job.add_task(
+                TaskDefinition::new("survivor", TASK_TIMEOUT).with_dependency_tolerance(DependencyTolerance {
+                    allows_failed: true,
+                    allows_skipped: false,
+                }),
+                slow_completion,
+            );
+            job.depends_on(survivor, &[refusal]);
+            job.max_iterations(1);
+        })
+    })
+    .await;
+    wait_for_job(&pool, "survived").await;
+    pool.shutdown().await.expect("pool stops");
+    let run = read_newest_run(&storage, "survived").await.expect("the run is stored");
+    let read_at = Utc::now();
+
+    let culprit = find_culprit_code(&run, read_at);
+
+    assert_eq!(*run.status(), JobStatus::Completed);
+    assert_eq!(
+        find_task(&run, "refused").condition(read_at),
+        TaskCondition::FailedForGood
+    );
+    let measure_task_execution = |code| icegate_console::jobs::measure_execution(find_task(&run, code), read_at);
+    assert!(
+        measure_task_execution("survivor") > measure_task_execution("refused"),
+        "the survivor is the slowest task"
+    );
+    assert_eq!(culprit, Some("refused"));
+}
+
+#[tokio::test]
+async fn newest_run_link_shows_the_failure_of_the_only_store() {
+    // No store answered that it keeps the job, and one could not be read: that one may keep it,
+    // so the link answers with its failure, not "not found".
+    let store = JobStore::start().await;
+    let absent_storage = store.storage_at(store.endpoint(), "absent-bucket", "shift-state");
+    let console = Console::start(Some(connect_section(vec![("shift", absent_storage)], None).await)).await;
+
+    let (status, body) = console.get("/jobs/newest-run?job=shift_logs").await;
+
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(body.contains(r#"role="alert""#), "{body}");
+}
+
+#[tokio::test]
+async fn newest_run_link_finds_the_job_past_a_store_that_fails() {
+    let store = JobStore::start().await;
+    let absent_storage = store.storage_at(store.endpoint(), "absent-bucket", "broken-state");
+    let shift = store.storage("shift-state");
+    run_completed_job(&shift, "shift_logs").await;
+    let console = Console::start(Some(
+        connect_section(vec![("broken", absent_storage), ("shift", shift)], None).await,
+    ))
+    .await;
+
+    let newest_run = console.request("/jobs/newest-run?job=shift_logs").await;
+
+    assert_eq!(newest_run.status(), StatusCode::SEE_OTHER);
+    assert_eq!(newest_run.headers()[header::LOCATION], "/jobs/shift/shift_logs/runs/1");
+}
+
+#[tokio::test]
+async fn run_cleaned_up_between_listing_and_read_is_no_longer_kept() {
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    run_completed_job(&shift, "cleaned").await;
+    let proxy = StoreProxy::start(
+        store.endpoint(),
+        Some((store.object_store(), StorePath::from("shift-state/cleaned"))),
+        None,
+    )
+    .await;
+    let proxied_storage = store.storage_at(&proxy.endpoint, JOBS_BUCKET, "shift-state");
+    let console = Console::start(Some(connect_section(vec![("shift", proxied_storage)], None).await)).await;
+
+    let (status, body) = console.get("/jobs/shift/cleaned/runs/1").await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains(r#"class="empty""#), "{body}");
+    assert!(
+        !body.contains(r#"role="alert""#),
+        "a run gone after the listing named it is not a failure: {body}"
+    );
+    // The listing named run #1 as the newest, and cleanup removed every run: there is none to
+    // point to instead, least of all #1.
+    assert!(
+        !body.contains(r#"href="/jobs/shift/cleaned/runs/"#),
+        "no run is linked: {body}"
+    );
+}
+
+#[tokio::test]
+async fn run_page_orders_a_retried_task_by_its_first_start() {
+    // `retried` first starts before `after_gate`, is refused, and starts again after it: by its
+    // current start it would come later.
+    let store = JobStore::start().await;
+    let storage = store.storage("maintain-state");
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let is_first_attempt_done = Arc::new(watch::Sender::new(false));
+    let retried_executor = {
+        let attempts = Arc::clone(&attempts);
+        let is_first_attempt_done = Arc::clone(&is_first_attempt_done);
+        task_fn(move |_ctx| {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            let is_first_attempt_done = Arc::clone(&is_first_attempt_done);
+            async move {
+                if attempt == 0 {
+                    is_first_attempt_done.send_replace(true);
+                    return Err(JobError::Other(REFUSAL.to_string()).into());
+                }
+                Ok(TaskOutcome::empty())
+            }
+        })
+    };
+    let gate_executor = {
+        let is_first_attempt_done = Arc::clone(&is_first_attempt_done);
+        task_fn(move |_ctx| {
+            let mut receiver = is_first_attempt_done.subscribe();
+            async move {
+                receiver.wait_for(|is_done| *is_done).await.expect("the attempt flag lives");
+                Ok(TaskOutcome::empty())
+            }
+        })
+    };
+    let pool = start_pool(&storage, 2, Arc::new(NoopMetrics), |builder| {
+        builder.job("retrying", |job| {
+            job.add_task(TaskDefinition::new("retried", TASK_TIMEOUT), retried_executor);
+            let gate = job.add_task(TaskDefinition::new("gate", TASK_TIMEOUT), gate_executor);
+            let after_gate = job.add_task(TaskDefinition::new("after_gate", TASK_TIMEOUT), complete_at_once());
+            job.depends_on(after_gate, &[gate]);
+            job.max_iterations(1);
+        })
+    })
+    .await;
+    wait_for_job(&pool, "retrying").await;
+    pool.shutdown().await.expect("pool stops");
+    let run = read_newest_run(&storage, "retrying").await.expect("the run is stored");
+    let console = Console::start(Some(connect_section(vec![("maintain", storage)], None).await)).await;
+
+    let (status, body) = console.get("/jobs/maintain/retrying/runs/1").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(find_task(&run, "retried").attempt(), 2, "the task was retried");
+    assert!(
+        find_task(&run, "retried").started_at() > find_task(&run, "after_gate").started_at(),
+        "the retry started after the later task"
+    );
+    let codes = collect_task_codes(&body);
+    let find_position = |code| {
+        codes
+            .iter()
+            .position(|listed_code| *listed_code == code)
+            .expect("the task is listed")
+    };
+    assert!(find_position("retried") < find_position("after_gate"), "{codes:?}");
+}
+
+/// The request timeout of a case whose WAL link checks fail or stall: longer than such a check
+/// may take, so a page that bounds its checks answers.
+const LINK_CHECK_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// What a page whose WAL link check runs out may take beyond `WAL_LINK_CHECK_TIMEOUT`: its own
+/// reads of the job store and the catalog. A real clock, since the page reads a store and a
+/// catalog over the network, where a paused tokio clock would fire every timeout at once.
+const LINK_CHECK_MARGIN: Duration = Duration::from_secs(3);
+
+#[tokio::test]
+async fn run_page_does_not_wait_on_a_stalled_wal_listing_or_a_missing_table() {
+    // The WAL holds the segment a shift read, but its listing never answers; the table the
+    // commit recorded into is gone. Both checks only decide links: the page answers unlinked.
+    assert!(LINK_CHECK_REQUEST_TIMEOUT > WAL_LINK_CHECK_TIMEOUT + LINK_CHECK_MARGIN);
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    let pool = start_pool(&shift, 1, Arc::new(NoopMetrics), |builder| {
+        add_shift_shaped_job(builder, "shift_logs", 7, complete_at_once())
+    })
+    .await;
+    wait_for_job(&pool, "shift_logs").await;
+    pool.shutdown().await.expect("pool stops");
+    let console = Console::start_with_stalled_wal_listings(
+        Some(connect_section(vec![("shift", shift)], None).await),
+        LINK_CHECK_REQUEST_TIMEOUT,
+    )
+    .await;
+    support::put_segment(console.wal.as_ref(), "logs", 7)
+        .await
+        .expect("segment is written");
+    console
+        .catalog
+        .catalog
+        .drop_table(&icegate_table_ident(LOGS_TABLE))
+        .await
+        .expect("logs table is dropped");
+
+    let requested_at = Instant::now();
+    let (status, body) = console.get("/jobs/shift/shift_logs/runs/1").await;
+    let answered_in = requested_at.elapsed();
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        answered_in < WAL_LINK_CHECK_TIMEOUT + LINK_CHECK_MARGIN,
+        "the stalled check gave up at its own timeout, not the request's: {answered_in:?}"
+    );
+    assert!(body.contains(r#"<span class="font-mono">#7</span> of "#), "{body}");
+    assert!(!body.contains("/queue/logs/segments/"), "{body}");
+    assert!(body.contains(r#"up to <span class="font-mono">#8</span>"#), "{body}");
+    assert!(!body.contains("recorded by snapshot"), "{body}");
+}

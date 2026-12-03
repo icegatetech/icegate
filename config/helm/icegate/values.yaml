@@ -170,9 +170,10 @@ catalogServer:
 ## ---------------------------------------------------------------------------
 ## Console component
 ## ---------------------------------------------------------------------------
-## Read-only web UI over the catalog, the WAL and the shift progress. It never
-## writes to any of them, and it has no authentication: reach it through
-## `kubectl port-forward` or put it behind your own proxy.
+## Read-only web UI over the catalog, the WAL, the shift progress and the
+## services' jobs. It never writes to any of them, and it has no
+## authentication: reach it through `kubectl port-forward` or put it behind
+## your own proxy.
 console:
   enabled: false
   replicaCount: 1
@@ -186,6 +187,15 @@ console:
 
   http:
     port: 8282
+
+  ## Jobs view. The services it lists and where each keeps its job state are not set
+  ## here: the console reads them from the values the services run on
+  ## (`ingest.shift.jobsmanager.storage`, `maintain.*.jobsmanager.storage`), and lists a
+  ## service only while its component, or its switch, is on.
+  jobs:
+    ## Link opened for the trace of a job, with `{trace_id}` standing for the trace id.
+    ## Empty leaves the console without trace links.
+    traceLinkTemplate: ""
 
   ## OpenTelemetry tracing. Off by default: with tracing enabled the console
   ## refuses to start without an endpoint, so set otlpEndpoint (gRPC, e.g.

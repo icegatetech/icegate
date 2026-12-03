@@ -2,8 +2,9 @@
 
 use std::borrow::Cow;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use maud::{Markup, Render, html};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 /// Longest value a table cell shows whole; longer ones keep their head and tail.
 pub const LONG_TEXT_MAX_CHARS: usize = 48;
@@ -23,6 +24,13 @@ const WRAPPING_CLASS: &str = "inline-block min-w-[12ch] whitespace-normal";
 /// What a cell shows for a value that is absent.
 pub const ABSENT_VALUE: &str = "—";
 
+/// Characters a path segment keeps as they are.
+///
+/// Everything else is encoded, so the result never contains `/`, `?`, `#` or whitespace, and
+/// holds `%` only as the lead of an escape (a raw `%` becomes `%25`): it is always one path
+/// segment, and a valid query value too.
+const SEGMENT_SAFE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.');
+
 const BYTE_UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
 
 /// An optional value that renders as itself, or as [`ABSENT_VALUE`] when it is `None`.
@@ -39,6 +47,15 @@ impl<T: Render> Render for OptionalValue<T> {
             None => ABSENT_VALUE.render_to(buffer),
         }
     }
+}
+
+/// `text` as one URL path segment, so a name holding `/` or `?` cannot alter the route.
+///
+/// The router decodes the segment back to `text` exactly once, so a handler receives the name as
+/// it was.
+#[must_use]
+pub fn encode_path_segment(text: &str) -> String {
+    utf8_percent_encode(text, SEGMENT_SAFE).to_string()
 }
 
 /// Formats `offset` the way every screen writes a WAL queue offset, e.g. `#7`.
@@ -169,7 +186,15 @@ pub fn format_decimal(unscaled: i128, scale: u8) -> String {
 /// rather than a negative age.
 #[must_use]
 pub fn format_age(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let seconds = (now - since).num_seconds().max(0);
+    format_duration(now - since)
+}
+
+/// Formats `elapsed` using its two largest units, whole seconds the smallest, e.g. `3 min 12 s`.
+///
+/// A negative `elapsed` reads as `0 s`.
+#[must_use]
+pub fn format_duration(elapsed: TimeDelta) -> String {
+    let seconds = elapsed.num_seconds().max(0);
     let (days, hours, minutes, secs) = (
         seconds / 86_400,
         seconds % 86_400 / 3_600,
@@ -243,14 +268,31 @@ pub fn extract_file_name(path: &str) -> &str {
 /// label.
 #[must_use]
 pub fn render_file_link(href: &str, path: &str, what: &str) -> Markup {
+    render_file(Some(href), path, what)
+}
+
+/// Renders the file name of the storage `path` as [`render_file_link`] does, for a file the
+/// console has no page of.
+#[must_use]
+pub fn render_file_name(path: &str, what: &str) -> Markup {
+    render_file(None, path, what)
+}
+
+/// Renders the file name of `path`, linking to `href` when there is one, for
+/// [`render_file_link`] and [`render_file_name`].
+fn render_file(href: Option<&str>, path: &str, what: &str) -> Markup {
     let shown = truncate_middle(extract_file_name(path), LONG_TEXT_MAX_CHARS);
     // The button goes inside the wrapping block: a table cell keeps its content on one line, so
     // a button after a block that fills the cell would run into the next column.
-    let link = html! {
-        a href=(href) { span class="wrap-anywhere" title=(path) { (shown) } }
+    let file = html! {
+        @if let Some(href) = href {
+            a href=(href) { span class="wrap-anywhere" title=(path) { (shown) } }
+        } @else {
+            span class="wrap-anywhere" title=(path) { (shown) }
+        }
         (render_copy_button(path, what))
     };
-    render_wrapping(&shown, &link)
+    render_wrapping(&shown, &file)
 }
 
 /// Renders `value`, which shows `shown`, free to wrap even in a table cell that keeps its values

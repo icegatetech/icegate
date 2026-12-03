@@ -23,6 +23,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use iceberg::Catalog;
 use icegate_common::icegate_table_ident;
+use icegate_common::job_payload::{
+    COMPACT_FILES_TASK_CODE, COMPACT_MANIFEST_TASK_CODE, ManifestCompactInput, RewriteInput,
+};
 use icegate_common::manifest_scan::list_data_files_with_stats;
 use jobmanager::{
     Error as JobError, TaskCode, TaskContext, TaskDefinition, TaskExecutor, TaskOutcome, TaskRef, TaskResult,
@@ -31,16 +34,9 @@ use tracing::{Instrument, info, info_span};
 
 use crate::compact::compactor::CompactJobSpec;
 use crate::compact::data::planner::{PlannerLimits, plan_rewrite_groups};
-use crate::compact::data::rewrite::{CompactFilesExecutor, RewriteInput, RewriteOutcome};
-use crate::compact::manifest::rewrite::{ManifestCompactExecutor, ManifestCompactInput, ManifestCompactOutcome};
+use crate::compact::data::rewrite::{CompactFilesExecutor, RewriteOutcome};
+use crate::compact::manifest::rewrite::{ManifestCompactExecutor, ManifestCompactOutcome};
 use crate::compact::metrics::CompactMetrics;
-
-/// Task code for the compaction PLAN task (enumerate + fan-out REWRITEs).
-pub const PLAN_TASK_CODE: &str = "compact_plan";
-/// Task code for the compaction REWRITE task (merge one group + atomic replace).
-pub const FILES_TASK_CODE: &str = "compact_files";
-/// Task code for the manifest-compaction task (repack one manifest group).
-pub const MANIFEST_TASK_CODE: &str = "compact_manifest";
 
 /// Per-table PLAN runner: enumerate the table's data files, bin-pack them into
 /// rewrite groups, and fan out one REWRITE task per group.
@@ -176,8 +172,8 @@ impl PlanTaskRunner {
             // file *count*, so a partition of many tiny files can still produce a
             // large path list. Cap files-per-group (or chunk the payload) so a
             // pathological partition degrades gracefully instead of erroring.
-            let files_task =
-                TaskDefinition::new(TaskCode::new(FILES_TASK_CODE), self.compact_files_timeout).with_input(payload);
+            let files_task = TaskDefinition::new(TaskCode::new(COMPACT_FILES_TASK_CODE), self.compact_files_timeout)
+                .with_input(payload);
             rewrite_tasks.push(ctx.job().add_task(files_task)?);
         }
 
@@ -187,9 +183,10 @@ impl PlanTaskRunner {
         };
         let payload = serde_json::to_vec(&manifest_input)
             .map_err(|e| JobError::Other(format!("failed to serialize manifest compact input: {e}")))?;
-        let manifest_task = TaskDefinition::new(TaskCode::new(MANIFEST_TASK_CODE), self.compact_manifest_timeout)
-            .with_input(payload)
-            .with_dependencies(rewrite_tasks);
+        let manifest_task =
+            TaskDefinition::new(TaskCode::new(COMPACT_MANIFEST_TASK_CODE), self.compact_manifest_timeout)
+                .with_input(payload)
+                .with_dependencies(rewrite_tasks);
         ctx.job().add_task(manifest_task)?;
 
         info!(

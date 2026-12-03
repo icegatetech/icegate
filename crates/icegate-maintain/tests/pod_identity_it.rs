@@ -23,9 +23,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use common::recording_endpoint::{RecordedRequest, RecordingEndpoint};
+use icegate_common::jobs_storage::JobsStorageConfig;
 use icegate_common::storage::{S3Config, StorageBackend};
 use icegate_common::{CancellationToken, CatalogBackend, CatalogBuilder, CatalogConfig, IoHandle};
-use icegate_maintain::jobs::JobsStorageConfig;
 use jobmanager::prelude::{JobsManager, TaskDefinition, task_fn};
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
@@ -197,15 +197,13 @@ async fn sign_one_request_per_s3_client() {
         endpoint: Some(s3_endpoint),
         bucket: JOBS_BUCKET.to_string(),
         region: REGION.to_string(),
-        ..JobsStorageConfig::default()
+        ..JobsStorageConfig::with_default_prefix("compactor")
     };
     // `build` checks the bucket with a HEAD before it returns. The builder
     // refuses a pool without a job, so the pool gets one; it is never started,
     // so the job never runs.
     JobsManager::builder()
-        .s3(jobs_storage
-            .to_s3_storage_config("compaction")
-            .expect("job-state storage configuration"))
+        .s3(jobs_storage.to_s3_config().expect("job-state storage configuration"))
         .job("pod-identity-probe", |job| {
             job.add_task(
                 TaskDefinition::new("probe", Duration::from_secs(5)),

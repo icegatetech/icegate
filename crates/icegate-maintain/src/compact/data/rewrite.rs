@@ -34,13 +34,13 @@ use iceberg::spec::DataFile;
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use icegate_common::iceberg_write::{WriteConfig, write_record_batches_to_parquet};
+use icegate_common::job_payload::RewriteInput;
 use icegate_common::manifest_scan::{DataFileStats, list_data_files_in_partition};
 use icegate_common::merge::sort_key::SortColumnsDescriptor;
 use icegate_common::merge::{
     MergeInput, MergePosition, RowGroupsMerger, SchemaTransitionMergeSource, SortedBatchMergerConfig,
 };
 use icegate_common::{WAL_OFFSET_PROPERTY, icegate_table_ident};
-use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, info_span};
 
@@ -55,29 +55,6 @@ use crate::error::{MaintainError, Result};
 /// pathologically wide group from opening an unbounded number of object-store
 /// reads at once.
 const MAX_READ_PARALLELISM: usize = 8;
-
-/// A serialized PLAN → REWRITE message: one rewrite group to execute.
-///
-/// Produced by the planner (Task 4.4 wiring) for one partition and persisted in
-/// the job queue, so it must round-trip through serde. The
-/// [`input_file_paths`](Self::input_file_paths) are listed in sorted order
-/// (position = index), matching the order [`CompactFilesExecutor::execute`] assigns
-/// to the merger.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RewriteInput {
-    /// Table name within the `icegate` namespace (e.g. `logs`, `spans`).
-    pub table: String,
-    /// Stable `(tenant_id, day)` partition key the rewrite group belongs to.
-    pub partition_key: String,
-    /// Input data-file paths, in sorted order (position = index).
-    pub input_file_paths: Vec<String>,
-    /// W3C traceparent of the PLAN span that fanned this rewrite out; the REWRITE
-    /// task links its span back to it (see [`crate::compact::tasks`]). `None` when
-    /// the planner ran with no active trace context (tracing disabled) or the
-    /// payload predates the field.
-    #[serde(default)]
-    pub trace_context: Option<String>,
-}
 
 /// Outcome of executing one REWRITE task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -516,7 +493,7 @@ async fn cleanup_orphaned_outputs(file_io: &FileIO, paths: &[String]) {
 
 #[cfg(test)]
 mod tests {
-    use super::RewriteInput;
+    use icegate_common::job_payload::RewriteInput;
 
     /// REWRITE payloads outlive the process that wrote them: a task queued
     /// before `trace_context` existed is still sitting in S3 job-state when the

@@ -2,10 +2,11 @@
 
 use std::collections::HashMap;
 
+use icegate_common::jobs_storage::JobsStorageConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::error::MaintainError;
-use crate::jobs::{JobsManagerConfig, JobsStorageConfig};
+use crate::jobs::JobsManagerConfig;
 
 /// Region sentinel for providers that publish one worldwide price.
 pub const GLOBAL_REGION: &str = "global";
@@ -108,10 +109,7 @@ impl Default for PricingConfig {
             // one: three jobmanagers share a bucket, and each has its own job
             // registry, so they must not share a prefix.
             jobsmanager: JobsManagerConfig {
-                storage: JobsStorageConfig {
-                    prefix: "pricing".to_string(),
-                    ..JobsStorageConfig::default()
-                },
+                storage: JobsStorageConfig::with_default_prefix("pricing"),
                 ..JobsManagerConfig::default()
             },
         }

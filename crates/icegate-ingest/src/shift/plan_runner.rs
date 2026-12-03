@@ -356,10 +356,11 @@ where
             .commit_timeout(shift_tasks_scheduled)
             .map_err(|e| Error::Other(e.to_string()))?;
         // TODO(med): check task max attempts constant (default 5)
-        let commit_definition = TaskDefinition::new(TaskCode::new(super::COMMIT_TASK_CODE), commit_timeout).with_input(
-            serde_json::to_vec(&commit_input)
-                .map_err(|e| Error::Other(format!("failed to serialize commit input: {e}")))?,
-        );
+        let commit_definition = TaskDefinition::new(TaskCode::new(super::SHIFT_COMMIT_TASK_CODE), commit_timeout)
+            .with_input(
+                serde_json::to_vec(&commit_input)
+                    .map_err(|e| Error::Other(format!("failed to serialize commit input: {e}")))?,
+            );
 
         // TODO(high): Add a transactional runtime-task batch API to jobmanager and use it here.
         // It must validate and persist the shift tasks plus the commit task atomically, so an

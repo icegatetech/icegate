@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use iceberg::Catalog;
 use icegate_common::iceberg_write::WriteConfig;
+use icegate_common::job_payload::{COMPACT_FILES_TASK_CODE, COMPACT_MANIFEST_TASK_CODE, COMPACT_PLAN_TASK_CODE};
 use icegate_common::merge::sort_key::SortColumnsDescriptor;
 use icegate_common::parquet_encoding::{
     EVENTS_BLOOM_COLUMNS, EVENTS_COLUMN_ENCODINGS, LOGS_BLOOM_COLUMNS, LOGS_COLUMN_ENCODINGS, METRICS_BLOOM_COLUMNS,
@@ -20,9 +21,7 @@ use crate::compact::data::planner::PlannerLimits;
 use crate::compact::data::rewrite::CompactFilesExecutor;
 use crate::compact::manifest::rewrite::ManifestCompactExecutor;
 use crate::compact::metrics::CompactMetrics;
-use crate::compact::tasks::{
-    CompactFilesRunner, CompactManifestRunner, FILES_TASK_CODE, MANIFEST_TASK_CODE, PLAN_TASK_CODE, PlanTaskRunner,
-};
+use crate::compact::tasks::{CompactFilesRunner, CompactManifestRunner, PlanTaskRunner};
 use crate::error::{MaintainError, Result};
 
 /// Specification for one per-table compaction job.
@@ -200,7 +199,7 @@ impl Compactor {
         // The pool records nothing: compaction's own instruments are `CompactMetrics`, and the
         // jobmanager's job/task/storage measurements are not collected for this component.
         let mut builder = JobsManager::builder()
-            .s3(config.jobsmanager.storage.to_s3_storage_config(COMPACTION_CONFIG_BLOCK)?)
+            .s3(config.jobsmanager.to_s3_config(COMPACTION_CONFIG_BLOCK)?)
             .workers(config.jobsmanager.worker_count)
             .poll_interval(Duration::from_millis(config.jobsmanager.poll_interval_ms));
 
@@ -243,13 +242,13 @@ impl Compactor {
                     job.max_iterations(max);
                 }
                 job.add_task(
-                    TaskDefinition::new(TaskCode::new(PLAN_TASK_CODE), rewrite_timeout),
+                    TaskDefinition::new(TaskCode::new(COMPACT_PLAN_TASK_CODE), rewrite_timeout),
                     plan_runner,
                 );
                 // REWRITE and MANIFEST tasks are created by PLAN at runtime, so only their
                 // executors are registered here.
-                job.add_task_executor(TaskCode::new(FILES_TASK_CODE), rewrite_runner);
-                job.add_task_executor(TaskCode::new(MANIFEST_TASK_CODE), manifest_runner);
+                job.add_task_executor(TaskCode::new(COMPACT_FILES_TASK_CODE), rewrite_runner);
+                job.add_task_executor(TaskCode::new(COMPACT_MANIFEST_TASK_CODE), manifest_runner);
             });
         }
 

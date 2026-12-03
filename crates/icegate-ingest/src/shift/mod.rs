@@ -32,13 +32,14 @@ use std::{sync::Arc, time::Duration};
 
 use commit_runner::CommitTaskRunnerImpl;
 pub(crate) use config::ShiftConfig;
-pub(crate) use executor::{
-    COMMIT_TASK_CODE, CommitExecutor, CommitInput, PLAN_TASK_CODE, PlanExecutor, PlannedRowGroup, SHIFT_TASK_CODE,
-    SegmentToRead, ShiftExecutor, ShiftInput, ShiftOutput,
-};
+pub(crate) use executor::{CommitExecutor, PlanExecutor, ShiftExecutor};
 use iceberg::Catalog;
 pub(crate) use iceberg_storage::IcebergStorage;
 use iceberg_storage::writer_max_parquet_bytes;
+pub(crate) use icegate_common::job_payload::{
+    CommitInput, PlannedRowGroup, SHIFT_COMMIT_TASK_CODE, SHIFT_PLAN_TASK_CODE, SHIFT_TASK_CODE, SegmentToRead,
+    ShiftInput, ShiftOutput,
+};
 use icegate_common::parquet_writer::ColumnEncoding;
 use icegate_queue::ParquetQueueReader;
 use instrumentation::{
@@ -224,13 +225,13 @@ impl Shifter {
                     job.max_iterations(max_iterations);
                 }
                 job.add_task(
-                    TaskDefinition::new(PLAN_TASK_CODE, plan_timeout),
+                    TaskDefinition::new(SHIFT_PLAN_TASK_CODE, plan_timeout),
                     Arc::new(PlanExecutor::new(plan_runner)),
                 );
                 // The shift and commit tasks are created by the plan task at runtime, so only
                 // their executors are registered here.
                 job.add_task_executor(SHIFT_TASK_CODE, Arc::new(ShiftExecutor::new(shift_runner)));
-                job.add_task_executor(COMMIT_TASK_CODE, Arc::new(CommitExecutor::new(commit_runner)));
+                job.add_task_executor(SHIFT_COMMIT_TASK_CODE, Arc::new(CommitExecutor::new(commit_runner)));
             });
         }
 
