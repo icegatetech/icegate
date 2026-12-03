@@ -685,7 +685,8 @@ fn add_shift_shaped_job(
 #[tokio::test]
 async fn run_page_orders_tasks_by_first_start() {
     // The second shift is held, so the commit waiting on it has never started: an unstarted task
-    // comes last, after every started one.
+    // comes last, after every started one. The run is stored with the commit first, so the page
+    // order comes from the page's own sort, not from the order the store holds the tasks in.
     let store = JobStore::start().await;
     let shift = store.storage("shift-state");
     let held_task = HeldTask::new();
@@ -693,14 +694,30 @@ async fn run_page_orders_tasks_by_first_start() {
         add_shift_shaped_job(builder, "shift_logs", 7, held_task.executor())
     })
     .await;
-    wait_for_run(&shift, "shift_logs", |run| count_started(run, "shift") == 2).await;
-    let console = Console::start(Some(connect_section(vec![("shift", shift.clone())], None).await)).await;
-
-    let (status, body) = console.get("/jobs/shift/shift_logs/runs/1").await;
+    let (state_key, pool_written_state) =
+        capture_state_object(&store, &shift, "shift-state/shift_logs", "shift_logs", |run| {
+            count_started(run, "shift") == 2
+        })
+        .await;
     held_task.release();
     wait_for_job(&pool, "shift_logs").await;
     pool.shutdown().await.expect("pool stops");
+    store
+        .object_store()
+        .put(&state_key, pool_written_state)
+        .await
+        .expect("the captured state is written back");
+    reorder_stored_tasks(&store, "shift-state/shift_logs", &["commit"]).await;
+    let stored_run = read_newest_run(&shift, "shift_logs").await.expect("the run is stored");
+    let console = Console::start(Some(connect_section(vec![("shift", shift.clone())], None).await)).await;
 
+    let (status, body) = console.get("/jobs/shift/shift_logs/runs/1").await;
+
+    assert_eq!(
+        stored_run.tasks().first().map(|task| task.code().as_str()),
+        Some("commit"),
+        "the store holds the waiting commit first"
+    );
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         collect_task_codes(&body),
