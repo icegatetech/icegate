@@ -6,7 +6,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::future::join_all;
 use futures::stream::FuturesOrdered;
-use jobmanager::{IterationListing, JobCode, JobListing, JobRun, JobStateReader, RetrierConfig, S3Config};
+use jobmanager::{IterationListing, JobCode, JobListing, JobRun, JobStateReader, RetrierConfig, S3Config, Uuid};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -117,6 +117,44 @@ struct KeptIterations<'a> {
     newest: IterationListing,
     /// Newest first; never empty.
     iterations: Vec<IterationListing>,
+}
+
+impl KeptIterations<'_> {
+    /// Whether run `iter_num` of the job `code`, as this store keeps it, holds task `task_id`.
+    ///
+    /// One read, when the listing names the run.
+    ///
+    /// # Errors
+    ///
+    /// [`ConsoleError::JobState`] when the run cannot be read or does not decode.
+    async fn find_task_holding(
+        &self,
+        code: &JobCode,
+        iter_num: u64,
+        task_id: Uuid,
+        cancel: &CancellationToken,
+    ) -> Result<TaskHolding, ConsoleError> {
+        let Some(iteration) = self.iterations.iter().find(|iteration| iteration.iter_num() == iter_num) else {
+            return Ok(TaskHolding::RunNotKept);
+        };
+        Ok(match self.store.read_iteration(code, iteration, cancel).await? {
+            Some(run) if run.tasks().any(|task| task.id() == task_id) => TaskHolding::HoldsTask,
+            Some(_) => TaskHolding::LacksTask,
+            // Cleanup deleted the run between the listing and the read.
+            None => TaskHolding::RunNotKept,
+        })
+    }
+}
+
+/// What one store's copy of a run says about a task of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskHolding {
+    /// The store keeps the run, and the run holds the task.
+    HoldsTask,
+    /// The store keeps the run, and the run does not hold the task.
+    LacksTask,
+    /// The store does not keep the run, so cannot tell.
+    RunNotKept,
 }
 
 /// One configured service and, once reached, the reader of its store.
@@ -412,6 +450,89 @@ impl JobsReader {
         Err(first_failure.unwrap_or_else(|| ConsoleError::NotFound {
             what: format!("job {code} in any service"),
         }))
+    }
+
+    /// Label of the service that ran task `task_id` of run `iter_num` of the job `code`.
+    ///
+    /// One listing of the job per service, all concurrent, and every read within `read_budget`.
+    /// When one store keeps the job, its service is the answer and no run is read. When several
+    /// do - labels are unique, job codes need not be - run `iter_num` is read from each of them:
+    /// the service whose run holds the task is the answer; failing that, the first, in
+    /// configuration order, whose store no longer keeps the run, since only that run could have
+    /// held it. A service whose store cannot be reached or listed does not hide the job when
+    /// another service keeps it.
+    ///
+    /// # Errors
+    ///
+    /// [`ConsoleError::NotFound`] when no store keeps state of the job, or every store keeping it
+    /// keeps run `iter_num` without the task. When no store keeps the job but one could not be
+    /// reached or listed, the first such failure instead, since that store may be the one keeping
+    /// it; likewise, when no store's run holds the task but a run could not be read, that read's
+    /// failure. [`ConsoleError::TimedOut`] when `read_budget` runs out.
+    pub async fn find_task_service(
+        &self,
+        code: &JobCode,
+        iter_num: u64,
+        task_id: Uuid,
+        read_budget: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<&str, ConsoleError> {
+        let budget = ReadBudget::new(read_budget);
+        let listings = join_all(self.services.iter().map(|service| async move {
+            let listing = read_within(budget, service.list_kept_iterations(code, cancel)).await;
+            (service, listing)
+        }))
+        .await;
+        let mut first_failure = None;
+        let mut keepers = Vec::with_capacity(listings.len());
+        for (service, listing) in listings {
+            match listing {
+                Ok(kept_iterations) => keepers.push((service, kept_iterations)),
+                Err(ConsoleError::NotFound { .. }) => {}
+                Err(error) => {
+                    first_failure.get_or_insert(error);
+                }
+            }
+        }
+        let [(first_keeper, _), ..] = keepers.as_slice() else {
+            return Err(first_failure.unwrap_or_else(|| ConsoleError::NotFound {
+                what: format!("job {code} in any service"),
+            }));
+        };
+        if keepers.len() == 1 {
+            return Ok(&first_keeper.config.label);
+        }
+        // Only a job several stores keep pays for reading the run, once per store.
+        let holdings = join_all(keepers.iter().map(|(service, kept_iterations)| async move {
+            let holding = read_within(
+                budget,
+                kept_iterations.find_task_holding(code, iter_num, task_id, cancel),
+            )
+            .await;
+            (*service, holding)
+        }))
+        .await;
+        let mut first_read_failure = None;
+        let mut first_without_run = None;
+        for (service, holding) in holdings {
+            match holding {
+                Ok(TaskHolding::HoldsTask) => return Ok(&service.config.label),
+                Ok(TaskHolding::LacksTask) => {}
+                Ok(TaskHolding::RunNotKept) => {
+                    first_without_run.get_or_insert(service);
+                }
+                Err(error) => {
+                    first_read_failure.get_or_insert(error);
+                }
+            }
+        }
+        match (first_read_failure, first_without_run) {
+            (Some(error), _) => Err(error),
+            (None, Some(service)) => Ok(&service.config.label),
+            (None, None) => Err(ConsoleError::NotFound {
+                what: format!("task {task_id} of run #{iter_num} of job {code}"),
+            }),
+        }
     }
 
     /// The service the configuration labels `label`.

@@ -1302,6 +1302,41 @@ async fn run_resolver_redirects_to_the_service_that_keeps_the_job() {
     assert!(run_page.contains(&format!(r#"id="task-{task}""#)), "{run_page}");
 }
 
+/// Labels are unique, job codes need not be: each of two stores keeps a run 1 of `shift_logs`, and
+/// only the task decides which service ran it.
+#[tokio::test]
+async fn run_resolver_redirects_to_the_service_whose_run_holds_the_task() {
+    let store = JobStore::start().await;
+    let shift_eu = store.storage("shift-eu-state");
+    let shift_us = store.storage("shift-us-state");
+    run_completed_job(&shift_eu, "shift_logs").await;
+    run_completed_job(&shift_us, "shift_logs").await;
+    let us_run = read_newest_run(&shift_us, "shift_logs").await.expect("the run is stored");
+    let task = us_run.tasks().next().expect("the run holds its task").id();
+    let console = Console::start(Some(
+        connect_section(vec![("shift-eu", shift_eu), ("shift-us", shift_us)], None).await,
+    ))
+    .await;
+
+    let resolved = console
+        .request(&format!("/jobs/run?job=shift_logs&iteration=1&task={task}"))
+        .await;
+    let (unheld_status, unheld_body) = console
+        .get("/jobs/run?job=shift_logs&iteration=1&task=0192f3a4-7b1c-7d2e-9a10-5c3b8e4f6a21")
+        .await;
+
+    assert_eq!(resolved.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resolved.headers()[header::LOCATION],
+        format!("/jobs/shift-us/shift_logs/runs/1#task-{task}").as_str()
+    );
+    assert_eq!(
+        unheld_status,
+        StatusCode::NOT_FOUND,
+        "no kept copy of the run holds the task: {unheld_body}"
+    );
+}
+
 #[tokio::test]
 async fn snapshot_page_links_the_task_that_wrote_it() {
     let store = JobStore::start().await;

@@ -198,12 +198,15 @@ pub struct RunResolverQuery {
 /// Answer `GET /jobs/run?job={code}&iteration={n}&task={id}`: a redirect (303) to the row of task
 /// `id` on the page of run `n` of the job `code`.
 ///
-/// The service is the first configured one whose store keeps the job. The resolver serves a page
-/// that knows a task but not its service, so that page reads no job state: a snapshot names the
-/// task that wrote it in its summary properties. The redirect goes to the run asked for, not the
-/// newest, so a run the store no longer keeps is answered by its run page. A missing or
-/// unparseable parameter answers 400, a job no store keeps 404, with the failure of a store that
-/// could not be read instead when there was one.
+/// The service is the one whose store keeps the job; when several stores keep a job of that code,
+/// the one whose run `n` holds the task ([`JobsReader::find_task_service`]). The resolver serves a
+/// page that knows a task but not its service, so that page reads no job state: a snapshot names
+/// the task that wrote it in its summary properties. The redirect goes to the run asked for, not
+/// the newest, so a run the store no longer keeps is answered by its run page. A missing or
+/// unparseable parameter answers 400; a job no store keeps, or a task no kept copy of the run
+/// holds, 404, with the failure of a store that could not be read instead when there was one.
+///
+/// [`JobsReader::find_task_service`]: crate::jobs::JobsReader::find_task_service
 pub async fn show_run_resolver(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -222,13 +225,19 @@ pub async fn show_run_resolver(
         })?;
         let code = JobCode::new(query.job);
         let section = find_section(&state)?;
-        let location = section
+        let service = section
             .reader
-            .find_newest_run(&code, measure_read_budget(&state), &state.shutdown)
+            .find_task_service(
+                &code,
+                query.iteration,
+                query.task,
+                measure_read_budget(&state),
+                &state.shutdown,
+            )
             .await?;
         Ok(format!(
             "{}#{}",
-            build_run_url(location.service, &code, query.iteration),
+            build_run_url(service, &code, query.iteration),
             build_task_anchor(query.task)
         ))
     };
