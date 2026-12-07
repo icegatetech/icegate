@@ -464,7 +464,7 @@ impl JobsReader {
     ///
     /// # Errors
     ///
-    /// [`ConsoleError::NotFound`] when no store keeps state of the job, or every store keeping it
+    /// [`ConsoleError::NotFound`] when no store keeps state of the job, or when several do and each
     /// keeps run `iter_num` without the task. When no store keeps the job but one could not be
     /// reached or listed, the first such failure instead, since that store may be the one keeping
     /// it; likewise, when no store's run holds the task but a run could not be read, that read's

@@ -202,9 +202,11 @@ pub struct RunResolverQuery {
 /// the one whose run `n` holds the task ([`JobsReader::find_task_service`]). The resolver serves a
 /// page that knows a task but not its service, so that page reads no job state: a snapshot names
 /// the task that wrote it in its summary properties. The redirect goes to the run asked for, not
-/// the newest, so a run the store no longer keeps is answered by its run page. A missing or
-/// unparseable parameter answers 400; a job no store keeps, or a task no kept copy of the run
-/// holds, 404, with the failure of a store that could not be read instead when there was one.
+/// the newest, so a run the store no longer keeps is answered by its run page, and so is a task
+/// the run does not hold when one store keeps the job, since its run is not read here. A missing
+/// or unparseable parameter answers 400. A job no store keeps answers 404, and so does a task when
+/// several stores keep the job and each keeps run `n` without it, with the failure of a store that
+/// could not be read instead when there was one.
 ///
 /// [`JobsReader::find_task_service`]: crate::jobs::JobsReader::find_task_service
 pub async fn show_run_resolver(
