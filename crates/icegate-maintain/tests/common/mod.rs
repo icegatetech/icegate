@@ -11,6 +11,8 @@
 // exercise only a subset of these helpers, so unused-item lints are expected.
 #![allow(dead_code, clippy::expect_used, clippy::unwrap_used)]
 
+pub mod execution_trace;
+pub mod job_state;
 pub mod recording_endpoint;
 
 use std::collections::HashMap;

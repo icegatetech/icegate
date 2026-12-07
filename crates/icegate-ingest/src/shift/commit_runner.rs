@@ -97,7 +97,7 @@ impl<S> CommitTaskRunner for CommitTaskRunnerImpl<S>
 where
     S: Storage + 'static,
 {
-    #[tracing::instrument(name="commit_run", skip(self, ctx), fields(task_id = %ctx.id()))]
+    #[tracing::instrument(name="commit_run", skip(self, ctx), fields(task_id = %ctx.task().id()))]
     async fn run(&self, ctx: &TaskContext) -> Result<CommitResult, CommitTaskFailure> {
         let cancel_token = ctx.cancel_token();
         if cancel_token.is_cancelled() {
@@ -107,7 +107,7 @@ where
             });
         }
 
-        let input: CommitInput = super::executor::parse_task_input(ctx.input())
+        let input: CommitInput = super::executor::parse_task_input(ctx.task().get_input())
             .map_err(|err| CommitTaskFailure::new(CommitFailureReason::Serialization, err))?;
 
         // TODO(low): Move to CommitTaskRunnerWithMetrics aka instrumentation.

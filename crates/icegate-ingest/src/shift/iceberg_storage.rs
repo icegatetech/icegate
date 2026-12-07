@@ -503,12 +503,15 @@ mod tests {
     use icegate_common::{
         ICEGATE_NAMESPACE, LOGS_TABLE, LOGS_TOPIC,
         catalog::{CatalogBackend, CatalogBuilder, CatalogConfig, IoHandle},
+        job_baggage::JOB_CODE_PROPERTY,
         schema::{logs_partition_spec, logs_schema, logs_sort_order},
         schema_transition::SchemaTransitionError,
+        testing::CatalogWithInterleavedAppend,
     };
     use uuid::Uuid;
 
     use super::*;
+    use crate::shift::test_utils::two_tenant_ingest_batches_with_schema;
 
     /// A memory catalog holding the logs table in the IceGate namespace.
     async fn create_memory_logs_catalog() -> Arc<dyn Catalog> {
@@ -793,6 +796,85 @@ mod tests {
         assert!(matches!(error, Some(IngestError::Shift(_))), "got {error:?}");
         let table = catalog.load_table(&icegate_table_ident(LOGS_TABLE)).await.expect("load table");
         assert!(table.metadata().current_snapshot().is_none());
+    }
+
+    /// The snapshot id a commit answers with is the one of the snapshot it wrote, read off the table
+    /// the commit returned: a table loaded afterwards may already name a later writer's snapshot.
+    #[tokio::test]
+    async fn commit_names_its_own_snapshot_when_another_writer_commits_right_after_it() {
+        let inner_catalog = create_memory_logs_catalog().await;
+        let writing_storage = IcebergStorage::new(
+            Arc::clone(&inner_catalog),
+            LOGS_TABLE,
+            &ShiftConfig::default(),
+            64 * 1024 * 1024,
+            &[],
+            &[],
+        );
+        let cancel_token = CancellationToken::new();
+        let target = writing_storage
+            .load_write_target(&cancel_token)
+            .await
+            .expect("load write target");
+        let [own_batch, interleaved_batch] = two_tenant_ingest_batches_with_schema(target.arrow_schema());
+        let own_files = writing_storage
+            .write_record_batches(
+                target.clone(),
+                futures::stream::iter([Ok(own_batch)]).boxed(),
+                &cancel_token,
+            )
+            .await
+            .expect("write the committed files")
+            .data_files;
+        let interleaved_file = writing_storage
+            .write_record_batches(
+                target,
+                futures::stream::iter([Ok(interleaved_batch)]).boxed(),
+                &cancel_token,
+            )
+            .await
+            .expect("write the interleaved file")
+            .data_files
+            .into_iter()
+            .next()
+            .expect("a written batch yields a data file");
+        let catalog = Arc::new(CatalogWithInterleavedAppend::new(
+            Arc::clone(&inner_catalog),
+            interleaved_file,
+        ));
+        let storage = IcebergStorage::new(catalog, LOGS_TABLE, &ShiftConfig::default(), 64 * 1024 * 1024, &[], &[]);
+
+        let commit_outcome = storage
+            .commit(
+                own_files,
+                LOGS_TOPIC,
+                7,
+                &TaskIdentity::new("shift_logs", 1, Uuid::nil()),
+                &cancel_token,
+            )
+            .await
+            .expect("commit the files");
+
+        let table = inner_catalog
+            .load_table(&icegate_table_ident(LOGS_TABLE))
+            .await
+            .expect("load table");
+        let own_snapshot_ids: Vec<i64> = table
+            .metadata()
+            .snapshots()
+            .filter(|snapshot| {
+                let properties = &snapshot.summary().additional_properties;
+                properties.get(WAL_OFFSET_PROPERTY).map(String::as_str) == Some("7")
+                    && properties.get(JOB_CODE_PROPERTY).map(String::as_str) == Some("shift_logs")
+            })
+            .map(|snapshot| snapshot.snapshot_id())
+            .collect();
+        assert_eq!(own_snapshot_ids, vec![commit_outcome.snapshot_id]);
+        let current_snapshot_id = table.metadata().current_snapshot_id();
+        assert!(
+            current_snapshot_id.is_some() && current_snapshot_id != Some(commit_outcome.snapshot_id),
+            "the interleaved append must be the current snapshot, got {current_snapshot_id:?}"
+        );
     }
 
     /// The Shifter tells a stale cached table from any other write failure by this error's type,

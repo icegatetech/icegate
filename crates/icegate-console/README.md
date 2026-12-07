@@ -35,7 +35,7 @@ The console is an operator tool for one deployment.
 | Data file | `.../entries/{entry_index}` | One data file as the manifest records it, then its Parquet footer; when the file is gone or its footer unreadable, the record still shows and the footer's section says why. How the footer shows column statistics, including a bound the file does not record as exact, is documented on `render_statistic` in [`src/parquet_footer/view.rs`](src/parquet_footer/view.rs). |
 | Jobs | `/jobs` | One table of every configured service's jobs, grouped by service in configuration order: each job's latest run with its age, status and [health](#health), and the task to read first (the one in the worst trouble, or else the slowest) with its last error and trace. A service whose store cannot be read shows the failure in its own group, and a job whose newest run cannot be read in its own row; the others render. Present only with a `jobs` block, as is its sidebar entry. |
 | Job | `/jobs/{service}/{job}` | The newest run summarized, with its health, then every run the store keeps, newest first, paginated, each linking to its run. |
-| Run | `.../runs/{iteration}` | The run's own fields, then its tasks in the order they first started, never-started tasks last: each one's condition, attempts, last error, [what it worked on](#what-a-task-worked-on), timings, lease holder, dependencies and [baggage](#baggage), which carries its trace; then each task's input and output, expandable. A run that cleanup removed answers 404 with a link to the newest run the store still keeps, or with none when cleanup left no other; a run newer than the newest is not found. |
+| Run | `.../runs/{iteration}` | The run's own fields, then its tasks in the order they first started, never-started tasks last: each one's condition, attempts, last error, [what it worked on](#what-a-task-worked-on), timings, the worker holding it, dependencies and [baggage](#baggage), which carries its trace; then each task's input and output, expandable. A run that cleanup removed answers 404 with a link to the newest run the store still keeps, or with none when cleanup left no other; a run newer than the newest is not found. |
 | Newest run | `/jobs/newest-run?job={job}` | Redirects to the newest run of the job, in the first configured service whose store keeps it: the pipeline's way to a shift job without reading job state itself. |
 | Run task | `/jobs/run?job={job}&iteration={n}&task={id}` | Redirects to the task's row on the page of the requested run, in the first configured service whose store keeps the job: the snapshot page's way to the task that wrote it without reading job state itself. A missing or unparseable parameter is a 400. |
 
@@ -100,7 +100,7 @@ last snapshot the catalog returns.
 
 The shift and maintain services coordinate their jobs through job state that each keeps in its
 own store. The console only lists and reads that state, through jobmanager's `JobStateReader`; it
-builds no job pool, so it never takes a lease or changes a run. The `jobs` block of the
+builds no job pool, so it never takes hold of a task or changes a run. The `jobs` block of the
 configuration names each service's store and a label for it (`JobsConfig` in
 [`src/config.rs`](src/config.rs)); without the block there is no Jobs section. A store that
 cannot be reached at startup does not stop the console: its service shows the failure, and the

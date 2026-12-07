@@ -235,7 +235,7 @@ impl CompactFilesRunner {
     }
 
     async fn run_compact(&self, ctx: &TaskContext) -> Result<TaskOutcome, JobError> {
-        let input: RewriteInput = serde_json::from_slice(ctx.input())
+        let input: RewriteInput = serde_json::from_slice(ctx.task().get_input())
             .map_err(|e| JobError::Other(format!("failed to parse rewrite input: {e}")))?;
         tracing::Span::current().record("partition", input.partition_key.as_str());
         link_planning_span(input.trace_context.as_deref());
@@ -310,7 +310,7 @@ impl CompactManifestRunner {
         if ctx.is_cancelled() {
             return Ok(TaskOutcome::Cancelled);
         }
-        let input: ManifestCompactInput = serde_json::from_slice(ctx.input())
+        let input: ManifestCompactInput = serde_json::from_slice(ctx.task().get_input())
             .map_err(|e| JobError::Other(format!("failed to parse manifest compact input: {e}")))?;
         link_planning_span(input.trace_context.as_deref());
 

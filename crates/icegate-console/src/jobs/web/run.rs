@@ -47,7 +47,7 @@ const CONDITION_COLUMN: &str = "Condition";
 /// Head of the column of what each task worked on, and that cell's label on a phone.
 const WORK_COLUMN: &str = "Worked on";
 
-/// Head of the column of each task's lease holder and times, and that cell's label on a phone.
+/// Head of the column of the worker holding each task and its times, and that cell's label on a phone.
 const EXECUTION_COLUMN: &str = "Execution";
 
 /// Head of the column of each task's baggage, and that cell's label on a phone.
@@ -145,13 +145,17 @@ fn find_first_start(task: &TaskRun) -> Option<DateTime<Utc>> {
 /// The stored state records no order of its tasks, nor which task created which, but a task
 /// starts before the work it creates and a dependent after what it waits for, so a plan comes
 /// before its shifts and the shifts before their commit.
+///
+/// Tasks first started at one instant, and tasks never started, are ordered by code, then by id:
+/// [`JobRun::tasks`] gives the tasks in no fixed order, so the page does not change between two
+/// reads of one run.
 fn order_by_first_start(run: &JobRun) -> Vec<&TaskRun> {
-    let mut tasks: Vec<&TaskRun> = run.tasks().iter().collect();
-    // `sort_by_key` is stable: tasks first started at one instant, and tasks never started, keep
-    // the order the run holds them in. `false` sorts before `true`, so started tasks come first.
-    tasks.sort_by_key(|task| {
+    let mut tasks: Vec<&TaskRun> = run.tasks().collect();
+    // The key ends in the task id, unique within a run, so no two keys are equal and an unstable
+    // sort gives one order. `false` sorts before `true`, so started tasks come first.
+    tasks.sort_unstable_by_key(|task| {
         let first_start = find_first_start(task);
-        (first_start.is_none(), first_start)
+        (first_start.is_none(), first_start, task.code().as_str(), task.id())
     });
     tasks
 }
@@ -363,7 +367,7 @@ fn render_run_fields(service: &str, code: &JobCode, job_url: &str, run: &JobRun,
             dt { "Written by" }
             dd { (render_id(run.updated_by(), "worker id")) }
             dt { "Task count" }
-            dd { (format_count(run.tasks().len() as u64)) }
+            dd { (format_count(run.tasks().count() as u64)) }
         }
     }
 }
@@ -371,7 +375,7 @@ fn render_run_fields(service: &str, code: &JobCode, job_url: &str, run: &JobRun,
 /// Renders `rows`, the tasks of `run`, in the order given.
 ///
 /// A column per subject, what a reader comes for first: the task with what it waits for, its
-/// condition with its attempts, its work, its last error, its execution - lease holder and times,
+/// condition with its attempts, its work, its last error, its execution - the worker holding it and its times,
 /// listed in one cell - and its baggage. Below `sm` each task is a block of stacked cells
 /// (`data-stack-rows` in `assets/app.css`), every cell opening with its column's label. Each
 /// row's id is the anchor other jobs screens link the task by.
@@ -382,7 +386,7 @@ fn render_tasks(
     trace_link_template: Option<&str>,
     now: DateTime<Utc>,
 ) -> Markup {
-    let codes: HashMap<Uuid, &TaskCode> = run.tasks().iter().map(|task| (task.id(), task.code())).collect();
+    let codes: HashMap<Uuid, &TaskCode> = run.tasks().map(|task| (task.id(), task.code())).collect();
     html! {
         div class="table-container" data-stack-rows {
             table class="table" {
@@ -411,7 +415,7 @@ fn render_tasks(
                             }
                             td class="align-top" {
                                 (render_cell_label(CONDITION_COLUMN))
-                                (render_condition_badge(task.condition(now)))
+                                (OptionalValue(run.condition(task.id(), now).map(render_condition_badge)))
                                 div class="text-xs text-muted-foreground" {
                                     "attempt " (task.attempt()) "/" (task.max_attempts())
                                 }
@@ -442,13 +446,13 @@ fn render_tasks(
     }
 }
 
-/// Renders the worker holding `task`'s lease and when its current execution started, completed,
+/// Renders the worker holding `task` and when its current execution started, completed,
 /// how long it took at `now`, and the deadline and lifetime deadline it runs under; a dash for
 /// each it has not reached.
 fn render_execution(task: &TaskRun, now: DateTime<Utc>) -> Markup {
     html! {
         dl class=(CELL_FIELDS_CLASS) {
-            dt class="text-muted-foreground" { "lease holder" }
+            dt class="text-muted-foreground" { "held by" }
             dd { (OptionalValue(task.processing_by().map(|worker_id| render_id(worker_id, "worker id")))) }
             dt class="text-muted-foreground" { "started" }
             dd { (OptionalValue(task.started_at().map(format_timestamp))) }

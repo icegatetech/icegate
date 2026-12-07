@@ -343,7 +343,7 @@ where
     Q: QueueReader + 'static,
     S: Storage + 'static,
 {
-    #[tracing::instrument(name="plan_run", skip(self, ctx), fields(task_id = %ctx.id()))]
+    #[tracing::instrument(name="plan_run", skip(self, ctx), fields(task_id = %ctx.task().id()))]
     async fn run(&self, ctx: &TaskContext) -> Result<PlanTaskResult, Error> {
         // NOTICE: There is no guarantee of order inside the segments (WAL files), we just accept data from clients. Most likely, clients sort data by time (but this is not accurate).
         let cancel_token = ctx.cancel_token();

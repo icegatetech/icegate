@@ -103,10 +103,10 @@ fn render_newest_run(
             dt { "Completed" }
             dd { (OptionalValue(run.completed_at().map(format_timestamp))) }
             dt { "Task count" }
-            dd { (format_count(run.tasks().len() as u64)) }
+            dd { (format_count(run.tasks().count() as u64)) }
             @if let Some(task) = culprit {
                 dt { (CULPRIT_LABEL) }
-                dd { (render_culprit(&run_url, task, now)) }
+                dd { (render_culprit(&run_url, run, task, now)) }
                 dt { "Last error" }
                 dd { (render_last_error(task)) }
                 dt { "Trace" }

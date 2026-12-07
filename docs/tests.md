@@ -195,6 +195,11 @@ Apply the following requirements whenever the corresponding subsystem is affecte
   silently ignored.
 - Tests MUST NOT depend on external networks, cloud credentials, or shared remote state.
   Infrastructure tests use local containers or explicitly provisioned CI services.
+- A test that asserts on spans or trace context MUST NOT rely on a subscriber set as a
+  thread default while it is the only dispatcher in the process. Install the subscriber
+  globally, once per binary, in a dedicated integration-test binary; where the test has to
+  live in a binary shared with other cases, keep a second dispatcher registered for the
+  test's duration.
 
 ## Test readability
 

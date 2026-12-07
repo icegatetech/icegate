@@ -4,14 +4,24 @@
 //! - Object-storage containers for S3-compatible object storage
 //! - AWS S3 client configuration helpers
 //! - Draining the server task a test or benchmark harness spawned
+//! - A catalog wrapper that commits as another writer right after a commit
+//! - The check that each task of a pool recorded the trace of its execution
 //!
-//! Split across two features so a consumer pays only for what it uses: the
+//! Split across features so a consumer pays only for what it uses: the
 //! object-storage helpers need `testing`, the harness helpers only
-//! `test-harness`.
+//! `test-harness`, and the check of a pool's execution traces needs `testing`
+//! together with `jobs`. `testing` also enables the in-memory span exporter of
+//! `opentelemetry_sdk` that check reads.
 
+/// A catalog wrapper that interleaves another writer's commit.
+#[cfg(feature = "testing")]
+pub mod catalog;
 /// Object-storage testcontainer setup.
 #[cfg(feature = "testing")]
 pub mod container;
+/// The check that a pool's tasks recorded their execution traces.
+#[cfg(all(feature = "testing", feature = "jobs"))]
+pub mod execution_trace;
 /// AWS S3 client helpers.
 #[cfg(feature = "testing")]
 pub mod s3;
@@ -20,6 +30,10 @@ pub mod s3;
 pub mod server_task;
 
 #[cfg(feature = "testing")]
+pub use catalog::CatalogWithInterleavedAppend;
+#[cfg(feature = "testing")]
 pub use container::S3TestContainer;
+#[cfg(all(feature = "testing", feature = "jobs"))]
+pub use execution_trace::{ExecutionTraceError, verify_task_execution_traces};
 #[cfg(feature = "testing")]
 pub use s3::{create_s3_bucket, create_s3_object_store};

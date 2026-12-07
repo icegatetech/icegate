@@ -167,7 +167,7 @@ impl Shifter {
             .workers(shift_config.jobsmanager.worker_count)
             .poll_interval(Duration::from_millis(shift_config.jobsmanager.poll_interval_ms))
             .metrics(jobs_manager_metrics)
-            .start_baggage(Arc::new(TraceStartBaggage));
+            .task_hook(Arc::new(TraceStartBaggage));
 
         for spec in jobs {
             let storage = Arc::new(IcebergStorage::new(

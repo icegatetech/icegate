@@ -7,7 +7,7 @@
 use std::{collections::HashMap, str::FromStr};
 
 #[cfg(feature = "jobs")]
-use jobmanager::{Baggage, StartingTask, TaskContext, TaskStartBaggage};
+use jobmanager::{Baggage, TaskContext, TaskHook, TaskStartContext};
 #[cfg(feature = "jobs")]
 use opentelemetry::trace::TraceContextExt as _;
 #[cfg(feature = "jobs")]
@@ -236,7 +236,7 @@ impl TaskIdentity {
     /// The identity of the task `ctx` executes.
     #[cfg(feature = "jobs")]
     pub fn from_task_context(ctx: &TaskContext) -> Self {
-        Self::new(ctx.job_code().as_str(), ctx.iter_num(), *ctx.id())
+        Self::new(ctx.job_code().as_str(), ctx.job_iter_num(), *ctx.task().id())
     }
 
     /// The code of the job.
@@ -322,8 +322,8 @@ fn parse_decimal<T: FromStr>(text: &str) -> Option<T> {
 pub struct TraceStartBaggage;
 
 #[cfg(feature = "jobs")]
-impl TaskStartBaggage for TraceStartBaggage {
-    fn collect_start_baggage(&self, task: &StartingTask<'_>) -> Baggage {
+impl TaskHook for TraceStartBaggage {
+    fn collect_start_baggage(&self, task: &TaskStartContext<'_>) -> Baggage {
         collect_trace_baggage(task.execution_span())
     }
 }
@@ -355,7 +355,12 @@ pub fn insert_baggage_entry(baggage: &mut Baggage, key: &str, value: &str) {
 /// refuses is logged as a warning and left out, so baggage never fails the work it describes.
 #[cfg(feature = "jobs")]
 pub fn record_execution_baggage(ctx: &TaskContext, key: &str, value: &str) {
-    if let Err(error) = ctx.set_baggage(key, value) {
+    let mut baggage = Baggage::new();
+    let extension = baggage
+        .insert(key, value)
+        .map_err(jobmanager::Error::from)
+        .and_then(|()| ctx.extend_task_baggage(baggage));
+    if let Err(error) = extension {
         tracing::warn!(key, %error, "execution baggage entry refused; the task goes on without it");
     }
 }
@@ -463,10 +468,12 @@ mod tests {
 
         identity.write_summary_properties(&mut properties);
 
+        // Literal keys, not the constants: a snapshot keeps its summary until it expires, so
+        // renaming a key cuts the snapshots already written off from the console.
         let expected = HashMap::from([
-            (JOB_CODE_PROPERTY.to_string(), "shift_logs".to_string()),
-            (JOB_ITERATION_PROPERTY.to_string(), "42".to_string()),
-            (JOB_TASK_PROPERTY.to_string(), TASK_ID.to_string()),
+            ("icegate.job.code".to_string(), "shift_logs".to_string()),
+            ("icegate.job.iteration".to_string(), "42".to_string()),
+            ("icegate.job.task".to_string(), TASK_ID.to_string()),
         ]);
         assert_eq!(properties, expected);
         assert_eq!(TaskIdentity::read_summary_properties(&properties), Ok(Some(identity)));
@@ -494,6 +501,20 @@ mod tests {
                 key: JOB_ITERATION_PROPERTY
             })
         );
+        // Each map lacks exactly one property while the other two are well formed.
+        for absent_key in [JOB_CODE_PROPERTY, JOB_ITERATION_PROPERTY, JOB_TASK_PROPERTY] {
+            let mut properties = HashMap::from([
+                (JOB_CODE_PROPERTY.to_string(), "shift_logs".to_string()),
+                (JOB_ITERATION_PROPERTY.to_string(), "42".to_string()),
+                (JOB_TASK_PROPERTY.to_string(), TASK_ID.to_string()),
+            ]);
+            properties.remove(absent_key);
+            assert_eq!(
+                TaskIdentity::read_summary_properties(&properties),
+                Err(BaggageValueError::MissingSummaryProperty { key: absent_key }),
+                "{absent_key}"
+            );
+        }
         assert_eq!(
             TaskIdentity::read_summary_properties(&malformed_iteration),
             Err(BaggageValueError::MalformedSummaryProperty {

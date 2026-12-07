@@ -503,7 +503,7 @@ impl PricingRunner {
             .metrics(Arc::new(OtelMetrics::new(&opentelemetry::global::meter(
                 "icegate-maintain",
             ))))
-            .start_baggage(Arc::new(TraceStartBaggage))
+            .task_hook(Arc::new(TraceStartBaggage))
             .job(PRICING_JOB_NAME, move |job| {
                 job.every(interval);
                 if let Some(max) = max_iterations {

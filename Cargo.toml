@@ -72,7 +72,7 @@ icegate-query-grammar = { path = "crates/icegate-query-grammar" }
 # decided per pool by whether it is given a sink (`JobsManagerBuilder::metrics`). A task's
 # trace id is recorded by IceGate's own start hook (`icegate_common::job_baggage`), so no
 # tracing feature is enabled.
-jobmanager = { git = "https://github.com/icegatetech/jobmanager", rev = "4fa978bc35482d1eb60debc97e176d727224c8e1", features = ["metrics-otel"] }
+jobmanager = { git = "https://github.com/icegatetech/jobmanager", rev = "4248aec483a6e2f9cb2737d70b0f7046c23b5321", features = ["metrics-otel"] }
 
 # Arrow ecosystem (must match iceberg's version)
 arrow = { version = "58.4", default-features = false, features = ["prettyprint"] }

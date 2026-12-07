@@ -144,7 +144,7 @@ impl WalCleanupRunner {
             .metrics(Arc::new(OtelMetrics::new(&opentelemetry::global::meter(
                 "icegate-maintain",
             ))))
-            .start_baggage(Arc::new(TraceStartBaggage));
+            .task_hook(Arc::new(TraceStartBaggage));
 
         for spec in specs {
             let executor = Arc::new(WalCleanupExecutor::new(

@@ -185,7 +185,7 @@ where
     Q: QueueReader + 'static,
     S: Storage + 'static,
 {
-    #[tracing::instrument(name="shift_run", skip(self, ctx), fields(task_id = %ctx.id()))]
+    #[tracing::instrument(name="shift_run", skip(self, ctx), fields(task_id = %ctx.task().id()))]
     async fn run(&self, ctx: &TaskContext) -> Result<ShiftTaskResult, ShiftTaskFailure> {
         let cancel_token = ctx.cancel_token();
         if cancel_token.is_cancelled() {
@@ -199,7 +199,7 @@ where
             });
         }
 
-        let input: ShiftInput = parse_task_input(ctx.input())
+        let input: ShiftInput = parse_task_input(ctx.task().get_input())
             .map_err(|err| ShiftTaskFailure::new(ShiftTaskFailureReason::Serialization, err))?;
         self.shift_segments(input, cancel_token).await
     }

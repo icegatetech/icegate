@@ -33,7 +33,7 @@ use arrow::record_batch::RecordBatch;
 use common::{build_s3_catalog, setup_object_store};
 use futures::TryStreamExt;
 use iceberg::arrow::ArrowFileReader;
-use iceberg::spec::{DataFile, DataFileFormat, PrimitiveType, Type};
+use iceberg::spec::{DataFile, DataFileFormat, Operation, PrimitiveType, Type};
 use iceberg::table::Table;
 use iceberg::transaction::{AddColumn, ApplyTransactionAction, Transaction};
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -46,7 +46,7 @@ use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
 use icegate_catalog_s3::S3Catalog;
 use icegate_common::WAL_OFFSET_PROPERTY;
 use icegate_common::iceberg_write::WriteConfig;
-use icegate_common::job_baggage::TaskIdentity;
+use icegate_common::job_baggage::{JOB_TASK_PROPERTY, TaskIdentity};
 use icegate_common::job_payload::RewriteInput;
 use icegate_common::manifest_scan::{DataFileStats, list_data_files_with_stats};
 use icegate_common::merge::sort_key::SortColumnsDescriptor;
@@ -56,6 +56,7 @@ use icegate_common::schema::{
     COL_LOG_ATTRIBUTES, COL_RESOURCE_ATTRIBUTES, COL_SCOPE_ATTRIBUTES, logs_partition_spec, logs_schema,
     logs_sort_order,
 };
+use icegate_common::testing::CatalogWithInterleavedAppend;
 use icegate_maintain::compact::data::rewrite::{CompactFilesExecutor, RewriteOutcome};
 use icegate_maintain::compact::metrics::CompactMetrics;
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
@@ -669,5 +670,71 @@ async fn rewrite_carries_wal_offset_property_forward() {
         carried.as_deref(),
         Some(SEED_OFFSET.to_string().as_str()),
         "compaction replace snapshot must carry the WAL offset forward",
+    );
+}
+
+/// The snapshot id a data rewrite reports is the one of the replace it committed, read off the
+/// table its commit returned: a table loaded afterwards may already name a later writer's
+/// snapshot.
+#[tokio::test]
+async fn rewrite_names_its_own_snapshot_when_another_writer_commits_right_after_it() {
+    let (_store, conn) = setup_object_store().await;
+    let catalog = Arc::new(build_s3_catalog(&conn));
+    let ident = create_logs_table(&catalog).await;
+    let descriptor = SortColumnsDescriptor::logs().expect("logs descriptor");
+    let table = catalog.load_table(&ident).await.unwrap();
+    let seeded_files = vec![
+        write_one_file(&table, logs_batch(&[("svc-a", DAY_MICROS + 30)], 0)).await,
+        write_one_file(&table, logs_batch(&[("svc-b", DAY_MICROS + 40)], 1)).await,
+    ];
+    let interleaved_file = write_one_file(&table, logs_batch(&[("svc-c", DAY_MICROS + 50)], 2)).await;
+    fast_append(&catalog, &ident, seeded_files).await;
+    let table_before_rewrite = catalog.load_table(&ident).await.unwrap();
+    let mut stats: Vec<DataFileStats> = list_data_files_with_stats(&table_before_rewrite, descriptor)
+        .await
+        .expect("list stats");
+    stats.sort_by(|left, right| left.min_key().compare(right.min_key()));
+    let rewrite_input = RewriteInput {
+        table: TABLE.to_string(),
+        partition_key: stats[0].partition_key().to_string(),
+        input_file_paths: stats.iter().map(|s| s.data_file.file_path().to_string()).collect(),
+        trace_context: None,
+    };
+    let write_cfg = WriteConfig {
+        row_group_size: 20_000,
+        data_page_size_limit_bytes: 2 * 1024 * 1024,
+        max_file_size_bytes: TARGET_FILE_SIZE_BYTES,
+        bloom_filter_columns: LOGS_BLOOM_COLUMNS,
+        column_encodings: LOGS_COLUMN_ENCODINGS,
+    };
+    let dyn_catalog: Arc<dyn Catalog> = catalog.clone();
+    let interleaving_catalog: Arc<dyn Catalog> =
+        Arc::new(CatalogWithInterleavedAppend::new(dyn_catalog, interleaved_file));
+    let executor = CompactFilesExecutor::new(interleaving_catalog, write_cfg, descriptor, CompactMetrics::new());
+
+    let outcome = executor
+        .execute(&rewrite_input, &build_executor_writer(), &CancellationToken::new())
+        .await
+        .expect("execute rewrite");
+
+    let RewriteOutcome::Committed { snapshot_id, .. } = outcome else {
+        panic!("the rewrite must commit, not abort");
+    };
+    let table_after_rewrite = catalog.load_table(&ident).await.unwrap();
+    let writer_task_id = build_executor_writer().task_id().to_string();
+    let replace_snapshot_ids: Vec<i64> = table_after_rewrite
+        .metadata()
+        .snapshots()
+        .filter(|snapshot| {
+            snapshot.summary().operation == Operation::Replace
+                && snapshot.summary().additional_properties.get(JOB_TASK_PROPERTY) == Some(&writer_task_id)
+        })
+        .map(|snapshot| snapshot.snapshot_id())
+        .collect();
+    assert_eq!(replace_snapshot_ids, vec![snapshot_id]);
+    let current_snapshot_id = table_after_rewrite.metadata().current_snapshot_id();
+    assert!(
+        current_snapshot_id.is_some() && current_snapshot_id != Some(snapshot_id),
+        "the interleaved append must be the current snapshot, got {current_snapshot_id:?}"
     );
 }

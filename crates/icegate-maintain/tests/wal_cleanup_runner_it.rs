@@ -17,11 +17,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use common::execution_trace::install_execution_tracing;
+use common::job_state::read_newest_iteration;
 use common::{BUCKET_NAME, StorageConn, setup_object_store};
 use futures::StreamExt;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::{Catalog, NamespaceIdent, TableCreation};
 use icegate_common::jobs_storage::{JobStateCodec, JobsStorageConfig};
+use icegate_common::testing::verify_task_execution_traces;
 use icegate_common::{
     CatalogBackend, CatalogConfig, ICEGATE_NAMESPACE, IoHandle, LOGS_TABLE, LOGS_TOPIC, WAL_OFFSET_PROPERTY,
     catalog::CatalogBuilder, icegate_table_ident, schema,
@@ -30,6 +33,7 @@ use icegate_maintain::jobs::JobsManagerConfig;
 use icegate_maintain::wal_cleanup::config::WalCleanupConfig;
 use icegate_maintain::wal_cleanup::runner::WalCleanupRunner;
 use icegate_queue::QueueCleaner;
+use jobmanager::{JobCode, JobStateReader, TaskRun};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, memory::InMemory};
 use tokio_util::sync::CancellationToken;
@@ -144,9 +148,12 @@ async fn surviving_segment_count(store: &InMemory) -> usize {
 }
 
 /// The runner registers its jobs, runs a cycle that reclaims the tail, writes
-/// its job state under its own prefix, and drains cleanly.
+/// its job state under its own prefix, and drains cleanly. Its cleanup task
+/// records the trace id of its execution, which only the start hook the runner
+/// registers writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_runner_cleans_on_its_own_pool_and_drains() {
+    let span_exporter = install_execution_tracing();
     let (_store, conn) = setup_object_store().await;
     let (catalog, _warehouse) = build_catalog_with_commit().await;
     let queue_store = Arc::new(InMemory::new());
@@ -173,6 +180,23 @@ async fn the_runner_cleans_on_its_own_pool_and_drains() {
     }
 
     handle.shutdown().await.expect("drain cleanup runner");
+
+    let reader = JobStateReader::s3(
+        cleanup_config(&conn)
+            .jobsmanager
+            .storage
+            .to_s3_config()
+            .expect("job state storage"),
+    )
+    .await
+    .expect("job state reader");
+    let job_run = read_newest_iteration(&reader, &JobCode::new("clean_wal_logs"))
+        .await
+        .expect("the cycle stored its iteration");
+    // The segments were reclaimed, so the cleanup task has been started.
+    let tasks: Vec<&TaskRun> = job_run.tasks().collect();
+    assert_eq!(tasks.len(), 1, "a cleanup iteration runs one task");
+    verify_task_execution_traces(span_exporter, tasks).expect("every task records the trace of its execution");
 }
 
 /// A cleanup block switched on with every topic switched off is a

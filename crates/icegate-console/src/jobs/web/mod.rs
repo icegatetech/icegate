@@ -15,7 +15,9 @@ use super::{JobHealth, JobsReader, build_trace_link, judge_health};
 use crate::config::JobsConfig;
 use crate::error::ConsoleError;
 use crate::server::AppState;
-use crate::web::format::{ABSENT_VALUE, encode_path_segment, render_long_value, render_shortened, render_time_and_age};
+use crate::web::format::{
+    ABSENT_VALUE, OptionalValue, encode_path_segment, render_long_value, render_shortened, render_time_and_age,
+};
 use crate::web::severity::{Severity, render_severity_badge};
 use crate::web::shell::{Area, PageSpec};
 
@@ -157,7 +159,7 @@ pub(crate) fn render_id(id: Uuid, what: &str) -> Markup {
 /// Judges the health of the job whose newest run is `run` and whose kept runs `iterations` lists,
 /// newest first, at `now` ([`judge_health`]).
 fn judge_run_health(run: &JobRun, iterations: &[IterationListing], now: DateTime<Utc>) -> JobHealth {
-    let conditions: Vec<TaskCondition> = run.tasks().iter().map(|task| task.condition(now)).collect();
+    let conditions: Vec<TaskCondition> = run.tasks().filter_map(|task| run.condition(task.id(), now)).collect();
     let written: Vec<DateTime<Utc>> = iterations.iter().filter_map(IterationListing::last_modified).collect();
     judge_health(run.status(), &conditions, &written, now)
 }
@@ -198,27 +200,32 @@ const fn label_condition(condition: TaskCondition) -> &'static str {
     match condition {
         TaskCondition::Waiting => "waiting",
         TaskCondition::Running => "running",
-        TaskCondition::LeaseExpired => "lease expired",
+        TaskCondition::DeadlineExpired => "deadline expired",
         TaskCondition::PastLifetime => "past lifetime",
         TaskCondition::RetryPending { .. } => "retry pending",
         TaskCondition::FailedForGood => "failed",
         TaskCondition::Skipped(SkipCause::ExecutorDecision) => "skipped",
         TaskCondition::Skipped(SkipCause::FailedDependency) => "skipped: dependency failed",
         TaskCondition::Skipped(SkipCause::SkippedDependency) => "skipped: dependency skipped",
+        TaskCondition::Unreachable(SkipCause::ExecutorDecision) => "unreachable",
+        TaskCondition::Unreachable(SkipCause::FailedDependency) => "unreachable: dependency failed",
+        TaskCondition::Unreachable(SkipCause::SkippedDependency) => "unreachable: dependency skipped",
         TaskCondition::Completed => "completed",
     }
 }
 
 /// How much `condition` asks of an operator, by the health it makes of its job: a task stuck or
-/// refused for good is a fault, one to be started again waits. A task skipped for a failed
-/// dependency is settled: the fault is the dependency's.
+/// refused for good is a fault, one to be started again waits. A task skipped, or to be skipped,
+/// for a failed dependency is settled: the fault is the dependency's.
 const fn judge_condition_severity(condition: TaskCondition) -> Severity {
     match condition {
-        TaskCondition::LeaseExpired | TaskCondition::PastLifetime | TaskCondition::FailedForGood => Severity::Fault,
+        TaskCondition::DeadlineExpired | TaskCondition::PastLifetime | TaskCondition::FailedForGood => Severity::Fault,
         TaskCondition::RetryPending { .. } => Severity::Waiting,
-        TaskCondition::Waiting | TaskCondition::Running | TaskCondition::Skipped(_) | TaskCondition::Completed => {
-            Severity::Settled
-        }
+        TaskCondition::Waiting
+        | TaskCondition::Running
+        | TaskCondition::Unreachable(_)
+        | TaskCondition::Skipped(_)
+        | TaskCondition::Completed => Severity::Settled,
     }
 }
 
@@ -227,13 +234,14 @@ fn render_condition_badge(condition: TaskCondition) -> Markup {
     render_severity_badge(judge_condition_severity(condition), label_condition(condition))
 }
 
-/// Renders the task to read first of a run ([`super::find_culprit`]): its code, linking to its
-/// row of the run page at `run_url`, its condition at `now` and its attempts.
-fn render_culprit(run_url: &str, task: &TaskRun, now: DateTime<Utc>) -> Markup {
+/// Renders `task`, the task of `run` to read first ([`super::find_culprit`]): its code, linking to
+/// its row of the run page at `run_url`, its condition at `now` and its attempts.
+fn render_culprit(run_url: &str, run: &JobRun, task: &TaskRun, now: DateTime<Utc>) -> Markup {
     html! {
         a class="font-mono" href={ (run_url) "#" (build_task_anchor(task.id())) } { (task.code()) }
         div class="text-sm text-muted-foreground" {
-            (label_condition(task.condition(now))) ", attempt " (task.attempt()) "/" (task.max_attempts())
+            (OptionalValue(run.condition(task.id(), now).map(label_condition)))
+            ", attempt " (task.attempt()) "/" (task.max_attempts())
         }
     }
 }
@@ -308,10 +316,11 @@ mod tests {
         let cases = [
             (TaskCondition::Waiting, "secondary"),
             (TaskCondition::Running, "secondary"),
-            (TaskCondition::LeaseExpired, "destructive"),
+            (TaskCondition::DeadlineExpired, "destructive"),
             (TaskCondition::PastLifetime, "destructive"),
             (TaskCondition::RetryPending { attempts_left: 2 }, "primary"),
             (TaskCondition::FailedForGood, "destructive"),
+            (TaskCondition::Unreachable(SkipCause::FailedDependency), "secondary"),
             (TaskCondition::Skipped(SkipCause::FailedDependency), "secondary"),
             (TaskCondition::Completed, "secondary"),
         ];

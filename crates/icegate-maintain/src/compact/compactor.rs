@@ -203,7 +203,7 @@ impl Compactor {
             .s3(config.jobsmanager.to_s3_config(COMPACTION_CONFIG_BLOCK)?)
             .workers(config.jobsmanager.worker_count)
             .poll_interval(Duration::from_millis(config.jobsmanager.poll_interval_ms))
-            .start_baggage(Arc::new(TraceStartBaggage));
+            .task_hook(Arc::new(TraceStartBaggage));
 
         for spec in specs {
             // One metrics instance per job, cloned into every task runner so the

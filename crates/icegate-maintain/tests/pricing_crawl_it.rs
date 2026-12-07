@@ -17,10 +17,13 @@ use std::sync::Arc;
 use arrow::array::{Array, Decimal128Array, TimestampMicrosecondArray};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use common::execution_trace::install_execution_tracing;
+use common::job_state::wait_for_settled_task;
 use common::{BUCKET_NAME, build_s3_catalog};
 use futures::TryStreamExt;
 use iceberg::Catalog;
 use icegate_common::jobs_storage::{JobStateCodec, JobsStorageConfig};
+use icegate_common::testing::verify_task_execution_traces;
 use icegate_common::{PRICES_TABLE, icegate_table_ident};
 use icegate_maintain::jobs::JobsManagerConfig;
 use icegate_maintain::migrate::config::SnapshotExpirationConfig;
@@ -33,6 +36,7 @@ use icegate_maintain::pricing::guard::apply_row_guards;
 use icegate_maintain::pricing::read::read_live_rates;
 use icegate_maintain::pricing::source::{PriceSource, RateObservation, ValidFromSource};
 use icegate_maintain::pricing::writer::append_prices;
+use jobmanager::{JobCode, JobStateReader, TaskRun};
 
 /// Returns a fixed rate card without touching the network.
 struct StubSource {
@@ -265,10 +269,12 @@ async fn pricing_runner_builds_starts_and_drains() {
     // jobmanager's `scan_interval_secs`, the task-timeout conversion, job
     // registration, real S3 job-state storage, and a clean drain.
     //
-    // It does NOT assert that a crawl body ran: the single source points at a
-    // closed local port, so if the task does execute its fetch fails, which by
-    // design contributes no rows and does not fail the crawl. What it does
-    // assert is that neither outcome commits a snapshot.
+    // The single source points at a closed local port, so the crawl's fetch
+    // fails, which by design contributes no rows and does not fail the crawl.
+    // The test waits for the crawl task to settle, then asserts that it
+    // committed no snapshot and that the task recorded the trace id of its
+    // execution, which only the start hook the runner registers writes.
+    let span_exporter = install_execution_tracing();
     let (_store, conn) = common::setup_object_store().await;
     let catalog = Arc::new(build_s3_catalog(&conn));
     let dyn_catalog: Arc<dyn Catalog> = catalog.clone();
@@ -305,14 +311,21 @@ async fn pricing_runner_builds_starts_and_drains() {
         ..PricingConfig::default()
     };
 
+    let reader = JobStateReader::s3(config.jobsmanager.storage.to_s3_config().expect("job state storage"))
+        .await
+        .expect("job state reader");
     let runner = PricingRunner::new_with_max_iterations(dyn_catalog.clone(), &config, Some(1))
         .await
         .expect("build runner");
     let handle = runner.start().expect("start runner");
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let job_run = wait_for_settled_task(&reader, &JobCode::new("pricing")).await;
+    handle.shutdown().await.expect("shutdown runner");
+
     assert!(
         current_snapshot_id(&dyn_catalog).await.is_none(),
         "a crawl with no usable source must not commit a snapshot"
     );
-    handle.shutdown().await.expect("shutdown runner");
+    let tasks: Vec<&TaskRun> = job_run.tasks().collect();
+    assert_eq!(tasks.len(), 1, "a pricing iteration runs one crawl task");
+    verify_task_execution_traces(span_exporter, tasks).expect("every task records the trace of its execution");
 }

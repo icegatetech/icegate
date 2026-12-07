@@ -15,17 +15,17 @@ use jobmanager::{JobRun, JobStatus, TaskCondition, TaskRun};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobHealth {
     /// Settled: none of the other variants applies. That is a newest run that completed, even
-    /// one where a dependent survived a task refused for good; one whose tasks hold live leases;
-    /// and a recent one where no task holds a lease, such as one between two tasks.
+    /// one where a dependent survived a task refused for good; one with a task running;
+    /// and a recent one where no task is running, such as one between two tasks.
     Ok,
     /// Waiting: a task was refused and is to be started again.
     Retrying,
-    /// A fault: a task's lease expired, or a task outlived its maximum lifetime.
+    /// A fault: a task's deadline expired, or a task outlived its maximum lifetime.
     Stuck,
     /// A fault: the newest run failed.
     Failed,
     /// Waiting: the job wrote no run for longer than [`QUIET_AFTER_GAPS`] of its own median gaps,
-    /// and no task of its newest run holds a live lease.
+    /// and no task of its newest run is running.
     Quiet {
         /// When the newest run was written: nothing was heard of the job since.
         since: DateTime<Utc>,
@@ -43,7 +43,7 @@ pub const QUIET_AFTER_GAPS: u32 = 5;
 /// and [`find_culprit`] rank by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum TaskTrouble {
-    /// Its lease expired, or it outlived its maximum lifetime.
+    /// Its deadline expired, or it outlived its maximum lifetime.
     Stuck,
     /// It was refused for good.
     FailedForGood,
@@ -52,17 +52,21 @@ enum TaskTrouble {
 }
 
 impl TaskTrouble {
-    /// The trouble `condition` shows; `None` for a task waiting, running, skipped or completed.
+    /// The trouble `condition` shows; `None` for a task waiting, running, unreachable, skipped or
+    /// completed.
     ///
-    /// A task skipped for a failed dependency is not trouble of its own: the dependency is.
+    /// A task skipped, or to be skipped, for a failed dependency is not trouble of its own: the
+    /// dependency is.
     const fn from_condition(condition: TaskCondition) -> Option<Self> {
         match condition {
-            TaskCondition::LeaseExpired | TaskCondition::PastLifetime => Some(Self::Stuck),
+            TaskCondition::DeadlineExpired | TaskCondition::PastLifetime => Some(Self::Stuck),
             TaskCondition::FailedForGood => Some(Self::FailedForGood),
             TaskCondition::RetryPending { .. } => Some(Self::Retrying),
-            TaskCondition::Waiting | TaskCondition::Running | TaskCondition::Skipped(_) | TaskCondition::Completed => {
-                None
-            }
+            TaskCondition::Waiting
+            | TaskCondition::Running
+            | TaskCondition::Unreachable(_)
+            | TaskCondition::Skipped(_)
+            | TaskCondition::Completed => None,
         }
     }
 }
@@ -72,19 +76,19 @@ impl TaskTrouble {
 ///
 /// When several labels apply the worst wins, in this order:
 ///
-/// 1. [`JobHealth::Stuck`]: a task's lease expired, or a task is past its maximum lifetime.
+/// 1. [`JobHealth::Stuck`]: a task's deadline expired, or a task is past its maximum lifetime.
 /// 2. [`JobHealth::Failed`]: `status` is [`JobStatus::Failed`]. A task refused for good does
 ///    not fail the job by itself: a dependent may survive the refusal and the run complete, and
 ///    the run's own status says which it came to.
 /// 3. [`JobHealth::Retrying`]: a task is to be started again.
 /// 4. [`JobHealth::Quiet`]: the newest run is older than [`QUIET_AFTER_GAPS`] times the job's
-///    cadence ([`measure_cadence`]), and no task holds a live lease
+///    cadence ([`measure_cadence`]), and no task is running
 ///    ([`TaskCondition::Running`]): a task at work is the job running, not silent, however long
 ///    since the run was written. A job whose cadence cannot be measured - fewer than two runs
 ///    written, or no positive median gap between them - is never quiet.
 /// 5. [`JobHealth::Ok`] when none of the above applies: a run that completed, even past a task
-///    refused for good that a dependent survived; one running with live leases; or a recent one
-///    where no task holds a lease.
+///    refused for good that a dependent survived; one with a task running; or a recent one
+///    where no task is running.
 pub fn judge_health(
     status: &JobStatus,
     conditions: &[TaskCondition],
@@ -143,7 +147,7 @@ pub fn measure_cadence(written: &[DateTime<Utc>]) -> Option<TimeDelta> {
 
 /// The task of `run` to read first at `now`: the one in the worst trouble, or else the slowest.
 ///
-/// 1. A task in trouble, worst first: stuck (its lease expired, or past its maximum lifetime),
+/// 1. A task in trouble, worst first: stuck (its deadline expired, or past its maximum lifetime),
 ///    then refused for good, then to be started again - [`judge_health`]'s order, so the task
 ///    explains the job's label. Among tasks in the same trouble, the one whose current execution
 ///    started earliest; one never started comes last. A task refused for good is picked even in
@@ -153,19 +157,25 @@ pub fn measure_cadence(written: &[DateTime<Utc>]) -> Option<TimeDelta> {
 ///    resolution, or to `now` while it has not resolved since it started.
 /// 3. `None` when no task is in trouble and none has started.
 ///
-/// A tie goes to the task the run holds first.
+/// A tie goes to the task whose code sorts first, then whose id does: [`JobRun::tasks`] gives the
+/// tasks in no fixed order, so the pick does not change between two reads of one run.
 pub fn find_culprit(run: &JobRun, now: DateTime<Utc>) -> Option<&TaskRun> {
-    let tasks = run.tasks();
-    // `min_by_key` keeps the first of equal keys, which is what settles a tie.
-    let task_in_worst_trouble = tasks
-        .iter()
-        .filter_map(|task| Some((TaskTrouble::from_condition(task.condition(now))?, task)))
-        .min_by_key(|(trouble, task)| (*trouble, task.started_at().is_none(), task.started_at()));
+    let task_in_worst_trouble = run
+        .tasks()
+        .filter_map(|task| Some((TaskTrouble::from_condition(run.condition(task.id(), now)?)?, task)))
+        .min_by_key(|(trouble, task)| {
+            (
+                *trouble,
+                task.started_at().is_none(),
+                task.started_at(),
+                task.code().as_str(),
+                task.id(),
+            )
+        });
     task_in_worst_trouble.map(|(_, task)| task).or_else(|| {
-        tasks
-            .iter()
+        run.tasks()
             .filter_map(|task| Some((measure_execution(task, now)?, task)))
-            .min_by_key(|(execution, _)| Reverse(*execution))
+            .min_by_key(|(execution, task)| (Reverse(*execution), task.code().as_str(), task.id()))
             .map(|(_, task)| task)
     })
 }
@@ -240,8 +250,8 @@ mod tests {
     }
 
     #[test]
-    fn lease_expired_is_stuck() {
-        let conditions = [TaskCondition::Completed, TaskCondition::LeaseExpired];
+    fn deadline_expired_is_stuck() {
+        let conditions = [TaskCondition::Completed, TaskCondition::DeadlineExpired];
 
         let health = judge_health(&JobStatus::Running, &conditions, &recent_runs(), now());
 
@@ -272,7 +282,7 @@ mod tests {
 
     #[test]
     fn stuck_outranks_failed() {
-        let conditions = [TaskCondition::FailedForGood, TaskCondition::LeaseExpired];
+        let conditions = [TaskCondition::FailedForGood, TaskCondition::DeadlineExpired];
 
         let health = judge_health(&JobStatus::Failed, &conditions, &recent_runs(), now());
 
@@ -309,7 +319,7 @@ mod tests {
 
     #[test]
     fn running_run_is_never_quiet() {
-        // A task holding a live lease is the job at work, however long since its newest write.
+        // A running task is the job at work, however long since its newest write.
         let conditions = [TaskCondition::Completed, TaskCondition::Running];
 
         let health = judge_health(&JobStatus::Running, &conditions, &runs_every_30_s(600), now());

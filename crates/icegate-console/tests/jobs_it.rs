@@ -47,15 +47,15 @@ use tower::ServiceExt;
 const JOBS_BUCKET: &str = "jobs";
 
 /// Deadline of a task that completes or refuses at once: far longer than any case runs, so no
-/// lease expires under a case that does not ask for it.
+/// deadline expires under a case that does not ask for it.
 const TASK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Deadline of a task a case holds while it reads: its lease and its lifetime both outlast the
+/// Deadline of a task a case holds while it reads: its deadline and its lifetime both outlast the
 /// moments a case judges the run at, up to [`JUDGED_LATER`].
 const HELD_TASK_TIMEOUT: Duration = Duration::from_hours(2);
 
 /// How far past a task's start a case judges a run when it needs one execution to have run
-/// longer than any other: within [`HELD_TASK_TIMEOUT`], so the held lease is still live.
+/// longer than any other: within [`HELD_TASK_TIMEOUT`], so the held task is still running.
 const JUDGED_LATER: TimeDelta = TimeDelta::hours(1);
 
 /// Longest a case waits for a pool, the cleaner or the router; only a hang reaches it.
@@ -179,9 +179,13 @@ async fn run_job_with_baggage(
     let recording = task_fn(move |ctx| {
         let execution_entries = Arc::clone(&execution_entries);
         async move {
+            let mut execution_baggage = Baggage::new();
             for (key, value) in execution_entries.iter() {
-                ctx.set_baggage(key, value)?;
+                execution_baggage
+                    .insert(*key, value.as_str())
+                    .expect("the entry is within the baggage limits");
             }
+            ctx.extend_task_baggage(execution_baggage)?;
             Ok(TaskOutcome::empty())
         }
     });
@@ -199,8 +203,8 @@ async fn run_job_with_baggage(
     pool.shutdown().await.expect("pool stops");
 }
 
-/// A task executor that holds its task until the case releases it, ignoring its token: a lease
-/// that stays live, or runs out, while the case reads.
+/// A task executor that holds its task until the case releases it, ignoring its token: a task
+/// that stays running, or runs past its deadline, while the case reads.
 struct HeldTask {
     is_started: watch::Sender<bool>,
     release: Notify,
@@ -259,14 +263,15 @@ async fn read_newest_run(storage: &JobsStorageConfig, job: &str) -> Option<JobRu
         .expect("the run reads")
 }
 
-/// Rewrites the one state object `store` keeps under `job_prefix` so that its tasks coded in
-/// `leading_codes` come first, in that order, ahead of the rest.
-///
-/// [`JobRun::tasks`] gives a run's tasks in the order its state object holds them, which no pool
-/// fixes; a case whose outcome must not hang on that order sets it here, and asserts the order it
-/// reads back. The cases' pools write JSON, the codec [`JobsStorageConfig::with_default_prefix`]
+/// Rewrites the tasks of the one state object `store` keeps under `job_prefix` with `edit_tasks`,
+/// so a case can give its run a state no pool writes on demand, such as tasks started at one
+/// instant. The cases' pools write JSON, the codec [`JobsStorageConfig::with_default_prefix`]
 /// picks.
-async fn reorder_stored_tasks(store: &JobStore, job_prefix: &str, leading_codes: &[&str]) {
+async fn rewrite_stored_tasks(
+    store: &JobStore,
+    job_prefix: &str,
+    edit_tasks: impl FnOnce(&mut Vec<serde_json::Value>),
+) {
     let object_store = store.object_store();
     let keys = list_state_objects(object_store.as_ref(), job_prefix).await;
     let [key] = keys.as_slice() else {
@@ -280,20 +285,12 @@ async fn reorder_stored_tasks(store: &JobStore, job_prefix: &str, leading_codes:
         .await
         .expect("the state object's body reads");
     let mut state: serde_json::Value = serde_json::from_slice(&state_bytes).expect("the state object is JSON");
-    state["tasks"]
-        .as_array_mut()
-        .expect("the state holds its tasks")
-        .sort_by_key(|task| {
-            leading_codes
-                .iter()
-                .position(|code| task["code"] == *code)
-                .unwrap_or(leading_codes.len())
-        });
-    let reordered_state = serde_json::to_vec(&state).expect("the state serializes");
+    edit_tasks(state["tasks"].as_array_mut().expect("the state holds its tasks"));
+    let rewritten_state = serde_json::to_vec(&state).expect("the state serializes");
     object_store
-        .put(key, reordered_state.into())
+        .put(key, rewritten_state.into())
         .await
-        .expect("the reordered state is written back");
+        .expect("the rewritten state is written back");
 }
 
 /// The keys of the state objects `object_store` keeps under `job_prefix`.
@@ -364,7 +361,6 @@ async fn wait_for_run(
 /// How many of `run`'s tasks coded `code` have started.
 fn count_started(run: &JobRun, code: &str) -> usize {
     run.tasks()
-        .iter()
         .filter(|task| task.code().as_str() == code && task.started_at().is_some())
         .count()
 }
@@ -551,7 +547,7 @@ async fn run_page_stacks_each_task_with_every_field_labelled() {
     }
     for field in [
         ">attempt 1/",
-        ">lease holder</dt>",
+        ">held by</dt>",
         ">started</dt>",
         ">completed</dt>",
         ">duration</dt>",
@@ -634,7 +630,8 @@ fn add_shift_shaped_job(
     let shift = task_fn(move |ctx| {
         let second_shift = Arc::clone(&second_shift);
         async move {
-            let input: ShiftInput = serde_json::from_slice(ctx.input()).expect("the plan wrote a shift input");
+            let input: ShiftInput =
+                serde_json::from_slice(ctx.task().get_input()).expect("the plan wrote a shift input");
             if input.segments.iter().any(|segment| segment.segment_offset == first_offset + 1) {
                 return second_shift.execute(ctx).await;
             }
@@ -685,8 +682,8 @@ fn add_shift_shaped_job(
 #[tokio::test]
 async fn run_page_orders_tasks_by_first_start() {
     // The second shift is held, so the commit waiting on it has never started: an unstarted task
-    // comes last, after every started one. The run is stored with the commit first, so the page
-    // order comes from the page's own sort, not from the order the store holds the tasks in.
+    // comes last, after every started one. By code alone the commit would come first, so the page
+    // order is the first-start sort, not its code tie-break.
     let store = JobStore::start().await;
     let shift = store.storage("shift-state");
     let held_task = HeldTask::new();
@@ -707,17 +704,10 @@ async fn run_page_orders_tasks_by_first_start() {
         .put(&state_key, pool_written_state)
         .await
         .expect("the captured state is written back");
-    reorder_stored_tasks(&store, "shift-state/shift_logs", &["commit"]).await;
-    let stored_run = read_newest_run(&shift, "shift_logs").await.expect("the run is stored");
     let console = Console::start(Some(connect_section(vec![("shift", shift.clone())], None).await)).await;
 
     let (status, body) = console.get("/jobs/shift/shift_logs/runs/1").await;
 
-    assert_eq!(
-        stored_run.tasks().first().map(|task| task.code().as_str()),
-        Some("commit"),
-        "the store holds the waiting commit first"
-    );
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         collect_task_codes(&body),
@@ -998,7 +988,7 @@ async fn task_with_a_recorded_trace_links_to_it() {
         }
     });
     let pool = start_pool(&shift, 1, Arc::new(NoopMetrics), |builder| {
-        builder.start_baggage(Arc::new(TraceStartBaggage)).job("traced", |job| {
+        builder.task_hook(Arc::new(TraceStartBaggage)).job("traced", |job| {
             job.add_task(TaskDefinition::new("work", TASK_TIMEOUT), traced);
             job.max_iterations(1);
         })
@@ -1638,15 +1628,20 @@ fn find_culprit_code(run: &JobRun, now: chrono::DateTime<Utc>) -> Option<&str> {
 /// the retry, and a count does not say which task was refused.
 fn is_retry_pending(run: &JobRun, code: &str) -> bool {
     matches!(
-        find_task(run, code).condition(Utc::now()),
+        read_task_condition(run, code, Utc::now()),
         TaskCondition::RetryPending { .. }
     )
+}
+
+/// What the state of the task of `run` coded `code` means at `now`.
+fn read_task_condition(run: &JobRun, code: &str, now: chrono::DateTime<Utc>) -> TaskCondition {
+    run.condition(find_task(run, code).id(), now)
+        .expect("a task the run lists is a task the run holds")
 }
 
 /// The task of `run` coded `code`.
 fn find_task<'a>(run: &'a JobRun, code: &str) -> &'a jobmanager::TaskRun {
     run.tasks()
-        .iter()
         .find(|task| task.code().as_str() == code)
         .unwrap_or_else(|| panic!("{code} is in the run"))
 }
@@ -1673,43 +1668,43 @@ async fn culprit_ranks_stuck_over_failed_for_good_over_retrying() {
     .await;
     held_task.wait_until_started().await;
     let run = wait_for_run(&storage, "ranked", |run| {
-        find_task(run, "final").condition(Utc::now()) == TaskCondition::FailedForGood && is_retry_pending(run, "flaky")
+        read_task_condition(run, "final", Utc::now()) == TaskCondition::FailedForGood && is_retry_pending(run, "flaky")
     })
     .await;
     let read_at = Utc::now();
     held_task.release();
     pool.shutdown().await.expect("pool stops");
-    let held_lease_expired_at =
+    let held_deadline_expired_at =
         find_task(&run, "held").deadline_at().expect("held task has a deadline") + TimeDelta::milliseconds(1);
 
     let culprit_while_held = find_culprit_code(&run, read_at);
-    let culprit_past_the_lease = find_culprit_code(&run, held_lease_expired_at);
+    let culprit_past_the_deadline = find_culprit_code(&run, held_deadline_expired_at);
 
-    assert_eq!(find_task(&run, "held").condition(read_at), TaskCondition::Running);
+    assert_eq!(read_task_condition(&run, "held", read_at), TaskCondition::Running);
     assert_eq!(
-        find_task(&run, "final").condition(read_at),
+        read_task_condition(&run, "final", read_at),
         TaskCondition::FailedForGood
     );
     assert!(
         matches!(
-            find_task(&run, "flaky").condition(read_at),
+            read_task_condition(&run, "flaky", read_at),
             TaskCondition::RetryPending { .. }
         ),
         "a retry is in the run when the refusal outranks it"
     );
     assert!(matches!(
-        find_task(&run, "flaky").condition(held_lease_expired_at),
+        read_task_condition(&run, "flaky", held_deadline_expired_at),
         TaskCondition::RetryPending { .. }
     ));
     assert_eq!(
-        find_task(&run, "held").condition(held_lease_expired_at),
-        TaskCondition::LeaseExpired
+        read_task_condition(&run, "held", held_deadline_expired_at),
+        TaskCondition::DeadlineExpired
     );
     assert_eq!(culprit_while_held, Some("final"), "refused for good outranks a retry");
     assert_eq!(
-        culprit_past_the_lease,
+        culprit_past_the_deadline,
         Some("held"),
-        "an expired lease outranks a refusal"
+        "an expired deadline outranks a refusal"
     );
 }
 
@@ -1737,7 +1732,7 @@ async fn culprit_in_trouble_outranks_the_slowest_task() {
 
     let culprit = find_culprit_code(&run, judged_at);
 
-    assert_eq!(find_task(&run, "held").condition(judged_at), TaskCondition::Running);
+    assert_eq!(read_task_condition(&run, "held", judged_at), TaskCondition::Running);
     assert_eq!(culprit, Some("flaky"));
 }
 
@@ -1765,21 +1760,21 @@ async fn culprit_without_trouble_is_the_slowest_started_task() {
 
     let culprit = find_culprit_code(&run, judged_at);
 
-    assert_eq!(find_task(&run, "quick").condition(judged_at), TaskCondition::Completed);
-    assert_eq!(find_task(&run, "slow").condition(judged_at), TaskCondition::Running);
+    assert_eq!(read_task_condition(&run, "quick", judged_at), TaskCondition::Completed);
+    assert_eq!(read_task_condition(&run, "slow", judged_at), TaskCondition::Running);
     assert_eq!(culprit, Some("slow"));
 }
 
 /// The refusals of [`culprit_among_one_trouble_is_the_task_started_first`] that start only once
-/// `first` has refused for good.
-const LATER_REFUSALS: [&str; 2] = ["later_0", "later_1"];
+/// `first` has refused for good. Their codes sort before `first`, so a tie settled by code would
+/// pick one of them.
+const LATER_REFUSALS: [&str; 2] = ["after_0", "after_1"];
 
 #[tokio::test]
 async fn culprit_among_one_trouble_is_the_task_started_first() {
     // One worker runs `first` alone; `gate` survives its refusal and only then lets the later
-    // refusals start, so `first` started before every other task refused for good. The stored run
-    // is rewritten to hold `first` between the later refusals: a tie settled by the run's order
-    // then picks a later refusal, from either end of the run.
+    // refusals start, so `first` started before every other task refused for good. The later
+    // refusals' codes sort before `first`, so only the start, not the code tie-break, picks it.
     let store = JobStore::start().await;
     let storage = store.storage("maintain-state");
     let pool = start_pool(&storage, 1, Arc::new(NoopMetrics), |builder| {
@@ -1809,9 +1804,6 @@ async fn culprit_among_one_trouble_is_the_task_started_first() {
     .await;
     wait_for_job(&pool, "refusals").await;
     pool.shutdown().await.expect("pool stops");
-    let [refusal_before_first, refusal_after_first] = LATER_REFUSALS;
-    let refusals_in_stored_order = [refusal_before_first, "first", refusal_after_first];
-    reorder_stored_tasks(&store, "maintain-state/refusals", &refusals_in_stored_order).await;
     let run = read_newest_run(&storage, "refusals").await.expect("the run is stored");
     let read_at = Utc::now();
     let first_started_at = find_task(&run, "first").started_at().expect("first started");
@@ -1820,13 +1812,14 @@ async fn culprit_among_one_trouble_is_the_task_started_first() {
 
     let refusals: Vec<_> = run
         .tasks()
-        .iter()
-        .filter(|task| task.condition(read_at) == TaskCondition::FailedForGood)
+        .filter(|task| run.condition(task.id(), read_at) == Some(TaskCondition::FailedForGood))
         .collect();
-    let refusal_codes: Vec<&str> = refusals.iter().map(|task| task.code().as_str()).collect();
+    let mut refusal_codes: Vec<&str> = refusals.iter().map(|task| task.code().as_str()).collect();
+    refusal_codes.sort_unstable();
     assert_eq!(
-        refusal_codes, refusals_in_stored_order,
-        "every refusal is final, held in the order the run was rewritten to"
+        refusal_codes,
+        [LATER_REFUSALS[0], LATER_REFUSALS[1], "first"],
+        "every refusal is final"
     );
     assert!(
         refusals
@@ -1836,6 +1829,123 @@ async fn culprit_among_one_trouble_is_the_task_started_first() {
         "every later refusal started after the first"
     );
     assert_eq!(culprit, Some("first"));
+}
+
+/// The codes of the tasks of [`culprit_tie_goes_to_the_code_then_the_id_that_sort_first`] and
+/// [`run_page_orders_never_started_tasks_by_code_then_id`], in the order they are added: two
+/// share the code that sorts first, so the tie between them falls to the id.
+const TIED_CODES: [&str; 3] = ["zeta", "alpha", "alpha"];
+
+/// The ids of the tasks of `run` coded `code`, smallest first.
+fn collect_sorted_task_ids(run: &JobRun, code: &str) -> Vec<jobmanager::Uuid> {
+    let mut task_ids: Vec<_> = run
+        .tasks()
+        .filter(|task| task.code().as_str() == code)
+        .map(jobmanager::TaskRun::id)
+        .collect();
+    task_ids.sort_unstable();
+    task_ids
+}
+
+#[tokio::test]
+async fn culprit_tie_goes_to_the_code_then_the_id_that_sort_first() {
+    // Every refusal is rewritten to have started at one instant, so trouble and start tie and only
+    // the code, then the id, picks the culprit.
+    let store = JobStore::start().await;
+    let storage = store.storage("maintain-state");
+    let pool = start_pool(&storage, 1, Arc::new(NoopMetrics), |builder| {
+        builder.job("tied", |job| {
+            // One executor per task code: the two `alpha` tasks share theirs.
+            let refusal = refuse_every_time();
+            for code in TIED_CODES {
+                job.add_task(
+                    TaskDefinition::new(code, TASK_TIMEOUT).with_max_attempts(1),
+                    Arc::clone(&refusal),
+                );
+            }
+            job.max_iterations(1);
+        })
+    })
+    .await;
+    wait_for_job(&pool, "tied").await;
+    pool.shutdown().await.expect("pool stops");
+    rewrite_stored_tasks(&store, "maintain-state/tied", |tasks| {
+        let shared_start = tasks[0]["started_at"].clone();
+        for task in tasks.iter_mut() {
+            task["started_at"] = shared_start.clone();
+        }
+    })
+    .await;
+    let run = read_newest_run(&storage, "tied").await.expect("the run is stored");
+    let read_at = Utc::now();
+    let alpha_ids = collect_sorted_task_ids(&run, "alpha");
+
+    let culprit = find_culprit(&run, read_at).expect("a refusal is the culprit");
+
+    let start_count = run
+        .tasks()
+        .map(jobmanager::TaskRun::started_at)
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    assert_eq!(start_count, 1, "every refusal started at one instant");
+    assert!(
+        run.tasks()
+            .all(|task| run.condition(task.id(), read_at) == Some(TaskCondition::FailedForGood)),
+        "every refusal is final"
+    );
+    assert_eq!(
+        culprit.code().as_str(),
+        "alpha",
+        "the code that sorts first wins the tie"
+    );
+    assert_eq!(
+        Some(&culprit.id()),
+        alpha_ids.first(),
+        "between equal codes the smaller id wins"
+    );
+}
+
+#[tokio::test]
+async fn run_page_orders_never_started_tasks_by_code_then_id() {
+    // Every tied task waits on `held`, which is held while the page is read, so none of them has
+    // started: they tie on their first start and fall to code, then id.
+    let store = JobStore::start().await;
+    let shift = store.storage("shift-state");
+    let held_task = HeldTask::new();
+    let pool = start_pool(&shift, 1, Arc::new(NoopMetrics), |builder| {
+        builder.job("waiting", |job| {
+            let held = job.add_task(TaskDefinition::new("held", HELD_TASK_TIMEOUT), held_task.executor());
+            // One executor per task code: the two `alpha` tasks share theirs.
+            let completion = complete_at_once();
+            for code in TIED_CODES {
+                let waiting = job.add_task(TaskDefinition::new(code, TASK_TIMEOUT), Arc::clone(&completion));
+                job.depends_on(waiting, &[held]);
+            }
+            job.max_iterations(1);
+        })
+    })
+    .await;
+    held_task.wait_until_started().await;
+    let run = wait_for_run(&shift, "waiting", |run| count_started(run, "held") == 1).await;
+    let console = Console::start(Some(connect_section(vec![("shift", shift.clone())], None).await)).await;
+
+    let (status, body) = console.get("/jobs/shift/waiting/runs/1").await;
+
+    held_task.release();
+    pool.shutdown().await.expect("pool stops");
+    let alpha_rows: Vec<usize> = collect_sorted_task_ids(&run, "alpha")
+        .iter()
+        .map(|task_id| {
+            body.find(&format!(r#"<tr id="task-{task_id}""#))
+                .unwrap_or_else(|| panic!("task {task_id} has a row: {body}"))
+        })
+        .collect();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(collect_task_codes(&body), ["held", "alpha", "alpha", "zeta"], "{body}");
+    assert!(
+        alpha_rows.is_sorted(),
+        "between equal codes the smaller id comes first: {body}"
+    );
 }
 
 #[tokio::test]
@@ -1875,7 +1985,7 @@ async fn culprit_refused_for_good_is_named_in_a_run_that_completed() {
 
     assert_eq!(*run.status(), JobStatus::Completed);
     assert_eq!(
-        find_task(&run, "refused").condition(read_at),
+        read_task_condition(&run, "refused", read_at),
         TaskCondition::FailedForGood
     );
     let measure_task_execution = |code| icegate_console::jobs::measure_execution(find_task(&run, code), read_at);
