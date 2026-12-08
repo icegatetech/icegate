@@ -1,13 +1,11 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use icegate_common::job_payload::{CommitInput, ShiftOutput};
 use icegate_queue::Topic;
 use jobmanager::{Error, TaskContext};
 
-use super::{
-    executor::{CommitInput, ShiftOutput, TaskStatus},
-    iceberg_storage::Storage,
-};
+use super::{executor::TaskStatus, iceberg_storage::Storage};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 /// Reason for commit task failure.

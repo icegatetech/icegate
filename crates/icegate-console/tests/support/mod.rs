@@ -847,6 +847,7 @@ pub fn build_app_state(
         wal,
         pipeline,
         catalog: CatalogReader::new(Arc::clone(catalog)),
+        jobs: None,
         request_timeout: REQUEST_TIMEOUT,
     })
 }

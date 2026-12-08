@@ -13,7 +13,7 @@ use std::{
 use futures::stream::{FuturesUnordered, StreamExt};
 use icegate_common::{
     IoHandle, LOGS_TABLE, LOGS_TOPIC, METRICS_TABLE, METRICS_TOPIC, MemoryPressure, MetricsRuntime, OPERATIONS_TABLE,
-    OPERATIONS_TOPIC, SPANS_TABLE, SPANS_TOPIC,
+    OPERATIONS_TOPIC, SPANS_TABLE, SPANS_TOPIC, WAL_SIGNALS,
     catalog::CatalogBuilder,
     parquet_encoding::{
         LOGS_BLOOM_COLUMNS, LOGS_COLUMN_ENCODINGS, METRICS_BLOOM_COLUMNS, METRICS_COLUMN_ENCODINGS,
@@ -463,9 +463,11 @@ pub async fn execute(config_path: PathBuf) -> Result<()> {
 /// Each job's topic/table pair is pinned to that list by a test; the rest of the spec is
 /// per-signal tuning that has no shared home.
 fn build_shift_job_specs() -> Result<[ShiftJobSpec; 4]> {
+    // Destructuring fails to compile when a signal is added, so a new job cannot be missed here.
+    let [logs, spans, metrics, operations] = WAL_SIGNALS;
     Ok([
         ShiftJobSpec {
-            job_name: "shift_logs",
+            job_name: logs.shift_job,
             topic: LOGS_TOPIC,
             table: LOGS_TABLE,
             descriptor: SortColumnsDescriptor::logs()?,
@@ -474,7 +476,7 @@ fn build_shift_job_specs() -> Result<[ShiftJobSpec; 4]> {
             column_encodings: LOGS_COLUMN_ENCODINGS,
         },
         ShiftJobSpec {
-            job_name: "shift_spans",
+            job_name: spans.shift_job,
             topic: SPANS_TOPIC,
             table: SPANS_TABLE,
             descriptor: SortColumnsDescriptor::spans()?,
@@ -483,7 +485,7 @@ fn build_shift_job_specs() -> Result<[ShiftJobSpec; 4]> {
             column_encodings: SPANS_COLUMN_ENCODINGS,
         },
         ShiftJobSpec {
-            job_name: "shift_metrics",
+            job_name: metrics.shift_job,
             topic: METRICS_TOPIC,
             table: METRICS_TABLE,
             descriptor: SortColumnsDescriptor::metrics()?,
@@ -492,7 +494,7 @@ fn build_shift_job_specs() -> Result<[ShiftJobSpec; 4]> {
             column_encodings: METRICS_COLUMN_ENCODINGS,
         },
         ShiftJobSpec {
-            job_name: "shift_operations",
+            job_name: operations.shift_job,
             topic: OPERATIONS_TOPIC,
             table: OPERATIONS_TABLE,
             descriptor: SortColumnsDescriptor::operations()?,
@@ -600,7 +602,7 @@ async fn run_services(
 
     // Initialize shifter (WAL -> Iceberg)
     tracing::info!("Initializing shifter");
-    let jobs_storage = config.shift.jobsmanager.storage.to_s3_config()?;
+    let jobs_storage = config.shift.jobsmanager.to_s3_config()?;
     let shift_config = Arc::new(config.shift.clone());
     let queue_reader_store: Arc<dyn ObjectStore> = metrics_runtime.as_ref().map_or_else(
         || Arc::clone(&store),
@@ -796,9 +798,12 @@ mod tests {
     fn shift_job_specs_cover_every_wal_signal() {
         let specs = build_shift_job_specs().expect("shift job specs");
 
-        let from_specs: BTreeSet<(&str, &str)> = specs.iter().map(|spec| (spec.topic, spec.table)).collect();
-        let from_signals: BTreeSet<(&str, &str)> =
-            WAL_SIGNALS.iter().map(|signal| (signal.topic, signal.table)).collect();
+        let from_specs: BTreeSet<(&str, &str, &str)> =
+            specs.iter().map(|spec| (spec.topic, spec.table, spec.job_name)).collect();
+        let from_signals: BTreeSet<(&str, &str, &str)> = WAL_SIGNALS
+            .iter()
+            .map(|signal| (signal.topic, signal.table, signal.shift_job))
+            .collect();
         assert_eq!(from_specs, from_signals);
         assert_eq!(specs.len(), WAL_SIGNALS.len());
     }

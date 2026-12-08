@@ -17,8 +17,8 @@ use opentelemetry_sdk::metrics::InMemoryMetricExporter;
 use uuid::Uuid;
 
 use super::{
-    COMMIT_TASK_CODE, CURRENT_PLANNER_PARTITION_SPEC, CommitExecutor, CommitInput, PLAN_TASK_CODE, PlanExecutor,
-    SHIFT_TASK_CODE, ShiftConfig, ShiftExecutor,
+    CURRENT_PLANNER_PARTITION_SPEC, CommitExecutor, CommitInput, PlanExecutor, SHIFT_COMMIT_TASK_CODE,
+    SHIFT_PLAN_TASK_CODE, SHIFT_TASK_CODE, ShiftConfig, ShiftExecutor,
     commit_runner::CommitTaskRunnerImpl,
     iceberg_storage::{IcebergStorage, Storage, writer_max_parquet_bytes},
     instrumentation::{
@@ -142,11 +142,11 @@ where
         .job(JOB_CODE, move |job| {
             job.max_iterations(max_iterations);
             job.add_task(
-                TaskDefinition::new(PLAN_TASK_CODE, plan_timeout),
+                TaskDefinition::new(SHIFT_PLAN_TASK_CODE, plan_timeout),
                 Arc::new(PlanExecutor::new(plan_runner)),
             );
             job.add_task_executor(SHIFT_TASK_CODE, Arc::new(ShiftExecutor::new(shift_runner)));
-            job.add_task_executor(COMMIT_TASK_CODE, Arc::new(CommitExecutor::new(commit_runner)));
+            job.add_task_executor(SHIFT_COMMIT_TASK_CODE, Arc::new(CommitExecutor::new(commit_runner)));
         })
         .build()
         .await
@@ -441,7 +441,7 @@ async fn a_task_whose_input_payload_is_malformed_fails_without_touching_storage(
             Arc::clone(&shift_storage),
         ),
         (
-            COMMIT_TASK_CODE,
+            SHIFT_COMMIT_TASK_CODE,
             Arc::new(CommitExecutor::new(commit_runner)),
             Arc::clone(&commit_storage),
         ),
@@ -525,7 +525,11 @@ async fn a_successful_iteration_records_success_for_every_task_code() {
     )
     .await;
 
-    for (task_code, expected_successes) in [(PLAN_TASK_CODE, 1), (SHIFT_TASK_CODE, 2), (COMMIT_TASK_CODE, 1)] {
+    for (task_code, expected_successes) in [
+        (SHIFT_PLAN_TASK_CODE, 1),
+        (SHIFT_TASK_CODE, 2),
+        (SHIFT_COMMIT_TASK_CODE, 1),
+    ] {
         assert_eq!(
             find_counter_total(
                 &metric_exporter,
@@ -615,7 +619,7 @@ async fn a_failed_shift_task_records_its_typed_reason() {
         find_counter_total(
             &metric_exporter,
             "icegate_ingest_shift_task_success",
-            &[("task", COMMIT_TASK_CODE), ("topic", "logs")],
+            &[("task", SHIFT_COMMIT_TASK_CODE), ("topic", "logs")],
         ),
         0,
         "a commit that never ran must not be reported as a success"
@@ -624,7 +628,7 @@ async fn a_failed_shift_task_records_its_typed_reason() {
         find_counter_total(
             &metric_exporter,
             "icegate_ingest_shift_task_failures",
-            &[("task", COMMIT_TASK_CODE), ("topic", "logs")],
+            &[("task", SHIFT_COMMIT_TASK_CODE), ("topic", "logs")],
         ),
         0,
         "a commit that never ran must not be reported as a failure either"
@@ -671,7 +675,7 @@ async fn a_commit_guard_refuses_a_dependency_that_produced_no_output() {
                 task_fn(|_ctx| async { Ok(TaskOutcome::empty()) }),
             );
             let commit_task = job.add_task(
-                TaskDefinition::new(COMMIT_TASK_CODE, commit_timeout)
+                TaskDefinition::new(SHIFT_COMMIT_TASK_CODE, commit_timeout)
                     .with_input(commit_input)
                     .with_max_attempts(1),
                 Arc::new(CommitExecutor::new(commit_runner)),

@@ -108,10 +108,11 @@ pub struct TableQuery {
 }
 
 /// The page shell every catalog screen shares.
-const fn build_page(title: String) -> PageSpec {
+const fn build_page(state: &AppState, title: String) -> PageSpec {
     PageSpec {
         title,
         area: Some(Area::Catalog),
+        sidebar_areas: state.list_sidebar_areas(),
     }
 }
 
@@ -408,7 +409,7 @@ pub async fn show_catalog(State(state): State<AppState>, headers: HeaderMap) -> 
         refresh_url: Some(CATALOG_PATH.to_string()),
         ancestors: Vec::new(),
     };
-    let page = build_page(spec.title.clone());
+    let page = build_page(&state, spec.title.clone());
     match state.catalog.list_tables().await {
         Ok(rows) => respond(
             &headers,
@@ -434,7 +435,7 @@ pub async fn show_namespace(
         refresh_url: None,
         ancestors: vec![Area::Catalog.to_ancestor()],
     };
-    let page = build_page(spec.title.clone());
+    let page = build_page(&state, spec.title.clone());
     let result = async {
         let namespace = decode_namespace(&namespace)?;
         spec.refresh_url = Some(build_namespace_url(&namespace));
@@ -580,7 +581,7 @@ pub async fn show_table(
         refresh_url: None,
         ancestors: vec![Area::Catalog.to_ancestor()],
     };
-    let page = build_page(spec.title.clone());
+    let page = build_page(&state, spec.title.clone());
 
     let ident = match parse_table_ident(&namespace, &name) {
         Ok(ident) => ident,

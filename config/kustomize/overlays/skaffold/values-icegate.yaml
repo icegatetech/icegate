@@ -89,6 +89,14 @@ query:
 ## Console component (read-only web UI)
 console:
   enabled: true
+  jobs:
+    ## A job's trace opens in Grafana Explore on the `Tempo (demo)` datasource
+    ## (`uid: tempo-demo`, config/kustomize/base/values-grafana.yaml). It reads the
+    ## tenant `demo`, which the OTel collector writes the services' own traces
+    ## under (`X-Scope-OrgID` in config/kustomize/base/otel-collector/configmap.yaml).
+    ## The link addresses Grafana on localhost:3000: the stand's Grafana Service
+    ## listens on 3000 (values-grafana.yaml) and is reached through a port-forward.
+    traceLinkTemplate: "http://localhost:3000/explore?schemaVersion=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22tempo-demo%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22tempo%22%2C%22uid%22%3A%22tempo-demo%22%7D%2C%22queryType%22%3A%22traceql%22%2C%22query%22%3A%22{trace_id}%22%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-7d%22%2C%22to%22%3A%22now%22%7D%7D%7D&orgId=1"
   tracing:
     enabled: true
     otlpEndpoint: http://otel-collector.observability.svc.cluster.local.:4317

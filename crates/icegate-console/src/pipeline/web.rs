@@ -9,6 +9,7 @@ use maud::{Markup, html};
 
 use super::{SignalReading, SnapshotHead, TableHeads};
 use crate::catalog::web::{build_snapshot_url, build_table_url, render_snapshot_link};
+use crate::jobs::web::build_newest_run_url;
 use crate::queue::web::build_topic_url;
 use crate::server::AppState;
 use crate::shift::view::{render_pending_segments, render_shift_arrow};
@@ -29,6 +30,7 @@ pub async fn show_pipeline(State(state): State<AppState>, headers: HeaderMap) ->
     let page = PageSpec {
         title: "Pipeline".to_string(),
         area: Some(Area::Pipeline),
+        sidebar_areas: state.list_sidebar_areas(),
     };
     let panel = render_panel(
         &PanelSpec {
@@ -37,7 +39,11 @@ pub async fn show_pipeline(State(state): State<AppState>, headers: HeaderMap) ->
             refresh_url: Some(PIPELINE_PATH.to_string()),
             ancestors: Vec::new(),
         },
-        render_signals(&readings, now),
+        render_signals(
+            &readings,
+            state.jobs.as_ref().is_some_and(|section| section.has_shift_service),
+            now,
+        ),
     );
     respond(&headers, StatusCode::OK, &page, panel)
 }
@@ -57,7 +63,10 @@ const TABLE_COLUMN: &str = "Table";
 /// state as the arrow between topic and table, and when data last reached the table under the
 /// table. Below `sm` each signal is a block of stacked cells (`data-stack-rows` in
 /// `assets/app.css`) and the table head is hidden, so every cell opens with its column's label.
-fn render_signals(readings: &[SignalReading], now: DateTime<Utc>) -> Markup {
+///
+/// When `is_shift_job_linked`, the shift's state links to the newest run of the signal's shift
+/// job, found when the link is followed: the pipeline reads no job state itself.
+fn render_signals(readings: &[SignalReading], is_shift_job_linked: bool, now: DateTime<Utc>) -> Markup {
     html! {
         div class="table-container" data-stack-rows {
             table class="table" {
@@ -87,6 +96,13 @@ fn render_signals(readings: &[SignalReading], now: DateTime<Utc>) -> Markup {
                                     &reading.shift,
                                     reading.is_committed_segment_held,
                                 ))
+                                @if is_shift_job_linked {
+                                    p class="text-sm sm:text-center" {
+                                        a href=(build_newest_run_url(reading.signal.shift_job)) {
+                                            "newest run of " (reading.signal.shift_job)
+                                        }
+                                    }
+                                }
                             }
                             td class="align-top whitespace-normal" {
                                 (render_cell_label(TABLE_COLUMN))
@@ -167,6 +183,7 @@ mod tests {
             signal: WalSignal {
                 topic: "logs",
                 table: "logs",
+                shift_job: "shift_logs",
             },
             committed_offset: Ok(None),
             is_committed_segment_held: false,
@@ -174,7 +191,7 @@ mod tests {
             table: Err("unreachable".to_string()),
         };
 
-        let rendered = render_signals(&[reading], at(0)).into_string();
+        let rendered = render_signals(&[reading], false, at(0)).into_string();
 
         assert!(
             rendered.starts_with(r#"<div class="table-container" data-stack-rows>"#),

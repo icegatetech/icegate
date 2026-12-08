@@ -1,5 +1,11 @@
 apiVersion: 1
 
+# Jaeger is deleted and provisioned again at every start, so a stand whose Jaeger
+# datasource was provisioned before it had the `uid` below is given that uid too.
+deleteDatasources:
+  - name: Jaeger
+    orgId: 1
+
 datasources:
   - name: Prometheus
     type: prometheus
@@ -7,7 +13,10 @@ datasources:
     url: http://prometheus:9090
     isDefault: false
     editable: false
+  # The uid is the one the console's `jobs.trace_link_template` names
+  # (config/docker/console.yaml).
   - name: Jaeger
+    uid: jaeger
     type: jaeger
     access: proxy
     url: http://jaeger:16686

@@ -13,6 +13,7 @@ use icegate_queue::ParquetQueueReader;
 use crate::catalog::CatalogReader;
 use crate::config::ConsoleConfig;
 use crate::error::ConsoleError;
+use crate::jobs::web::JobsSection;
 use crate::pipeline::PipelineReader;
 use crate::queue::WalReader;
 use crate::server::{AppState, REQUEST_TIMEOUT, build_router, serve};
@@ -50,8 +51,9 @@ async fn run_until_shutdown(
     runtime: icegate_common::ListenerRuntime,
     cancel_token: &CancellationToken,
 ) -> Result<(), ConsoleError> {
-    // The readers are built here, before the listener binds, so a catalog or WAL location that
-    // cannot be opened stops the process at startup instead of on the first page load.
+    // The catalog and WAL readers are built here, before the listener binds, so a catalog or WAL
+    // location that cannot be opened stops the process at startup instead of on the first page
+    // load. A job-state store that cannot be reached does not: see `JobsReader::connect`.
     let catalog = CatalogBuilder::from_config(&config.catalog, io, cancel_token.clone()).await?;
     let (wal_store, wal_prefix) = io
         .object_store_operator_registry()
@@ -65,12 +67,17 @@ async fn run_until_shutdown(
     )?;
     let wal = WalReader::new(Arc::new(queue_reader), wal_store);
     let pipeline = PipelineReader::new(Arc::clone(&catalog), wal.clone());
+    let jobs = match &config.jobs {
+        Some(jobs_config) => Some(JobsSection::connect(jobs_config).await?),
+        None => None,
+    };
 
     let state = AppState {
         shutdown: cancel_token.clone(),
         wal,
         pipeline,
         catalog: CatalogReader::new(catalog),
+        jobs,
         request_timeout: REQUEST_TIMEOUT,
     };
     let router = build_router(state, &config.static_dir);

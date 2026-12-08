@@ -226,4 +226,40 @@ mod tests {
 
         assert!(matches!(config.validate(), Err(IngestError::Config(_))));
     }
+
+    /// The shipped Docker Compose config is the reference a deployment is derived
+    /// from; its shift job-state storage must keep loading to the same values.
+    #[test]
+    fn existing_docker_configs_load_unchanged() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/docker/ingest.yaml");
+        let config: IngestConfig = icegate_common::load_config_file(&path).expect("load config/docker/ingest.yaml");
+
+        let storage = &config.shift.jobsmanager.storage;
+        assert_eq!(storage.endpoint.as_deref(), Some("http://s3:9000"));
+        assert_eq!(storage.bucket, "jobs");
+        assert_eq!(storage.prefix, "shifter");
+        assert_eq!(storage.region, "us-east-1");
+        assert_eq!(
+            storage.job_state_codec,
+            icegate_common::jobs_storage::JobStateCodec::Json
+        );
+        assert_eq!(storage.request_timeout_secs, 5);
+    }
+
+    /// A storage block that omits `prefix` keeps shift's own prefix, so shift never
+    /// lands in another service's job-state namespace.
+    #[test]
+    fn storage_block_without_prefix_keeps_the_service_default() {
+        let shift: crate::shift::config::ShiftConfig =
+            serde_yaml::from_str("jobsmanager:\n  storage:\n    bucket: jobs\n")
+                .expect("parse a storage block without a prefix");
+
+        assert_eq!(shift.jobsmanager.storage.prefix, "shifter");
+        assert_eq!(shift.jobsmanager.storage.bucket, "jobs");
+        assert_eq!(
+            IngestConfig::default().shift.jobsmanager.storage.prefix,
+            "shifter",
+            "the default config carries the same prefix"
+        );
+    }
 }

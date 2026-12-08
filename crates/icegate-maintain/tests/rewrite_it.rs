@@ -46,6 +46,7 @@ use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
 use icegate_catalog_s3::S3Catalog;
 use icegate_common::WAL_OFFSET_PROPERTY;
 use icegate_common::iceberg_write::WriteConfig;
+use icegate_common::job_payload::RewriteInput;
 use icegate_common::manifest_scan::{DataFileStats, list_data_files_with_stats};
 use icegate_common::merge::sort_key::SortColumnsDescriptor;
 use icegate_common::parquet_encoding::{LOGS_BLOOM_COLUMNS, LOGS_COLUMN_ENCODINGS};
@@ -54,7 +55,7 @@ use icegate_common::schema::{
     COL_LOG_ATTRIBUTES, COL_RESOURCE_ATTRIBUTES, COL_SCOPE_ATTRIBUTES, logs_partition_spec, logs_schema,
     logs_sort_order,
 };
-use icegate_maintain::compact::data::rewrite::{CompactFilesExecutor, RewriteInput, RewriteOutcome};
+use icegate_maintain::compact::data::rewrite::{CompactFilesExecutor, RewriteOutcome};
 use icegate_maintain::compact::metrics::CompactMetrics;
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::file::properties::WriterProperties;

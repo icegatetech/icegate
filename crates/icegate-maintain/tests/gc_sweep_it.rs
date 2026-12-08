@@ -492,9 +492,10 @@ async fn gc_fails_closed_and_deletes_nothing_when_a_manifest_is_unreadable() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gc_runner_reclaims_in_the_background() {
+    use icegate_common::jobs_storage::{JobStateCodec, JobsStorageConfig};
     use icegate_maintain::gc::GcRunner;
     use icegate_maintain::gc::config::GcConfig;
-    use icegate_maintain::jobs::{JobStateCodec, JobsManagerConfig, JobsStorageConfig};
+    use icegate_maintain::jobs::JobsManagerConfig;
 
     let (_store, conn) = setup_object_store().await;
     let catalog = Arc::new(build_s3_catalog(&conn));

@@ -51,7 +51,7 @@ Five components, each independently enabled and scaled:
 | `query` | Serves the Loki-, Tempo- and Prometheus-shaped HTTP APIs and Arrow Flight SQL, reading both Iceberg tables and the live WAL |
 | `maintain` | Background compaction, garbage collection and WAL reclamation |
 | `catalog` | Read-only Iceberg REST catalog API over the object-storage catalog. Off by default |
-| `console` | Read-only web UI over the catalog, the WAL and the shift progress. Off by default |
+| `console` | Read-only web UI over the catalog, the WAL, the shift progress and the services' jobs. Off by default |
 
 A `migrate` Job runs as a Helm hook to create or update the Iceberg tables.
 
@@ -155,6 +155,7 @@ an image pinned by digest (`icegate-ingest@sha256:...`) verifies the same way.
 | console.image.pullPolicy | string | `"IfNotPresent"` |  |
 | console.image.repository | string | `"ghcr.io/icegatetech/icegate-console"` |  |
 | console.image.tag | string | `""` |  |
+| console.jobs.traceLinkTemplate | string | `""` |  |
 | console.livenessProbe.failureThreshold | int | `3` |  |
 | console.livenessProbe.httpGet.path | string | `"/health"` |  |
 | console.livenessProbe.httpGet.port | string | `"http"` |  |

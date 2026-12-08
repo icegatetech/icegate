@@ -14,9 +14,10 @@ use tokio_util::sync::CancellationToken;
 use crate::error::ConsoleError;
 use crate::parquet_footer::{FooterView, read_footer};
 
-/// How long an optional WAL link check may take: a `HEAD` or a listing that only decides
-/// whether a page links an offset to its segment, an optional link check, never the page's
-/// own read.
+/// How long an optional WAL link check may take, never the page's own read.
+///
+/// A check is a `HEAD`, a listing or a table load that only decides whether a page links a WAL
+/// offset to its segment or to the snapshot that recorded it.
 ///
 /// A check that runs out counts as finding nothing, which leaves the offset unlinked, so a
 /// stalled store delays such a page by this much at most, never by the request timeout.
@@ -89,7 +90,25 @@ impl WalReader {
         topic: &str,
         cancel: &CancellationToken,
     ) -> Result<Vec<ListedSegment>, ConsoleError> {
-        Ok(self.reader.list_segments(&topic.to_owned(), 0, cancel).await?)
+        self.list_segments_from(topic, 0, cancel).await
+    }
+
+    /// List every segment of `topic` at or above `start_offset` that exists, ascending by offset.
+    ///
+    /// The listing starts after the segment before `start_offset`, so it costs what lies above
+    /// it, not the WAL's age. A hole is a shorter list, never an error, as with
+    /// [`Self::list_topic`].
+    ///
+    /// # Errors
+    ///
+    /// [`ConsoleError::Queue`] when the listing fails.
+    pub async fn list_segments_from(
+        &self,
+        topic: &str,
+        start_offset: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ListedSegment>, ConsoleError> {
+        Ok(self.reader.list_segments(&topic.to_owned(), start_offset, cancel).await?)
     }
 
     /// Whether the WAL still holds the segment at `offset` of `topic`, by one `HEAD` request.

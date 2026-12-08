@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::{Catalog, ErrorKind};
+use icegate_common::job_payload::ManifestCompactInput;
 use icegate_common::manifest_scan::list_manifest_entries;
 use icegate_common::{WAL_OFFSET_PROPERTY, icegate_table_ident};
-use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, info, info_span, warn};
 
@@ -25,23 +25,6 @@ pub const MANIFEST_REWRITE_MARKER_KEY: &str = "icegate.manifest-rewrite";
 
 /// Value stored under [`MANIFEST_REWRITE_MARKER_KEY`].
 const MANIFEST_REWRITE_MARKER_VALUE: &str = "true";
-
-/// Serialized message for one `compact_manifest` task.
-///
-/// Deliberately minimal: the executor re-derives the repack group from the
-/// table's live manifest list at run time, so the payload carries only the
-/// table name and never a stale manifest selection.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ManifestCompactInput {
-    /// Table name within the `icegate` namespace (e.g. `logs`, `spans`).
-    pub table: String,
-    /// W3C traceparent of the PLAN span that scheduled this repack; the MANIFEST
-    /// task links its span back to it (see [`crate::compact::tasks`]). `None` when
-    /// the planner ran with no active trace context (tracing disabled) or the
-    /// payload predates the field.
-    #[serde(default)]
-    pub trace_context: Option<String>,
-}
 
 /// Outcome of executing one `compact_manifest` task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,7 +262,7 @@ impl ManifestCompactExecutor {
 
 #[cfg(test)]
 mod tests {
-    use super::ManifestCompactInput;
+    use icegate_common::job_payload::ManifestCompactInput;
 
     /// A MANIFEST task queued before `trace_context` existed is still in S3
     /// job-state when the upgraded binary picks it up, so the old payload shape

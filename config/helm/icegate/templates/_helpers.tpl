@@ -239,6 +239,68 @@ endpoint: {{ . | quote }}
 {{- end }}
 
 {{/*
+Render the `jobs` block of the console config (zero-indented), or nothing.
+
+Each service's storage is read from the values the service itself is configured from
+(`ingest.shift.jobsmanager.storage`, `maintain.<job>.jobsmanager.storage`), so the console
+reads the state the service writes. A service is listed only when its component runs: shift
+with ingest, the maintain jobs with maintain, and gc, WAL cleanup and pricing only when their
+own switch is on. Nothing is rendered when no service runs, so the console starts without a
+jobs view. Shift is named the shift service only while ingest runs it, so the console's
+Pipeline links a signal's shift job only then.
+
+A prefix a job's values leave out is rendered empty, not filled in: the console requires
+every prefix and refuses to start on a missing or empty one.
+
+Call it as `with include ...` and print `.` under it, so that the empty result adds no line.
+
+Usage: include "icegate.consoleJobsYaml" .
+*/}}
+{{- define "icegate.consoleJobsYaml" -}}
+{{- $values := .Values -}}
+{{- $services := list -}}
+{{- $shiftLabel := "shift" -}}
+{{- $isShiftRun := (default dict $values.ingest).enabled -}}
+{{- if $isShiftRun -}}
+{{- $services = append $services (dict "label" $shiftLabel "storage" $values.ingest.shift.jobsmanager.storage) -}}
+{{- end -}}
+{{- if (default dict $values.maintain).enabled -}}
+{{- $services = append $services (dict "label" "compaction" "storage" $values.maintain.compaction.jobsmanager.storage) -}}
+{{- if $values.maintain.gc.enabled -}}
+{{- $services = append $services (dict "label" "GC" "storage" $values.maintain.gc.jobsmanager.storage) -}}
+{{- end -}}
+{{- if $values.maintain.walCleanup.enabled -}}
+{{- $services = append $services (dict "label" "WAL cleanup" "storage" $values.maintain.walCleanup.jobsmanager.storage) -}}
+{{- end -}}
+{{- if $values.maintain.pricing.enabled -}}
+{{- $services = append $services (dict "label" "pricing" "storage" $values.maintain.pricing.jobsmanager.storage) -}}
+{{- end -}}
+{{- end -}}
+{{- if $services -}}
+jobs:
+  {{- with (default dict (default dict $values.console).jobs).traceLinkTemplate }}
+  trace_link_template: {{ . | quote }}
+  {{- end }}
+  {{- if $isShiftRun }}
+  shift_service: {{ $shiftLabel | quote }}
+  {{- end }}
+  services:
+    {{- range $services }}
+    - label: {{ .label | quote }}
+      storage:
+        {{- with include "icegate.jobsStorageEndpointYaml" (dict "context" $ "storage" .storage) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        bucket: {{ .storage.bucket | quote }}
+        prefix: {{ .storage.prefix | quote }}
+        region: {{ .storage.region | default $values.aws.region | quote }}
+        job_state_codec: {{ .storage.jobStateCodec }}
+        request_timeout_secs: {{ .storage.requestTimeoutSecs }}
+    {{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
 Render a component's tenant policy (zero-indented).
 Produces the YAML tagged union: `!single { id }` or `!multi`.
 Callers must use `nindent N` to place at the correct indentation level.

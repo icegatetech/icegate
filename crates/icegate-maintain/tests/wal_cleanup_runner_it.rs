@@ -21,11 +21,12 @@ use common::{BUCKET_NAME, StorageConn, setup_object_store};
 use futures::StreamExt;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::{Catalog, NamespaceIdent, TableCreation};
+use icegate_common::jobs_storage::{JobStateCodec, JobsStorageConfig};
 use icegate_common::{
     CatalogBackend, CatalogConfig, ICEGATE_NAMESPACE, IoHandle, LOGS_TABLE, LOGS_TOPIC, WAL_OFFSET_PROPERTY,
     catalog::CatalogBuilder, icegate_table_ident, schema,
 };
-use icegate_maintain::jobs::{JobStateCodec, JobsManagerConfig, JobsStorageConfig};
+use icegate_maintain::jobs::JobsManagerConfig;
 use icegate_maintain::wal_cleanup::config::WalCleanupConfig;
 use icegate_maintain::wal_cleanup::runner::WalCleanupRunner;
 use icegate_queue::QueueCleaner;
@@ -194,7 +195,7 @@ async fn the_runner_rejects_a_config_without_a_single_enabled_topic() {
                 bucket: BUCKET_NAME.to_string(),
                 prefix: JOB_STATE_PREFIX.to_string(),
                 region: "us-east-1".to_string(),
-                ..JobsStorageConfig::default()
+                ..JobsStorageConfig::with_default_prefix(JOB_STATE_PREFIX)
             },
             ..JobsManagerConfig::default()
         },

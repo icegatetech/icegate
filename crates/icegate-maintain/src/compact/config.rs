@@ -264,8 +264,9 @@ impl CompactionConfig {
 
 #[cfg(test)]
 mod tests {
+    use icegate_common::jobs_storage::JobsStorageConfig;
+
     use super::*;
-    use crate::jobs::JobsStorageConfig;
 
     #[test]
     fn defaults_are_sane() {
@@ -291,7 +292,7 @@ mod tests {
             jobsmanager: JobsManagerConfig {
                 storage: JobsStorageConfig {
                     bucket: "jobs".to_string(),
-                    ..JobsStorageConfig::default()
+                    ..JobsStorageConfig::with_default_prefix("compactor")
                 },
                 ..JobsManagerConfig::default()
             },

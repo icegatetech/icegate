@@ -59,10 +59,11 @@ fn find_signal(topic: &str) -> Result<WalSignal, ConsoleError> {
 }
 
 /// The page shell every queue screen shares.
-const fn build_page(title: String) -> PageSpec {
+const fn build_page(state: &AppState, title: String) -> PageSpec {
     PageSpec {
         title,
         area: Some(Area::Queue),
+        sidebar_areas: state.list_sidebar_areas(),
     }
 }
 
@@ -109,7 +110,12 @@ pub async fn show_queue(State(state): State<AppState>, headers: HeaderMap) -> Re
         },
         render_topic_summaries(&readings, now),
     );
-    respond(&headers, StatusCode::OK, &build_page("Queue".to_string()), panel)
+    respond(
+        &headers,
+        StatusCode::OK,
+        &build_page(&state, "Queue".to_string()),
+        panel,
+    )
 }
 
 /// Head of the summary table's first column, and that cell's label on a phone.
@@ -195,7 +201,7 @@ pub async fn show_topic(
         refresh_url: Some(topic_url.clone()),
         ancestors: vec![Area::Queue.to_ancestor()],
     };
-    let page = build_page(spec.title.clone());
+    let page = build_page(&state, spec.title.clone());
 
     let signal = match find_signal(&topic) {
         Ok(signal) => signal,
@@ -471,7 +477,7 @@ pub async fn show_segment(
             },
         ],
     };
-    let page = build_page(spec.title.clone());
+    let page = build_page(&state, spec.title.clone());
 
     let signal = match find_signal(&topic) {
         Ok(signal) => signal,

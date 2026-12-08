@@ -104,12 +104,20 @@
     "console": {
       "type": ["object", "null"],
       "additionalProperties": true,
-      "description": "Read-only web UI over the catalog, the WAL and the shift progress.",
+      "description": "Read-only web UI over the catalog, the WAL, the shift progress and the services' jobs.",
       "properties": {
         "enabled": { "type": ["boolean", "null"], "description": "Deploy the console." },
         "replicaCount": { "type": ["integer", "null"], "description": "Number of replicas." },
         "image": { "type": ["object", "null"], "additionalProperties": true, "description": "Container image settings." },
         "http": { "type": ["object", "null"], "additionalProperties": true, "description": "HTTP listener settings." },
+        "jobs": {
+          "type": ["object", "null"],
+          "additionalProperties": true,
+          "description": "Jobs view settings.",
+          "properties": {
+            "traceLinkTemplate": { "type": ["string", "null"], "description": "Link opened for the trace of a job, with {trace_id} standing for the trace id. Empty leaves the console without trace links." }
+          }
+        },
         "tracing": { "type": ["object", "null"], "additionalProperties": true, "description": "OTLP tracing settings." },
         "rustLog": { "type": ["string", "null"], "description": "RUST_LOG filter for the component." },
         "extraEnv": { "type": ["array", "null"], "description": "Additional environment variables." },

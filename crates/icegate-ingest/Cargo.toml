@@ -19,7 +19,7 @@ name = "ingest"
 path = "src/main.rs"
 
 [dependencies]
-icegate-common = { workspace = true, features = ["grpc"] }
+icegate-common = { workspace = true, features = ["grpc", "jobs"] }
 icegate-queue = { path = "../icegate-queue" }
 jobmanager = { workspace = true }
 

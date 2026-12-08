@@ -6,17 +6,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jobmanager::{TaskContext, TaskExecutor, TaskOutcome, TaskResult};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::{commit_runner::CommitTaskRunner, plan_runner::PlanTaskRunner, shift_runner::ShiftTaskRunner};
-use crate::wal::RowGroupBoundaryRange;
-
-/// Task code for plan segments.
-pub const PLAN_TASK_CODE: &str = "plan";
-/// Task code for shifting segments into Iceberg.
-pub const SHIFT_TASK_CODE: &str = "shift";
-/// Task code for committing shifted data to Iceberg.
-pub const COMMIT_TASK_CODE: &str = "commit";
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 /// How a task runner finished the task it was given.
@@ -57,63 +49,13 @@ impl TaskStatus {
     }
 }
 
-/// Planned row group to read from WAL.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct PlannedRowGroup {
-    /// Row group index inside the WAL segment.
-    pub row_group_idx: usize,
-    /// Compressed row group size in bytes.
-    pub row_group_bytes: u64,
-    /// Inclusive merge-key boundary range for this row group.
-    pub boundary_range: RowGroupBoundaryRange,
-}
-
-/// Segment metadata used for shift input. Segments are WAL files.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SegmentToRead {
-    /// segment offset.
-    pub segment_offset: u64,
-    /// Planned row groups inside the segment.
-    pub row_groups: Vec<PlannedRowGroup>,
-}
-
-/// Input for the shift task.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ShiftInput {
-    /// segments to read and shift.
-    pub segments: Vec<SegmentToRead>,
-    /// W3C trace context from parent plan span
-    #[serde(default)]
-    pub trace_context: Option<String>,
-}
-
-/// Output of the shift task.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ShiftOutput {
-    /// Parquet files produced by the shift task.
-    pub parquet_files: Vec<String>,
-    /// W3C trace context from shift span
-    #[serde(default)]
-    pub trace_context: Option<String>,
-}
-
-/// Input for the commit task.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct CommitInput {
-    /// Highest segments offset to commit in snapshot summary.
-    pub last_offset: u64,
-    /// W3C trace context from parent plan span
-    #[serde(default)]
-    pub trace_context: Option<String>,
-}
-
 /// Executor of the plan task: reads the WAL plan and fans out the shift and commit tasks.
 pub struct PlanExecutor<R> {
     runner: Arc<R>,
 }
 
 impl<R> PlanExecutor<R> {
-    /// Wraps `runner` as the executor registered under [`PLAN_TASK_CODE`].
+    /// Wraps `runner` as the executor registered under [`SHIFT_PLAN_TASK_CODE`].
     pub const fn new(runner: Arc<R>) -> Self {
         Self { runner }
     }
@@ -165,7 +107,7 @@ pub struct CommitExecutor<R> {
 }
 
 impl<R> CommitExecutor<R> {
-    /// Wraps `runner` as the executor registered under [`COMMIT_TASK_CODE`].
+    /// Wraps `runner` as the executor registered under [`SHIFT_COMMIT_TASK_CODE`].
     pub const fn new(runner: Arc<R>) -> Self {
         Self { runner }
     }
