@@ -66,6 +66,12 @@ jobs:
           npm ci
           npx playwright install --with-deps chromium
 
+      # Reads the stand's Compose model only, so a wrong stand fails here in seconds rather than
+      # after the build and the boot.
+      - name: Compose model cases
+        working-directory: scripts/opensearch-e2e
+        run: npx playwright test --project=compose
+
       - name: Build the stand
         run: $COMPOSE build
 

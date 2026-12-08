@@ -1,0 +1,29 @@
+{{- if (.Values.console | default dict).enabled -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "icegate.componentName" (dict "context" . "component" "console") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "icegate.componentLabels" (dict "context" . "component" "console") | nindent 4 }}
+data:
+  console.yaml: |
+    catalog:
+      {{- include "icegate.catalogYaml" . | nindent 6 }}
+    storage:
+      {{- include "icegate.storageYaml" . | nindent 6 }}
+    queue:
+      common:
+        base_path: {{ .Values.queue.common.basePath | quote }}
+        max_row_group_size: {{ .Values.queue.common.maxRowGroupSize }}
+    http:
+      host: 0.0.0.0
+      port: {{ .Values.console.http.port }}
+    static_dir: /usr/local/share/icegate/console/static
+    tracing:
+      enabled: {{ .Values.console.tracing.enabled }}
+      {{- if .Values.console.tracing.otlpEndpoint }}
+      otlp_endpoint: {{ .Values.console.tracing.otlpEndpoint | quote }}
+      {{- end }}
+      sample_ratio: {{ .Values.console.tracing.sampleRatio }}
+{{- end }}

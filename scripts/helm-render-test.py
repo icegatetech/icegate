@@ -132,6 +132,7 @@ APP_PROTOCOL_PORTS = (  # (component, values key, rendered port name, service te
     ("query", "metrics", "metrics", "templates/service-query.yaml"),
     ("maintain", "metrics", "metrics", "templates/service-maintain.yaml"),
     ("catalogServer", "http", "http", "templates/service-catalog.yaml"),
+    ("console", "http", "http", "templates/service-console.yaml"),
 )
 
 # The `--set` flags under which all four Services render every port of
@@ -147,6 +148,8 @@ SERVICE_PORT_ARGS = (
     "catalogServer.enabled=true",
     "--set",
     "catalog.backend=s3",
+    "--set",
+    "console.enabled=true",
     "--set",
     "query.flightSql.enabled=true",
     "--set",
@@ -167,6 +170,7 @@ IMAGE_DIGEST_KEYS = (
     ("migrate.image", "migrate", "migrate", "ghcr.io/icegatetech/icegate-maintain"),
     ("maintain.image", "maintain", "maintain", "ghcr.io/icegatetech/icegate-maintain"),
     ("catalogServer.image", "catalog", "catalog", "ghcr.io/icegatetech/icegate-catalog"),
+    ("console.image", "console", "console", "ghcr.io/icegatetech/icegate-console"),
     ("ingest.waitForDependencies.image", "ingest", "wait-for-deps", "busybox"),
     ("ingest.waitForDependencies.awsCliImage", "ingest", "wait-for-buckets", "amazon/aws-cli"),
     ("query.waitForDependencies.image", "query", "wait-for-deps", "busybox"),
@@ -441,6 +445,7 @@ def all_workloads_args() -> tuple[str, ...]:
         "maintain.tracing.otlpEndpoint=http://otel:4317",
         "catalogServer.enabled=true",
         "catalog.backend=s3",
+        "console.enabled=true",
         "storage.s3.endpoint=http://s3:9000",
     ]
     for component in ("ingest", "query", "migrate", "maintain"):
@@ -1039,6 +1044,32 @@ def check_app_protocol_null_map() -> None:
             fail(f"a null {component}.service.appProtocol must set no field, {template} sets one on {pinned}")
         else:
             ok(f"a null {component}.service.appProtocol sets no field")
+
+
+def check_console_null_block() -> None:
+    """A `null` console block, which the values schema allows, renders the console disabled.
+
+    The block is off by default and an overlay may null it out. A template that reads
+    `console.enabled` straight off a nil block fails the whole render instead, and the
+    NOTES an install prints read the same key.
+    """
+    null_args = ("--set", "console=null")
+    error = capture_render_error(*null_args)
+    if error is not None:
+        fail(f"a null console block must render as the console disabled, the render fails:\n{error}")
+        return
+    documents = load_documents(render_chart(*null_args))
+    rendered = sorted(
+        f"{document['kind']} {document['metadata']['name']}"
+        for document in documents
+        if (document["metadata"].get("labels") or {}).get("app.kubernetes.io/component") == "console"
+    )
+    if rendered:
+        fail(f"a null console block must render no console objects, it renders {rendered}")
+    elif "=== Console ===" in render_notes(*null_args):
+        fail("a null console block must leave the console out of the NOTES")
+    else:
+        ok("a null console block renders the console disabled, in the manifests and the NOTES")
 
 
 def read_pod_spec(component: str, *args: str) -> dict:
@@ -1682,6 +1713,7 @@ check_helper_image_string_refused()
 check_app_protocol()
 check_app_protocol_disabled_port()
 check_app_protocol_null_map()
+check_console_null_block()
 check_restricted_violations()
 check_restricted_profile()
 check_restricted_guard()

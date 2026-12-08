@@ -13,3 +13,5 @@ output.txt
 LICENSE
 *.md
 !crates/**/*.md
+crates/icegate-console/bin/
+crates/icegate-console/static/

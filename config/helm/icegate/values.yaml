@@ -168,6 +168,78 @@ catalogServer:
       http: ""
 
 ## ---------------------------------------------------------------------------
+## Console component
+## ---------------------------------------------------------------------------
+## Read-only web UI over the catalog, the WAL and the shift progress. It never
+## writes to any of them, and it has no authentication: reach it through
+## `kubectl port-forward` or put it behind your own proxy.
+console:
+  enabled: false
+  replicaCount: 1
+
+  image:
+    repository: ghcr.io/icegatetech/icegate-console
+    tag: ""  # defaults to Chart.appVersion
+    ## See catalogServer.image.digest.
+    digest: ""
+    pullPolicy: IfNotPresent
+
+  http:
+    port: 8282
+
+  ## OpenTelemetry tracing. Off by default: with tracing enabled the console
+  ## refuses to start without an endpoint, so set otlpEndpoint (gRPC, e.g.
+  ## host:4317) when turning it on.
+  tracing:
+    enabled: false
+    otlpEndpoint: ""
+    sampleRatio: 1.0
+
+  ## RUST_LOG level
+  rustLog: "info"
+
+  ## Extra environment variables
+  extraEnv: []
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+  service:
+    type: ClusterIP
+    annotations: {}
+    ## See catalogServer.service.appProtocol.
+    appProtocol:
+      http: ""
+
+  ## Liveness and readiness probes. Both hit /health on the HTTP listener,
+  ## addressed by the port name the Deployment declares.
+  livenessProbe:
+    httpGet:
+      path: /health
+      port: http
+    initialDelaySeconds: 15
+    periodSeconds: 20
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readinessProbe:
+    httpGet:
+      path: /health
+      port: http
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+## ---------------------------------------------------------------------------
 ## Query component
 ## ---------------------------------------------------------------------------
 query:

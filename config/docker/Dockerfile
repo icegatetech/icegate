@@ -14,6 +14,11 @@ ENV RUSTFLAGS="--cfg tokio_unstable"
 COPY Cargo.toml Cargo.lock ./
 COPY ./crates ./crates
 
+# Builds the console's CSS/JS into crates/icegate-console/static. It runs after the crates
+# are copied because Tailwind scans their sources, and downloads checksum-pinned tools
+# (`curl`, `tar` and `sha256sum` ship with the `rust:bookworm` image).
+RUN crates/icegate-console/scripts/build-assets.sh
+
 # The cache mounts are what makes an incremental rebuild possible: they survive
 # layer invalidation, so cargo keeps `target/` fingerprints and the downloaded
 # registry/git sources across builds. A touched crate — or a bumped `jobmanager`
@@ -30,10 +35,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
         --workspace --bins --features icegate-catalog-s3/rest \
     && mkdir -p /out \
     && cp target/$PROFILE/query target/$PROFILE/ingest \
-          target/$PROFILE/maintain target/$PROFILE/catalog /out/
+          target/$PROFILE/maintain target/$PROFILE/catalog \
+          target/$PROFILE/console /out/
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/ /usr/local/bin/
+COPY --from=builder /app/crates/icegate-console/static /usr/local/share/icegate/console/static
 USER nobody
 ENTRYPOINT ["/bin/sh", "-c", "exec \"$@\"", "--"]

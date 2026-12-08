@@ -101,6 +101,27 @@
         "service": { "type": ["object", "null"], "additionalProperties": true, "description": "Service settings." }
       }
     },
+    "console": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "description": "Read-only web UI over the catalog, the WAL and the shift progress.",
+      "properties": {
+        "enabled": { "type": ["boolean", "null"], "description": "Deploy the console." },
+        "replicaCount": { "type": ["integer", "null"], "description": "Number of replicas." },
+        "image": { "type": ["object", "null"], "additionalProperties": true, "description": "Container image settings." },
+        "http": { "type": ["object", "null"], "additionalProperties": true, "description": "HTTP listener settings." },
+        "tracing": { "type": ["object", "null"], "additionalProperties": true, "description": "OTLP tracing settings." },
+        "rustLog": { "type": ["string", "null"], "description": "RUST_LOG filter for the component." },
+        "extraEnv": { "type": ["array", "null"], "description": "Additional environment variables." },
+        "resources": { "type": ["object", "null"], "description": "Pod resource requests and limits." },
+        "nodeSelector": { "type": ["object", "null"], "description": "Node selector." },
+        "tolerations": { "type": ["array", "null"], "description": "Tolerations." },
+        "affinity": { "type": ["object", "null"], "description": "Affinity rules." },
+        "service": { "type": ["object", "null"], "additionalProperties": true, "description": "Service settings." },
+        "livenessProbe": { "type": ["object", "null"], "description": "Liveness probe." },
+        "readinessProbe": { "type": ["object", "null"], "description": "Readiness probe." }
+      }
+    },
     "query": {
       "type": ["object", "null"],
       "additionalProperties": true,

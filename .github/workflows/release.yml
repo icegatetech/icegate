@@ -82,7 +82,7 @@ jobs:
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
           refs=("ghcr.io/icegatetech/charts/icegate:${VERSION}")
-          for target in query ingest maintain catalog; do
+          for target in query ingest maintain catalog console; do
             refs+=("${IMAGE_PREFIX}-${target}:${VERSION}")
           done
           python3 scripts/release-check-unpublished.py "${refs[@]}"
@@ -151,6 +151,21 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ steps.version.outputs.is_prerelease == 'false' }}
 
+      - name: Docker metadata (console)
+        id: meta-console
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_PREFIX }}-console
+          bake-target: console
+          labels: |
+            org.opencontainers.image.description=Read-only internal web console for IceGate
+          annotations: |
+            org.opencontainers.image.description=Read-only internal web console for IceGate
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ steps.version.outputs.is_prerelease == 'false' }}
+
       - name: Build and push
         id: bake
         uses: docker/bake-action@v6
@@ -169,6 +184,9 @@ jobs:
             cwd://${{ steps.meta-catalog.outputs.bake-file-tags }}
             cwd://${{ steps.meta-catalog.outputs.bake-file-labels }}
             cwd://${{ steps.meta-catalog.outputs.bake-file-annotations }}
+            cwd://${{ steps.meta-console.outputs.bake-file-tags }}
+            cwd://${{ steps.meta-console.outputs.bake-file-labels }}
+            cwd://${{ steps.meta-console.outputs.bake-file-annotations }}
           targets: default
           push: true
           set: |
@@ -190,11 +208,13 @@ jobs:
           INGEST: ${{ fromJSON(steps.bake.outputs.metadata).ingest['containerimage.digest'] }}
           MAINTAIN: ${{ fromJSON(steps.bake.outputs.metadata).maintain['containerimage.digest'] }}
           CATALOG: ${{ fromJSON(steps.bake.outputs.metadata).catalog['containerimage.digest'] }}
+          CONSOLE: ${{ fromJSON(steps.bake.outputs.metadata).console['containerimage.digest'] }}
         run: |
           set -euo pipefail
           digests=$(jq -n -c --arg query "${QUERY}" --arg ingest "${INGEST}" \
             --arg maintain "${MAINTAIN}" --arg catalog "${CATALOG}" \
-            '{$query, $ingest, $maintain, $catalog}')
+            --arg console "${CONSOLE}" \
+            '{$query, $ingest, $maintain, $catalog, $console}')
           echo "digests=${digests}" >> "$GITHUB_OUTPUT"
 
       # Both pins repeat what the v0.2.0-rc10 run resolved for `@v3`: that run logged
@@ -214,7 +234,7 @@ jobs:
           IMAGE_DIGESTS: ${{ steps.digests.outputs.digests }}
         run: |
           set -euo pipefail
-          for target in query ingest maintain catalog; do
+          for target in query ingest maintain catalog console; do
             digest=$(jq -r --arg t "$target" '.[$t]' <<<"${IMAGE_DIGESTS}")
             if [[ -z "${digest}" || "${digest}" == "null" ]]; then
               echo "::error::bake metadata has no image digest for target '${target}'; nothing to sign"
@@ -231,7 +251,7 @@ jobs:
           IMAGE_DIGESTS: ${{ steps.digests.outputs.digests }}
         run: |
           set -euo pipefail
-          for target in query ingest maintain catalog; do
+          for target in query ingest maintain catalog console; do
             image="${IMAGE_PREFIX}-${target}"
             digest=$(jq -r --arg t "$target" '.[$t]' <<<"${IMAGE_DIGESTS}")
             platform_digests=$(docker buildx imagetools inspect --raw "${image}@${digest}" | jq -r '.manifests[].digest')
@@ -402,6 +422,7 @@ jobs:
           docker pull ${IMAGE_PREFIX}-ingest:${VERSION}
           docker pull ${IMAGE_PREFIX}-maintain:${VERSION}
           docker pull ${IMAGE_PREFIX}-catalog:${VERSION}
+          docker pull ${IMAGE_PREFIX}-console:${VERSION}
           \`\`\`
 
           Platforms: \`linux/amd64\`, \`linux/arm64\`

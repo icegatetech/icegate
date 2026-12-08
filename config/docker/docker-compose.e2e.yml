@@ -8,7 +8,9 @@
 # gated behind the `upgrade` and `strict` profiles (opensearch-dashboards-3-8,
 # opensearch-dashboards-strict), which versions.spec.ts starts, reset their logging the same way;
 # every other service gated behind a profile keeps the base file's logging, and the suite starts
-# none of them.
+# none of them. A service the suite starts that still logs to the collector fails the case "every
+# service the suite starts logs to docker instead of the collector"
+# (scripts/opensearch-e2e/compose.spec.ts).
 services:
   rustfs:
     logging: !reset null
@@ -34,6 +36,8 @@ services:
     ports:
       - "9091"
   ingest:
+    logging: !reset null
+  console:
     logging: !reset null
   grafana:
     logging: !reset null

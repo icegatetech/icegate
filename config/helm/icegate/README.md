@@ -43,7 +43,7 @@ helm upgrade icegate oci://ghcr.io/icegatetech/charts/icegate --version 0.2.0 --
 
 ## What this chart deploys
 
-Four components, each independently enabled and scaled:
+Five components, each independently enabled and scaled:
 
 | Component | Responsibility |
 |---|---|
@@ -51,6 +51,7 @@ Four components, each independently enabled and scaled:
 | `query` | Serves the Loki-, Tempo- and Prometheus-shaped HTTP APIs and Arrow Flight SQL, reading both Iceberg tables and the live WAL |
 | `maintain` | Background compaction, garbage collection and WAL reclamation |
 | `catalog` | Read-only Iceberg REST catalog API over the object-storage catalog. Off by default |
+| `console` | Read-only web UI over the catalog, the WAL and the shift progress. Off by default |
 
 A `migrate` Job runs as a Helm hook to create or update the Iceberg tables.
 
@@ -107,7 +108,7 @@ cosign verify ghcr.io/icegatetech/icegate-ingest:0.2.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-The same command verifies `icegate-query`, `icegate-maintain` and `icegate-catalog`, and
+The same command verifies `icegate-query`, `icegate-maintain`, `icegate-catalog` and `icegate-console`, and
 an image pinned by digest (`icegate-ingest@sha256:...`) verifies the same way.
 
 ## Values
@@ -146,6 +147,40 @@ an image pinned by digest (`icegate-ingest@sha256:...`) verifies the same way.
 | catalogServer.service.appProtocol.http | string | `""` |  |
 | catalogServer.service.type | string | `"ClusterIP"` |  |
 | catalogServer.tolerations | list | `[]` |  |
+| console.affinity | object | `{}` |  |
+| console.enabled | bool | `false` |  |
+| console.extraEnv | list | `[]` |  |
+| console.http.port | int | `8282` |  |
+| console.image.digest | string | `""` |  |
+| console.image.pullPolicy | string | `"IfNotPresent"` |  |
+| console.image.repository | string | `"ghcr.io/icegatetech/icegate-console"` |  |
+| console.image.tag | string | `""` |  |
+| console.livenessProbe.failureThreshold | int | `3` |  |
+| console.livenessProbe.httpGet.path | string | `"/health"` |  |
+| console.livenessProbe.httpGet.port | string | `"http"` |  |
+| console.livenessProbe.initialDelaySeconds | int | `15` |  |
+| console.livenessProbe.periodSeconds | int | `20` |  |
+| console.livenessProbe.timeoutSeconds | int | `5` |  |
+| console.nodeSelector | object | `{}` |  |
+| console.readinessProbe.failureThreshold | int | `3` |  |
+| console.readinessProbe.httpGet.path | string | `"/health"` |  |
+| console.readinessProbe.httpGet.port | string | `"http"` |  |
+| console.readinessProbe.initialDelaySeconds | int | `5` |  |
+| console.readinessProbe.periodSeconds | int | `10` |  |
+| console.readinessProbe.timeoutSeconds | int | `5` |  |
+| console.replicaCount | int | `1` |  |
+| console.resources.limits.cpu | string | `"500m"` |  |
+| console.resources.limits.memory | string | `"512Mi"` |  |
+| console.resources.requests.cpu | string | `"100m"` |  |
+| console.resources.requests.memory | string | `"128Mi"` |  |
+| console.rustLog | string | `"info"` |  |
+| console.service.annotations | object | `{}` |  |
+| console.service.appProtocol.http | string | `""` |  |
+| console.service.type | string | `"ClusterIP"` |  |
+| console.tolerations | list | `[]` |  |
+| console.tracing.enabled | bool | `false` |  |
+| console.tracing.otlpEndpoint | string | `""` |  |
+| console.tracing.sampleRatio | float | `1` |  |
 | global.fullnameOverride | string | `""` |  |
 | global.imagePullSecrets | list | `[]` |  |
 | global.nameOverride | string | `""` |  |

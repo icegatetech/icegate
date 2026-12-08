@@ -8,6 +8,7 @@ members = [
     "crates/icegate-query-grammar",
     "crates/icegate-ingest",
     "crates/icegate-maintain",
+    "crates/icegate-console",
 ]
 
 [workspace.package]
@@ -143,6 +144,8 @@ toml = "1.0.6"
 # HTTP server
 axum = "0.8.8"
 axum-extra = { version = "0.12.5", features = ["query"] }
+# Server-side HTML rendering for the read-only console; `axum` makes `Markup` a response.
+maud = { version = "0.27", features = ["axum"] }
 tower-http = { version = "0.6.8", features = ["trace", "decompression-gzip", "decompression-zstd", "timeout"] }
 
 # gRPC server
