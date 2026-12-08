@@ -34,10 +34,14 @@ use arrow::array::{Array, FixedSizeBinaryArray, MapArray, StringArray, StructArr
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Schema as ArrowSchema};
 use arrow::record_batch::RecordBatch;
+use common::execution_trace::install_execution_tracing;
+use common::job_state::{describe_task_statuses, read_newest_iteration};
 use common::{BUCKET_NAME, StorageConn, build_s3_catalog, setup_object_store};
 use futures::TryStreamExt;
 use iceberg::arrow::ArrowFileReader;
-use iceberg::spec::{DataFile, DataFileFormat, Datum, FieldSummary, ManifestContentType, Operation, PrimitiveType};
+use iceberg::spec::{
+    DataFile, DataFileFormat, Datum, FieldSummary, ManifestContentType, Operation, PrimitiveType, SnapshotRef,
+};
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -48,7 +52,12 @@ use iceberg::writer::partitioning::PartitioningWriter;
 use iceberg::writer::partitioning::fanout_writer::FanoutWriter;
 use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
 use icegate_catalog_s3::S3Catalog;
-use icegate_common::job_payload::ManifestCompactInput;
+use icegate_common::job_baggage::{
+    JOB_CODE_PROPERTY, JOB_ITERATION_PROPERTY, JOB_TASK_PROPERTY, SNAPSHOT_ID_KEY, TABLE_KEY, TaskIdentity,
+};
+use icegate_common::job_payload::{
+    COMPACT_FILES_TASK_CODE, COMPACT_MANIFEST_TASK_CODE, COMPACT_PLAN_TASK_CODE, ManifestCompactInput,
+};
 use icegate_common::jobs_storage::{JobStateCodec, JobsStorageConfig};
 use icegate_common::manifest_scan::{DataFileStats, list_data_files_with_stats, list_manifest_entries};
 use icegate_common::merge::sort_key::SortColumnsDescriptor;
@@ -56,6 +65,7 @@ use icegate_common::schema::{
     COL_LOG_ATTRIBUTES, COL_RESOURCE_ATTRIBUTES, COL_SCOPE_ATTRIBUTES, logs_partition_spec, logs_schema,
     logs_sort_order,
 };
+use icegate_common::testing::{CatalogWithInterleavedAppend, S3TestContainer, verify_task_execution_traces};
 use icegate_common::{WAL_OFFSET_PROPERTY, resolve_committed_offset};
 use icegate_maintain::compact::config::{CompactionConfig, DataCompactionConfig, ManifestCompactionConfig};
 use icegate_maintain::compact::manifest::rewrite::{
@@ -64,6 +74,7 @@ use icegate_maintain::compact::manifest::rewrite::{
 use icegate_maintain::compact::metrics::CompactMetrics;
 use icegate_maintain::compact::{Compactor, CompactorHandle};
 use icegate_maintain::jobs::JobsManagerConfig;
+use jobmanager::{JobCode, JobRun, JobStateReader, TaskRun, TaskStatus};
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::file::properties::WriterProperties;
 use tokio_util::sync::CancellationToken;
@@ -772,6 +783,7 @@ async fn compactor_repacks_manifests_without_touching_data() {
                 table: TABLE.to_string(),
                 trace_context: None,
             },
+            &build_executor_writer(),
             &CancellationToken::new(),
         )
         .await
@@ -845,6 +857,34 @@ async fn manifest_compaction_carries_wal_offset_forward() {
     );
 }
 
+/// Seed `logs` with four tiny single-partition files, one manifest each, all well below the
+/// candidate threshold so all four are selected and pack into one manifest; answer the data
+/// manifest count, which is four.
+async fn seed_single_file_manifests(catalog: &S3Catalog, ident: &TableIdent) -> usize {
+    let files_rows: Vec<Vec<(&str, i64)>> = vec![
+        vec![("svc-a", DAY_MICROS + 30)],
+        vec![("svc-b", DAY_MICROS + 40)],
+        vec![("svc-c", DAY_MICROS + 50)],
+        vec![("svc-d", DAY_MICROS + 60)],
+    ];
+    let mut unique_offset = 0usize;
+    for rows in &files_rows {
+        let table = catalog.load_table(ident).await.unwrap();
+        let file = write_one_file(&table, logs_batch(TENANT, rows, unique_offset)).await;
+        unique_offset += rows.len();
+        fast_append_one(catalog, ident, file).await;
+    }
+
+    let table_before_repack = catalog.load_table(ident).await.unwrap();
+    let manifests_before = data_manifest_count(&table_before_repack).await;
+    assert_eq!(
+        manifests_before,
+        files_rows.len(),
+        "each fast_append adds one data manifest"
+    );
+    manifests_before
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn manifest_compaction_reports_actual_output_count() {
     // The committed outcome's `output_manifests` must be the ACTUAL number the
@@ -856,29 +896,7 @@ async fn manifest_compaction_reports_actual_output_count() {
     let catalog = Arc::new(build_s3_catalog(&conn));
     let ident = create_logs_table(&catalog).await;
 
-    // Four tiny single-partition files, one manifest each, all well below the
-    // candidate threshold so all four are selected and pack into one manifest.
-    let files_rows: Vec<Vec<(&str, i64)>> = vec![
-        vec![("svc-a", DAY_MICROS + 30)],
-        vec![("svc-b", DAY_MICROS + 40)],
-        vec![("svc-c", DAY_MICROS + 50)],
-        vec![("svc-d", DAY_MICROS + 60)],
-    ];
-    let mut unique_offset = 0usize;
-    for rows in &files_rows {
-        let table = catalog.load_table(&ident).await.unwrap();
-        let file = write_one_file(&table, logs_batch(TENANT, rows, unique_offset)).await;
-        unique_offset += rows.len();
-        fast_append_one(&catalog, &ident, file).await;
-    }
-
-    let before = catalog.load_table(&ident).await.unwrap();
-    let manifests_before = data_manifest_count(&before).await;
-    assert_eq!(
-        manifests_before,
-        files_rows.len(),
-        "each fast_append adds one data manifest"
-    );
+    let manifests_before = seed_single_file_manifests(&catalog, &ident).await;
 
     let config = manifest_compaction_config(&conn);
     let dyn_catalog: Arc<dyn Catalog> = catalog.clone();
@@ -895,6 +913,7 @@ async fn manifest_compaction_reports_actual_output_count() {
                 table: TABLE.to_string(),
                 trace_context: None,
             },
+            &build_executor_writer(),
             &CancellationToken::new(),
         )
         .await
@@ -907,8 +926,14 @@ async fn manifest_compaction_reports_actual_output_count() {
         ManifestCompactOutcome::Committed {
             input_manifests,
             output_manifests,
+            snapshot_id,
         } => {
             assert_eq!(input_manifests, manifests_before, "all seeded manifests were repacked");
+            assert_eq!(
+                Some(snapshot_id),
+                after.metadata().current_snapshot_id(),
+                "the reported snapshot is the one the repack committed"
+            );
             // The reported output count must equal the manifests the snapshot now
             // actually carries (all repacked into one group, no DELETE manifests).
             assert_eq!(
@@ -918,4 +943,303 @@ async fn manifest_compaction_reports_actual_output_count() {
         }
         ManifestCompactOutcome::Skipped => panic!("expected a committed repack, got a skip"),
     }
+}
+
+/// The snapshot id a manifest repack reports is the one of the replace it committed, read off the
+/// table its commit returned: a table loaded afterwards may already name a later writer's
+/// snapshot. The output manifest count is left out: it is re-read from a table loaded after the
+/// commit, so here it counts the interleaved writer's manifest too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manifest_compaction_names_its_own_snapshot_when_another_writer_commits_right_after_it() {
+    let (_store, conn) = setup_object_store().await;
+    let catalog = Arc::new(build_s3_catalog(&conn));
+    let ident = create_logs_table(&catalog).await;
+    seed_single_file_manifests(&catalog, &ident).await;
+    let table = catalog.load_table(&ident).await.unwrap();
+    let interleaved_file = write_one_file(&table, logs_batch(TENANT, &[("svc-e", DAY_MICROS + 70)], 4)).await;
+    let config = manifest_compaction_config(&conn);
+    let dyn_catalog: Arc<dyn Catalog> = catalog.clone();
+    let interleaving_catalog: Arc<dyn Catalog> =
+        Arc::new(CatalogWithInterleavedAppend::new(dyn_catalog, interleaved_file));
+    let executor = ManifestCompactExecutor::new(
+        interleaving_catalog,
+        config.manifest.target_size_bytes,
+        config.manifest.candidate_size_ratio,
+        config.manifest.max_manifests_per_commit,
+        CompactMetrics::new(),
+    );
+
+    let outcome = executor
+        .execute(
+            &ManifestCompactInput {
+                table: TABLE.to_string(),
+                trace_context: None,
+            },
+            &build_executor_writer(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("repack run");
+
+    let ManifestCompactOutcome::Committed { snapshot_id, .. } = outcome else {
+        panic!("expected a committed repack, got a skip");
+    };
+    let table_after_repack = catalog.load_table(&ident).await.unwrap();
+    let repack_snapshot_ids: Vec<i64> = table_after_repack
+        .metadata()
+        .snapshots()
+        .filter(|snapshot| {
+            snapshot
+                .summary()
+                .additional_properties
+                .contains_key(MANIFEST_REWRITE_MARKER_KEY)
+        })
+        .map(|snapshot| snapshot.snapshot_id())
+        .collect();
+    assert_eq!(repack_snapshot_ids, vec![snapshot_id]);
+    let current_snapshot_id = table_after_repack.metadata().current_snapshot_id();
+    assert!(
+        current_snapshot_id.is_some() && current_snapshot_id != Some(snapshot_id),
+        "the interleaved append must be the current snapshot, got {current_snapshot_id:?}"
+    );
+}
+
+/// Code of the compaction job of `logs`, the job code a compaction snapshot names.
+const COMPACT_LOGS_JOB: &str = "compact_logs";
+
+/// WAL offset of the last seeded shift commit: the snapshot a compaction replaces carries it.
+const LAST_SHIFT_OFFSET: u64 = 104;
+
+/// The shift commit task every seeded snapshot names, as a Shifter commit names itself.
+fn build_shift_writer() -> TaskIdentity {
+    TaskIdentity::new(
+        "shift_logs",
+        7,
+        Uuid::parse_str("0193a5b4-7c1e-7d2a-9f3e-5b6c7d8e9f01").expect("a UUID"),
+    )
+}
+
+/// The task a test that drives an executor directly, with no job running, names as the writer.
+fn build_executor_writer() -> TaskIdentity {
+    TaskIdentity::new(
+        COMPACT_LOGS_JOB,
+        1,
+        Uuid::parse_str("0193a5b4-7c1e-7d2a-9f3e-5b6c7d8e9f02").expect("a UUID"),
+    )
+}
+
+/// A compaction iteration of `logs` over snapshots the Shifter wrote, run until one of its tasks
+/// completed, and what it left behind.
+struct ShiftSnapshotsCompaction {
+    /// Keeps the object store up while the test reads the table.
+    _store: S3TestContainer,
+    /// The table once the compactor shut down.
+    table: Table,
+    /// The iteration as its job state holds it once the awaited task completed.
+    job_run: JobRun,
+}
+
+/// Seed `logs` with four single-row files in one partition, each committed in its own snapshot
+/// stamped as a shift commit stamps it - its WAL offset, the last being [`LAST_SHIFT_OFFSET`], and
+/// [`build_shift_writer`] - then run one compaction iteration under the config `config_for`
+/// builds until its task of `task_code` completed.
+async fn compact_shift_snapshots(
+    config_for: fn(&StorageConn) -> CompactionConfig,
+    task_code: &str,
+) -> ShiftSnapshotsCompaction {
+    let (store, conn) = setup_object_store().await;
+    let catalog = Arc::new(build_s3_catalog(&conn));
+    let ident = create_logs_table(&catalog).await;
+    let services = ["svc-a", "svc-b", "svc-c", "svc-d"];
+    let first_offset = LAST_SHIFT_OFFSET + 1 - services.len() as u64;
+    for ((index, service), wal_offset) in services.iter().enumerate().zip(first_offset..) {
+        let table = catalog.load_table(&ident).await.unwrap();
+        let file = write_one_file(&table, logs_batch(TENANT, &[(service, DAY_MICROS + 10)], index)).await;
+        let mut props = HashMap::from([(WAL_OFFSET_PROPERTY.to_string(), wal_offset.to_string())]);
+        build_shift_writer().write_summary_properties(&mut props);
+        fast_append_one_with_props(&catalog, &ident, file, props).await;
+    }
+    let before = catalog.load_table(&ident).await.unwrap();
+    let base_summary = &before
+        .metadata()
+        .current_snapshot()
+        .expect("seeded")
+        .summary()
+        .additional_properties;
+    assert_eq!(
+        TaskIdentity::read_summary_properties(base_summary),
+        Ok(Some(build_shift_writer())),
+        "the snapshot a compaction replaces names the shift task"
+    );
+
+    let config = config_for(&conn);
+    let reader = JobStateReader::s3(config.jobsmanager.storage.to_s3_config().expect("job state storage"))
+        .await
+        .expect("job state reader");
+    let dyn_catalog: Arc<dyn Catalog> = catalog.clone();
+    let compactor = Compactor::new_with_max_iterations(dyn_catalog, &config, Some(1))
+        .await
+        .expect("build compactor");
+    let handle = compactor.start().expect("start compactor");
+    let job_run = wait_for_completed_task(&reader, task_code).await;
+    handle.shutdown().await.expect("shutdown compactor");
+
+    let table = catalog.load_table(&ident).await.unwrap();
+    ShiftSnapshotsCompaction {
+        _store: store,
+        table,
+        job_run,
+    }
+}
+
+/// Poll the job state until the newest iteration of [`COMPACT_LOGS_JOB`] holds a completed task of
+/// `task_code`, and answer that iteration.
+///
+/// A task's execution baggage is saved with the write that ends its execution, which follows the
+/// snapshot it commits, so a landed snapshot does not yet show that baggage stored.
+async fn wait_for_completed_task(reader: &JobStateReader, task_code: &str) -> JobRun {
+    let job_code = JobCode::new(COMPACT_LOGS_JOB);
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    loop {
+        let mut newest_job_run = read_newest_iteration(reader, &job_code).await;
+        if let Some(job_run) = newest_job_run.take_if(|job_run| {
+            job_run
+                .tasks()
+                .any(|task| task.code().as_str() == task_code && *task.status() == TaskStatus::Completed)
+        }) {
+            return job_run;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no {task_code} task completed within {POLL_TIMEOUT:?}; {}",
+            describe_task_statuses(newest_job_run.as_ref())
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// The one task of `task_code` in `job_run`.
+fn find_only_task<'run>(job_run: &'run JobRun, task_code: &str) -> &'run TaskRun {
+    let tasks: Vec<&TaskRun> = job_run.tasks().filter(|task| task.code().as_str() == task_code).collect();
+    let [task] = tasks.as_slice() else {
+        panic!("the iteration holds one {task_code} task, got {}", tasks.len());
+    };
+    task
+}
+
+/// The replace snapshot the data rewrite committed: the one replace in the table's history that
+/// carries no manifest-rewrite marker. The manifest task that follows the rewrite may commit a
+/// replace of its own on top of it.
+fn find_data_replace_snapshot(table: &Table) -> &SnapshotRef {
+    let replaces: Vec<&SnapshotRef> = table
+        .metadata()
+        .snapshots()
+        .filter(|snapshot| {
+            snapshot.summary().operation == Operation::Replace
+                && !snapshot
+                    .summary()
+                    .additional_properties
+                    .contains_key(MANIFEST_REWRITE_MARKER_KEY)
+        })
+        .collect();
+    let [replace] = replaces.as_slice() else {
+        panic!(
+            "one data rewrite ran, so one data replace snapshot exists, got {}",
+            replaces.len()
+        );
+    };
+    replace
+}
+
+/// A data replace over shift snapshots names the compaction task that committed it, though the
+/// WAL offset it carries is inherited from the shift snapshot it replaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compaction_snapshot_names_the_compaction_task() {
+    let compaction = compact_shift_snapshots(compaction_config, COMPACT_FILES_TASK_CODE).await;
+
+    let files_task = find_only_task(&compaction.job_run, COMPACT_FILES_TASK_CODE);
+    let summary = &find_data_replace_snapshot(&compaction.table).summary().additional_properties;
+    assert_eq!(
+        compaction.job_run.iter_num(),
+        1,
+        "a fresh job state starts at iteration 1"
+    );
+    assert_eq!(summary.get(WAL_OFFSET_PROPERTY), Some(&LAST_SHIFT_OFFSET.to_string()));
+    assert_eq!(
+        summary.get(JOB_CODE_PROPERTY).map(String::as_str),
+        Some(COMPACT_LOGS_JOB)
+    );
+    assert_eq!(summary.get(JOB_ITERATION_PROPERTY).map(String::as_str), Some("1"));
+    assert_eq!(summary.get(JOB_TASK_PROPERTY), Some(&files_task.id().to_string()));
+}
+
+/// A manifest repack over shift snapshots names its own task as well, and its task records the
+/// table and the snapshot it committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_manifest_compaction_snapshot_names_its_task() {
+    let compaction = compact_shift_snapshots(manifest_compaction_config, COMPACT_MANIFEST_TASK_CODE).await;
+
+    let manifest_task = find_only_task(&compaction.job_run, COMPACT_MANIFEST_TASK_CODE);
+    let snapshot = compaction
+        .table
+        .metadata()
+        .current_snapshot()
+        .expect("the repack wrote a snapshot");
+    let summary = &snapshot.summary().additional_properties;
+    assert_eq!(
+        compaction.job_run.iter_num(),
+        1,
+        "a fresh job state starts at iteration 1"
+    );
+    assert_eq!(
+        summary.get(MANIFEST_REWRITE_MARKER_KEY).map(String::as_str),
+        Some("true"),
+        "the current snapshot is the manifest repack"
+    );
+    assert_eq!(summary.get(WAL_OFFSET_PROPERTY), Some(&LAST_SHIFT_OFFSET.to_string()));
+    assert_eq!(
+        summary.get(JOB_CODE_PROPERTY).map(String::as_str),
+        Some(COMPACT_LOGS_JOB)
+    );
+    assert_eq!(summary.get(JOB_ITERATION_PROPERTY).map(String::as_str), Some("1"));
+    assert_eq!(summary.get(JOB_TASK_PROPERTY), Some(&manifest_task.id().to_string()));
+    let baggage = manifest_task.baggage();
+    assert_eq!(baggage.get(TABLE_KEY).map(String::as_str), Some(TABLE));
+    assert_eq!(baggage.get(SNAPSHOT_ID_KEY), Some(&snapshot.snapshot_id().to_string()));
+}
+
+/// A data rewrite task records the table it compacts and the replace snapshot it committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_tasks_record_their_table_and_snapshot() {
+    let compaction = compact_shift_snapshots(compaction_config, COMPACT_FILES_TASK_CODE).await;
+
+    let files_task = find_only_task(&compaction.job_run, COMPACT_FILES_TASK_CODE);
+    let replace = find_data_replace_snapshot(&compaction.table);
+    let baggage = files_task.baggage();
+    assert_eq!(baggage.get(TABLE_KEY).map(String::as_str), Some(TABLE));
+    assert_eq!(baggage.get(SNAPSHOT_ID_KEY), Some(&replace.snapshot_id().to_string()));
+}
+
+/// Every task of a compaction iteration records the trace id of its execution, which only the
+/// start hook the [`Compactor`] registers writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_compaction_task_records_its_execution_trace() {
+    let span_exporter = install_execution_tracing();
+
+    // The manifest task depends on the rewrite tasks, so once it completed every task of the
+    // iteration has been started.
+    let compaction = compact_shift_snapshots(compaction_config, COMPACT_MANIFEST_TASK_CODE).await;
+
+    for task_code in [
+        COMPACT_PLAN_TASK_CODE,
+        COMPACT_FILES_TASK_CODE,
+        COMPACT_MANIFEST_TASK_CODE,
+    ] {
+        assert!(
+            compaction.job_run.tasks().any(|task| task.code().as_str() == task_code),
+            "the iteration holds no {task_code} task"
+        );
+    }
+    verify_task_execution_traces(span_exporter, compaction.job_run.tasks())
+        .expect("every task records the trace of its execution");
 }

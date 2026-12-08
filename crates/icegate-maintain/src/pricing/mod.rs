@@ -51,6 +51,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use iceberg::Catalog;
+use icegate_common::job_baggage::TraceStartBaggage;
 use jobmanager::{
     Error as JobError, JobsManager, JobsManagerHandle, OtelMetrics, TaskCode, TaskContext, TaskDefinition,
     TaskExecutor, TaskOutcome, TaskResult,
@@ -502,6 +503,7 @@ impl PricingRunner {
             .metrics(Arc::new(OtelMetrics::new(&opentelemetry::global::meter(
                 "icegate-maintain",
             ))))
+            .task_hook(Arc::new(TraceStartBaggage))
             .job(PRICING_JOB_NAME, move |job| {
                 job.every(interval);
                 if let Some(max) = max_iterations {

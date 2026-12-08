@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use iceberg::Catalog;
+use icegate_common::job_baggage::TraceStartBaggage;
 use icegate_common::{
     LOGS_TABLE, LOGS_TOPIC, METRICS_TABLE, METRICS_TOPIC, OPERATIONS_TABLE, OPERATIONS_TOPIC, SPANS_TABLE, SPANS_TOPIC,
 };
@@ -142,7 +143,8 @@ impl WalCleanupRunner {
             .poll_interval(Duration::from_millis(config.jobsmanager.poll_interval_ms))
             .metrics(Arc::new(OtelMetrics::new(&opentelemetry::global::meter(
                 "icegate-maintain",
-            ))));
+            ))))
+            .task_hook(Arc::new(TraceStartBaggage));
 
         for spec in specs {
             let executor = Arc::new(WalCleanupExecutor::new(

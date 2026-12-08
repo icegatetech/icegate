@@ -41,6 +41,14 @@ the repack would have to read every dependency's job state purely for telemetry.
 Tasks queued before the payload field existed (and any run with tracing disabled)
 simply carry no link.
 
+Each `compact_files` and `compact_manifest` task names itself in the replace
+snapshot it commits: the summary carries its job code, iteration and task id
+([`TaskIdentity`](../../../icegate-common/src/job_baggage.rs)). The WAL offset is
+the one property a replace carries over from the snapshot it supersedes, so a
+replace over a shift snapshot keeps the shift's offset but names the compaction
+task. Both tasks' baggage names the table, and a task that committed records the
+id of its snapshot there, so the task and the snapshot lead to each other.
+
 #### Job scheme
 ```mermaid
 flowchart TD

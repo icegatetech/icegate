@@ -65,12 +65,14 @@ icegate-query-grammar = { path = "crates/icegate-query-grammar" }
 # rev (not a branch) for reproducible builds; bump the SHA deliberately, together with a
 # run of the ingest/maintain integration tests that drive shift and compaction through it.
 # The rev is the head of jobmanager's `feat/job-state-reader` branch (the read-only
-# job-state reader the console needs); re-pin to the merge commit once jobmanager#12 lands.
+# job-state reader the console needs, and the task baggage it shows); re-pin to the merge
+# commit once jobmanager#12 lands.
 # `metrics-otel` is the crate's `MetricsSink` implementation over OpenTelemetry. A cargo
 # feature is workspace-wide, so it is enabled once here; which pool actually records is
-# decided per pool by whether it is given a sink (`JobsManagerBuilder::metrics`).
-# `trace-otel` is its tracing counterpart, enabled for the same reason.
-jobmanager = { git = "https://github.com/icegatetech/jobmanager", rev = "6eec50e88e056737024f824f6697a65ee5a6164d", features = ["metrics-otel", "trace-otel"] }
+# decided per pool by whether it is given a sink (`JobsManagerBuilder::metrics`). A task's
+# trace id is recorded by IceGate's own start hook (`icegate_common::job_baggage`), so no
+# tracing feature is enabled.
+jobmanager = { git = "https://github.com/icegatetech/jobmanager", rev = "4248aec483a6e2f9cb2737d70b0f7046c23b5321", features = ["metrics-otel"] }
 
 # Arrow ecosystem (must match iceberg's version)
 arrow = { version = "58.4", default-features = false, features = ["prettyprint"] }

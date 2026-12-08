@@ -15,7 +15,7 @@ repository = { workspace = true }
 workspace = true
 
 [features]
-testing = ["test-harness", "testcontainers", "aws-config", "aws-sdk-s3"]
+testing = ["test-harness", "testcontainers", "aws-config", "aws-sdk-s3", "opentelemetry_sdk/testing"]
 # Harness helpers for draining a spawned server task. tokio-only, so a test or
 # benchmark that needs them does not also build the testcontainers/S3 stack.
 test-harness = []
@@ -24,7 +24,8 @@ test-harness = []
 # `icegate-query`/`icegate-ingest` (which already depend on tonic) opt in; keeps
 # `icegate-maintain`/jobmanager off tonic.
 grpc = ["dep:tonic", "dep:tokio-stream"]
-# `JobsStorageConfig::to_s3_config`, the conversion to jobmanager's S3 config. Opt-in so
+# `JobsStorageConfig::to_s3_config`, the conversion to jobmanager's S3 config, and, together
+# with `testing`, `testing::execution_trace`, the check of a pool's execution traces. Opt-in so
 # a crate that only reads the config (or none of it) never compiles jobmanager;
 # `icegate-ingest` and `icegate-maintain`, which run job pools, enable it.
 jobs = ["dep:jobmanager"]

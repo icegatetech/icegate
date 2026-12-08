@@ -41,13 +41,13 @@ pub struct SegmentToRead {
 }
 
 /// Input for the shift task.
+///
+/// A payload queued with the `trace_context` key an earlier plan task wrote still decodes: the key
+/// is ignored.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ShiftInput {
     /// segments to read and shift.
     pub segments: Vec<SegmentToRead>,
-    /// W3C trace context from parent plan span
-    #[serde(default)]
-    pub trace_context: Option<String>,
 }
 
 /// Output of the shift task.
@@ -157,11 +157,8 @@ mod tests {
         };
         assert_eq!(keys_of(&segment), ["row_groups", "segment_offset"]);
 
-        let shift_input = ShiftInput {
-            segments: vec![],
-            trace_context: None,
-        };
-        assert_eq!(keys_of(&shift_input), ["segments", "trace_context"]);
+        let shift_input = ShiftInput { segments: vec![] };
+        assert_eq!(keys_of(&shift_input), ["segments"]);
 
         let shift_output = ShiftOutput {
             parquet_files: vec![],
@@ -191,6 +188,19 @@ mod tests {
             trace_context: None,
         };
         assert_eq!(keys_of(&manifest_input), ["table", "trace_context"]);
+    }
+
+    /// A shift input queued while the plan still wrote a `trace_context` must still decode, and a
+    /// new one carries no such key.
+    #[test]
+    fn shift_input_without_trace_context_keeps_its_fields() {
+        let queued: ShiftInput = serde_json::from_str(
+            r#"{"segments":[],"trace_context":"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}"#,
+        )
+        .expect("a shift input queued with a trace context");
+
+        assert!(queued.segments.is_empty());
+        assert_eq!(keys_of(&ShiftInput { segments: vec![] }), ["segments"]);
     }
 
     /// A payload queued before `trace_context` existed must still decode.

@@ -1,9 +1,15 @@
 use std::{collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
-use icegate_common::next_offset_to_shift;
+use icegate_common::{
+    job_baggage::{
+        OffsetRange, TABLE_KEY, WAL_OFFSETS_KEY, WAL_SEGMENTS_KEY, WAL_TOPIC_KEY, format_segment_count,
+        insert_baggage_entry,
+    },
+    next_offset_to_shift,
+};
 use icegate_queue::{QueueReader, SegmentsPlan, Topic};
-use jobmanager::{Error, TaskCode, TaskContext, TaskDefinition, TaskRef};
+use jobmanager::{Baggage, Error, TaskCode, TaskContext, TaskDefinition, TaskRef};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
@@ -12,7 +18,7 @@ pub(super) use super::planner::PLAN_FIELD_BOUNDARY_RANGE;
 #[cfg(test)]
 pub(super) use super::planner_partitioning::{PLAN_FIELD_TENANT_ID, PLAN_FIELD_TIMESTAMP_RANGE};
 use super::{
-    SHIFT_TASK_CODE, SegmentToRead, ShiftConfig, ShiftInput,
+    SHIFT_TASK_CODE, SegmentToRead, ShiftConfig, ShiftInput, ShiftJobSpec,
     executor::TaskStatus,
     iceberg_storage::Storage,
     planner::{PlanRowGroup, PlannedChunk, PlannerConfig, plan_row_groups},
@@ -105,6 +111,8 @@ pub struct PlanTaskRunnerImpl<Q, S> {
     shift_config: Arc<ShiftConfig>,
     timeouts: TimeoutEstimator,
     topic: Topic,
+    /// Table the job commits to, which the commit task's baggage names.
+    table: &'static str,
     partition_spec: &'static PlannerPartitionSpec,
     extract_fields: Box<[icegate_queue::ExtractField]>,
 }
@@ -114,21 +122,23 @@ where
     Q: QueueReader + 'static,
     S: Storage + 'static,
 {
-    /// Create a new plan task runner.
+    /// Create the plan task runner of the job `job_spec`: it plans the job's topic with the job's
+    /// planner partition spec, and names the job's table in the commit task it defines.
     pub fn new(
         queue_reader: Arc<Q>,
         storage: Arc<S>,
         shift_config: Arc<ShiftConfig>,
         timeouts: TimeoutEstimator,
-        topic: impl Into<String>,
-        partition_spec: &'static PlannerPartitionSpec,
+        job_spec: &ShiftJobSpec,
     ) -> Self {
+        let partition_spec = job_spec.planner_partition_spec;
         Self {
             queue_reader,
             storage,
             shift_config,
             timeouts,
-            topic: topic.into(),
+            topic: job_spec.topic.to_string(),
+            table: job_spec.table,
             extract_fields: partition_spec.extract_fields().into_boxed_slice(),
             partition_spec,
         }
@@ -255,29 +265,74 @@ where
         self.define_shift_task(segments, segments_count, total_rg)
     }
 
+    /// Describe the shift task reading `segments`. Its baggage names the topic, the range covering
+    /// the segments and how many there are: they can lie far apart, and the exact list stays in
+    /// the payload.
     fn define_shift_task(
         &self,
         segments: Vec<SegmentToRead>,
         segments_count: usize,
         record_batches_total: usize,
     ) -> Result<TaskDefinition, Error> {
-        let trace_context = icegate_common::extract_current_trace_context();
+        let mut baggage = Baggage::new();
+        insert_baggage_entry(&mut baggage, WAL_TOPIC_KEY, &self.topic);
+        // A planned chunk holds at least one row group, so its segments always cover a range.
+        if let Some(offsets) = OffsetRange::from_offsets(segments.iter().map(|segment| segment.segment_offset)) {
+            insert_baggage_entry(&mut baggage, WAL_OFFSETS_KEY, &offsets.format_baggage_value());
+        }
+        insert_baggage_entry(&mut baggage, WAL_SEGMENTS_KEY, &format_segment_count(segments_count));
 
-        let shift_input = ShiftInput {
-            segments,
-            trace_context,
-        };
+        let shift_input = ShiftInput { segments };
 
         let shift_timeout = self
             .timeouts
             .shift_timeout(segments_count, record_batches_total)
             .map_err(|e| Error::Other(e.to_string()))?;
         // TODO(med): check task max attempts constant (default 5)
-        Ok(
-            TaskDefinition::new(TaskCode::new(SHIFT_TASK_CODE), shift_timeout).with_input(
+        Ok(TaskDefinition::new(TaskCode::new(SHIFT_TASK_CODE), shift_timeout)
+            .with_input(
                 serde_json::to_vec(&shift_input)
                     .map_err(|e| Error::Other(format!("failed to serialize shift input: {e}")))?,
-            ),
+            )
+            .with_baggage(baggage))
+    }
+
+    /// Describe the commit task of the run `start_offset..=last_offset`, sized for
+    /// `shift_tasks_scheduled` shift tasks; the caller attaches them as its dependencies.
+    ///
+    /// Its baggage names the topic, the run and the table the job commits to. A run ending before
+    /// it starts leaves the run out with a warning rather than failing the plan.
+    fn define_commit_task(
+        &self,
+        start_offset: u64,
+        last_offset: u64,
+        shift_tasks_scheduled: usize,
+    ) -> Result<TaskDefinition, Error> {
+        let commit_input = super::CommitInput {
+            last_offset,
+            trace_context: icegate_common::extract_current_trace_context(),
+        };
+        let commit_timeout = self
+            .timeouts
+            .commit_timeout(shift_tasks_scheduled)
+            .map_err(|e| Error::Other(e.to_string()))?;
+
+        let mut baggage = Baggage::new();
+        insert_baggage_entry(&mut baggage, WAL_TOPIC_KEY, &self.topic);
+        match OffsetRange::new(start_offset, last_offset) {
+            Ok(run) => insert_baggage_entry(&mut baggage, WAL_OFFSETS_KEY, &run.format_baggage_value()),
+            Err(error) => tracing::warn!(%error, "the commit task goes without its WAL run"),
+        }
+        insert_baggage_entry(&mut baggage, TABLE_KEY, self.table);
+
+        // TODO(med): check task max attempts constant (default 5)
+        Ok(
+            TaskDefinition::new(TaskCode::new(super::SHIFT_COMMIT_TASK_CODE), commit_timeout)
+                .with_input(
+                    serde_json::to_vec(&commit_input)
+                        .map_err(|e| Error::Other(format!("failed to serialize commit input: {e}")))?,
+                )
+                .with_baggage(baggage),
         )
     }
 }
@@ -288,7 +343,7 @@ where
     Q: QueueReader + 'static,
     S: Storage + 'static,
 {
-    #[tracing::instrument(name="plan_run", skip(self, ctx), fields(task_id = %ctx.id()))]
+    #[tracing::instrument(name="plan_run", skip(self, ctx), fields(task_id = %ctx.task().id()))]
     async fn run(&self, ctx: &TaskContext) -> Result<PlanTaskResult, Error> {
         // NOTICE: There is no guarantee of order inside the segments (WAL files), we just accept data from clients. Most likely, clients sort data by time (but this is not accurate).
         let cancel_token = ctx.cancel_token();
@@ -347,20 +402,7 @@ where
 
         let shift_tasks_scheduled = shift_definitions.len();
         let last_offset_value = last_offset.unwrap_or(0);
-        let commit_input = super::CommitInput {
-            last_offset: last_offset_value,
-            trace_context: icegate_common::extract_current_trace_context(),
-        };
-        let commit_timeout = self
-            .timeouts
-            .commit_timeout(shift_tasks_scheduled)
-            .map_err(|e| Error::Other(e.to_string()))?;
-        // TODO(med): check task max attempts constant (default 5)
-        let commit_definition = TaskDefinition::new(TaskCode::new(super::SHIFT_COMMIT_TASK_CODE), commit_timeout)
-            .with_input(
-                serde_json::to_vec(&commit_input)
-                    .map_err(|e| Error::Other(format!("failed to serialize commit input: {e}")))?,
-            );
+        let commit_definition = self.define_commit_task(start_offset, last_offset_value, shift_tasks_scheduled)?;
 
         // TODO(high): Add a transactional runtime-task batch API to jobmanager and use it here.
         // It must validate and persist the shift tasks plus the commit task atomically, so an
@@ -397,6 +439,7 @@ mod tests {
     use arrow::datatypes::SchemaRef;
     use async_trait::async_trait;
     use iceberg::spec::DataFile;
+    use icegate_common::job_baggage::{TABLE_KEY, TaskIdentity, WAL_OFFSETS_KEY, WAL_SEGMENTS_KEY, WAL_TOPIC_KEY};
     use icegate_queue::ExtractedValue;
     use jobmanager::TaskDefinition;
     use tokio_util::sync::CancellationToken;
@@ -408,8 +451,9 @@ mod tests {
     use crate::{
         error::Result as IngestResult,
         shift::{
-            ShiftConfig,
-            iceberg_storage::{BoxRecordBatchStream, Storage, WrittenDataFiles},
+            ShiftConfig, ShiftJobSpec,
+            iceberg_storage::{BoxRecordBatchStream, CommittedSnapshot, Storage, WrittenDataFiles},
+            test_utils::build_logs_job_spec,
             timeout::TimeoutEstimator,
         },
         wal::serialize_row_group_boundary_range,
@@ -525,8 +569,9 @@ mod tests {
             _data_files: Vec<DataFile>,
             _record_type: &str,
             _last_offset: u64,
+            _writer: &TaskIdentity,
             _cancel_token: &CancellationToken,
-        ) -> IngestResult<usize> {
+        ) -> IngestResult<CommittedSnapshot> {
             panic!("commit is not expected in plan runner tests");
         }
     }
@@ -636,8 +681,9 @@ mod tests {
             _data_files: Vec<DataFile>,
             _record_type: &str,
             _last_offset: u64,
+            _writer: &TaskIdentity,
             _cancel_token: &CancellationToken,
-        ) -> IngestResult<usize> {
+        ) -> IngestResult<CommittedSnapshot> {
             panic!("commit is not expected in plan runner tests");
         }
     }
@@ -697,8 +743,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(ShiftConfig::default()),
             test_timeouts(),
-            "logs",
-            &crate::shift::CURRENT_PLANNER_PARTITION_SPEC,
+            &build_logs_job_spec(),
         )
     }
 
@@ -709,6 +754,22 @@ mod tests {
             segments_count: 1,
             row_groups_total: 1,
             input_bytes_total: 1,
+        }
+    }
+
+    /// One tenant's row groups in segments 7, 9 and 120: the segments a shift task reads need not
+    /// be adjacent.
+    fn build_scattered_segments_plan() -> icegate_queue::SegmentsPlan {
+        let payload = point_boundary_payload("svc-1", 10);
+        icegate_queue::SegmentsPlan {
+            entries: [7, 9, 120]
+                .into_iter()
+                .map(|wal_offset| plan_entry(Some("tenant-a"), wal_offset, 0, 1, Some(payload.clone())))
+                .collect(),
+            last_segment_offset: Some(120),
+            segments_count: 3,
+            row_groups_total: 3,
+            input_bytes_total: 3,
         }
     }
 
@@ -733,6 +794,83 @@ mod tests {
             max_key: key(),
         })
         .expect("serialize metadata")
+    }
+
+    /// A shift task names what it reads: the topic, the range covering its segments however far
+    /// apart they are, and how many segments that range holds for it.
+    #[test]
+    fn shift_task_definition_names_its_topic_range_and_segment_count() {
+        let runner = test_runner(FakeQueueReader, FakeStorage);
+
+        let (shift_tasks, _) = planned_shift_tasks(
+            runner
+                .plan_shift_tasks(build_scattered_segments_plan(), &CancellationToken::new())
+                .expect("a plan over three segments must schedule"),
+        );
+
+        assert_eq!(shift_tasks.len(), 1, "one tenant on one day plans one shift task");
+        let baggage = shift_tasks[0].baggage();
+        assert_eq!(baggage.get(WAL_TOPIC_KEY), Some("logs"));
+        assert_eq!(baggage.get(WAL_OFFSETS_KEY), Some("7-120"));
+        assert_eq!(baggage.get(WAL_SEGMENTS_KEY), Some("3"));
+    }
+
+    /// The commit task names the run it commits - from the offset planning started at to the last
+    /// segment of the plan, both included - and the table its job commits to.
+    #[test]
+    fn commit_task_definition_names_its_run_and_table() {
+        let runner = test_runner(FakeQueueReader, FakeStorage);
+        let last_offset = build_scattered_segments_plan()
+            .last_segment_offset
+            .expect("the plan has a last segment");
+
+        let definition = runner
+            .define_commit_task(7, last_offset, 1)
+            .expect("a commit task over a planned run");
+
+        let baggage = definition.baggage();
+        assert_eq!(baggage.get(WAL_TOPIC_KEY), Some("logs"));
+        assert_eq!(baggage.get(WAL_OFFSETS_KEY), Some("7-120"));
+        assert_eq!(baggage.get(TABLE_KEY), Some("logs"));
+    }
+
+    /// A run ending before it starts breaks the queue plan's own contract. The commit task goes on
+    /// without a range rather than naming a wrong one, since baggage never fails the plan.
+    #[test]
+    fn commit_task_definition_leaves_out_a_reversed_run() {
+        let runner = test_runner(FakeQueueReader, FakeStorage);
+
+        let definition = runner
+            .define_commit_task(9, 7, 1)
+            .expect("a reversed run must not fail the plan");
+
+        let baggage = definition.baggage();
+        assert_eq!(baggage.get(WAL_OFFSETS_KEY), None);
+        assert_eq!(baggage.get(TABLE_KEY), Some("logs"));
+    }
+
+    /// The commit task names the table its job commits to, which the topic's name does not
+    /// decide: here no WAL signal shifts the topic at all.
+    #[test]
+    fn commit_task_definition_names_the_table_of_its_job() {
+        let job_spec = ShiftJobSpec {
+            topic: "unsignalled",
+            table: "unsignalled_archive",
+            ..build_logs_job_spec()
+        };
+        let runner = PlanTaskRunnerImpl::new(
+            Arc::new(FakeQueueReader),
+            Arc::new(FakeStorage),
+            Arc::new(ShiftConfig::default()),
+            test_timeouts(),
+            &job_spec,
+        );
+
+        let definition = runner.define_commit_task(7, 120, 1).expect("a commit task over a planned run");
+
+        let baggage = definition.baggage();
+        assert_eq!(baggage.get(TABLE_KEY), Some("unsignalled_archive"));
+        assert_eq!(baggage.get(WAL_TOPIC_KEY), Some("unsignalled"));
     }
 
     /// A shutdown is not a planning failure: reporting it as one would have the plan task counted
@@ -1057,8 +1195,7 @@ mod tests {
             runner.storage,
             Arc::new(shift_config),
             test_timeouts(),
-            "logs",
-            &crate::shift::CURRENT_PLANNER_PARTITION_SPEC,
+            &build_logs_job_spec(),
         );
 
         let mut entries = Vec::new();

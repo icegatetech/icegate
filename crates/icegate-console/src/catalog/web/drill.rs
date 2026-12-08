@@ -14,6 +14,7 @@ use iceberg::spec::{
 use iceberg::table::Table;
 use iceberg::{ErrorKind, TableIdent};
 use icegate_common::WAL_OFFSET_PROPERTY;
+use icegate_common::job_baggage::TaskIdentity;
 use maud::{Markup, html};
 
 use super::{
@@ -25,9 +26,10 @@ use super::{
 use crate::catalog::read::{DataFileDetail, MetadataVersion, load_manifests};
 use crate::catalog::summary::{SummaryMetric, classify_summary_property};
 use crate::error::ConsoleError;
+use crate::jobs::web::{build_run_resolver_url, format_run_number, render_id};
 use crate::parquet_footer::render_footer;
 use crate::queue::WalReader;
-use crate::queue::read::WAL_LINK_CHECK_TIMEOUT;
+use crate::queue::read::LINK_CHECK_TIMEOUT;
 use crate::queue::web::{build_segment_url, build_topic_url};
 use crate::server::AppState;
 use crate::shift::{ShiftCommit, ShiftHistory};
@@ -75,7 +77,7 @@ pub async fn show_snapshot(
             snapshot_url: &snapshot_url,
         };
         Ok::<_, ConsoleError>(html! {
-            (render_snapshot_summary(&snapshot, table.metadata(), &table_url, wal.as_ref()))
+            (render_snapshot_summary(&snapshot, table.metadata(), &table_url, wal.as_ref(), state.jobs.is_some()))
             h2 class=(SECTION_HEADING_CLASS) { "Manifests" }
             (render_manifest_list(manifest_list.entries(), &table, &table_url, &snapshot_url))
             (render_extracted_data_files(&data_file_page, &data_files))
@@ -264,7 +266,7 @@ struct SnapshotWal {
 ///
 /// The segments a snapshot names were shifted, so WAL cleanup may have removed them; one `HEAD`
 /// for each end of the run, concurrently, says which the page can link. Both are bounded by
-/// [`WAL_LINK_CHECK_TIMEOUT`], so a stalled store cannot hold the page. A failed check, or one
+/// [`LINK_CHECK_TIMEOUT`], so a stalled store cannot hold the page. A failed check, or one
 /// that runs out, counts as not held, which only leaves the offset unlinked.
 async fn read_snapshot_wal(
     wal: &WalReader,
@@ -288,9 +290,8 @@ async fn read_snapshot_wal(
         }
     };
     let checks = futures::future::join(is_held(recorded_offset), is_held(run.and_then(|run| run.first_offset)));
-    let (is_recorded_segment_held, is_first_segment_held) = tokio::time::timeout(WAL_LINK_CHECK_TIMEOUT, checks)
-        .await
-        .unwrap_or((false, false));
+    let (is_recorded_segment_held, is_first_segment_held) =
+        tokio::time::timeout(LINK_CHECK_TIMEOUT, checks).await.unwrap_or((false, false));
     Some(SnapshotWal {
         topic,
         run,
@@ -335,13 +336,17 @@ fn build_manifest_url(snapshot_url: &str, manifest_index: usize) -> String {
 /// The parent and the children link both ways along the table's history, and the schema to its
 /// definition, each while the table's `metadata` still holds it. For a table a WAL topic feeds
 /// (`wal`), a shift commit shows the run of segments it moved, and the recorded queue offset
-/// links to its segment while the WAL holds it and names its topic. A standard count or size is
-/// written as every screen writes one, and any other property is shown as recorded.
+/// links to its segment while the WAL holds it and names its topic. A snapshot that names the job
+/// task that wrote it links that task's row on its run's page, through a resolver so this page
+/// reads no job store; with no jobs section (`has_jobs_section` false) there is no run page to
+/// reach, so the task is named as text. A standard count or size is written as every screen writes
+/// one, and any other property is shown as recorded.
 fn render_snapshot_summary(
     snapshot: &SnapshotRef,
     metadata: &TableMetadata,
     table_url: &str,
     wal: Option<&SnapshotWal>,
+    has_jobs_section: bool,
 ) -> Markup {
     let mut properties: Vec<_> = snapshot.summary().additional_properties.iter().collect();
     properties.sort();
@@ -376,6 +381,20 @@ fn render_snapshot_summary(
             dd { (format_millis(snapshot.timestamp_ms())) }
             dt { "Operation" }
             dd { (snapshot.summary().operation.as_str()) }
+            // A partial or malformed identity names no task; the raw properties below still show it.
+            @if let Ok(Some(writer)) = TaskIdentity::read_summary_properties(&snapshot.summary().additional_properties) {
+                dt { "Written by" }
+                dd class="break-all" {
+                    @if has_jobs_section {
+                        a href=(build_run_resolver_url(writer.job_code(), writer.iter_num(), writer.task_id())) {
+                            (writer.job_code()) " run " (format_run_number(writer.iter_num()))
+                        }
+                    } @else {
+                        (writer.job_code()) " run " (format_run_number(writer.iter_num()))
+                    }
+                    ", task " (render_id(writer.task_id(), "task id"))
+                }
+            }
             @if let Some((wal, run)) = wal.and_then(|wal| wal.run.as_ref().map(|run| (wal, run))) {
                 dt { "WAL segments" }
                 dd { (render_shifted_run(wal, run)) }

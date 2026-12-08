@@ -17,7 +17,7 @@ use icegate_common::{
     icegate_table_ident,
 };
 use icegate_console::catalog::CatalogReader;
-use icegate_console::queue::read::WAL_LINK_CHECK_TIMEOUT;
+use icegate_console::queue::read::LINK_CHECK_TIMEOUT;
 use icegate_console::server::{REQUEST_TIMEOUT, build_router};
 use icegate_console::web::format::format_count;
 use icegate_console::web::pagination::PAGE_SIZE;
@@ -590,7 +590,7 @@ async fn navigation_that_times_out_renders_the_timeout_panel_in_its_section() {
 
 #[tokio::test(start_paused = true)]
 async fn snapshot_page_does_not_wait_on_a_stalled_wal_check() {
-    assert!(LINK_CHECK_REQUEST_TIMEOUT > WAL_LINK_CHECK_TIMEOUT);
+    assert!(LINK_CHECK_REQUEST_TIMEOUT > LINK_CHECK_TIMEOUT);
     let world = World::start_stalled(support::StalledCalls::Heads, LINK_CHECK_REQUEST_TIMEOUT).await;
     let committed = support::commit_two_tenant_logs(&world.catalog.catalog).await.expect("commit");
     for offset in [0, support::TWO_TENANT_OFFSET] {
@@ -617,7 +617,7 @@ async fn snapshot_page_does_not_wait_on_a_stalled_wal_check() {
 
 #[tokio::test(start_paused = true)]
 async fn snapshots_tab_does_not_wait_on_a_stalled_wal_listing() {
-    assert!(LINK_CHECK_REQUEST_TIMEOUT > WAL_LINK_CHECK_TIMEOUT);
+    assert!(LINK_CHECK_REQUEST_TIMEOUT > LINK_CHECK_TIMEOUT);
     let world = World::start_stalled(support::StalledCalls::Listings, LINK_CHECK_REQUEST_TIMEOUT).await;
     support::put_segment(world.store.as_ref(), LOGS_TOPIC, 2)
         .await
@@ -938,6 +938,105 @@ async fn snapshot_without_a_queue_offset_shows_a_dash() {
 
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains(r#"<td data-column="queue-offset">—</td>"#), "{body}");
+}
+
+/// Commits one logs file whose snapshot carries `properties`; returns the snapshot's page URL.
+async fn commit_logs_with_properties(world: &World, properties: &[(&str, &str)]) -> String {
+    let properties = properties
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+        .collect();
+    let committed = support::append_logs_rows(&world.catalog.catalog, &[("tenant-a", 1)], properties)
+        .await
+        .expect("commit");
+    format!("{}/snapshots/{}", logs_url(), committed.snapshot_id)
+}
+
+#[tokio::test]
+async fn snapshot_page_names_the_writer_as_text_without_a_jobs_section() {
+    let world = World::start().await;
+    let task = "0192f3a4-7b1c-7d2e-9a10-5c3b8e4f6a21";
+    let snapshot_url = commit_logs_with_properties(
+        &world,
+        &[
+            ("icegate.job.code", "shift_logs"),
+            ("icegate.job.iteration", "12"),
+            ("icegate.job.task", task),
+        ],
+    )
+    .await;
+
+    let (status, body) = world.get(&snapshot_url, false).await;
+
+    assert_eq!(status, StatusCode::OK);
+    let Some((written_by, _)) = body
+        .split_once("<dt>Written by</dt>")
+        .and_then(|(_, rest)| rest.split_once("</dd>"))
+    else {
+        panic!("the page names the task that wrote the snapshot: {body}");
+    };
+    // The task id is shortened like every id on the jobs screens, whole in its tooltip and its
+    // copy button.
+    assert!(
+        written_by.starts_with(&format!(
+            r#"<dd class="break-all">shift_logs run #12, task <span class="font-mono"><span class="wrap-anywhere" title="{task}">0192f3…4f6a21</span>"#
+        )),
+        "{written_by}"
+    );
+    assert!(
+        written_by.contains(&format!(r#"data-copy="{task}" aria-label="Copy task id""#)),
+        "{written_by}"
+    );
+    assert!(!body.contains("/jobs/run"), "{body}");
+}
+
+#[tokio::test]
+async fn snapshot_without_a_task_identity_shows_no_writer() {
+    let world = World::start().await;
+    let snapshot_url = commit_logs_with_properties(&world, &[("icegate.queue.offset", "3")]).await;
+
+    let (status, body) = world.get(&snapshot_url, false).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("Written by"), "{body}");
+}
+
+#[tokio::test]
+async fn snapshot_with_a_malformed_task_identity_shows_no_writer() {
+    let world = World::start().await;
+    // A run that is not a number, and a task id the run resolver would refuse; each with the
+    // property row that shows the malformed value as recorded.
+    let cases = [
+        (
+            "abc",
+            "0192f3a4-7b1c-7d2e-9a10-5c3b8e4f6a21",
+            r#"<dt class="font-mono">icegate.job.iteration</dt><dd class="font-mono break-all">abc</dd>"#,
+        ),
+        (
+            "12",
+            "commit",
+            r#"<dt class="font-mono">icegate.job.task</dt><dd class="font-mono break-all">commit</dd>"#,
+        ),
+    ];
+
+    for (iteration, task, malformed_row) in cases {
+        let snapshot_url = commit_logs_with_properties(
+            &world,
+            &[
+                ("icegate.job.code", "shift_logs"),
+                ("icegate.job.iteration", iteration),
+                ("icegate.job.task", task),
+            ],
+        )
+        .await;
+
+        let (status, body) = world.get(&snapshot_url, false).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("Written by"), "{body}");
+        // The raw properties stay listed.
+        assert!(body.contains(malformed_row), "{body}");
+    }
 }
 
 #[tokio::test]

@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use icegate_common::job_payload::{CommitInput, ShiftOutput};
+use icegate_common::{
+    job_baggage::{SNAPSHOT_ID_KEY, TaskIdentity, format_snapshot_id, record_execution_baggage},
+    job_payload::{CommitInput, ShiftOutput},
+};
 use icegate_queue::Topic;
 use jobmanager::{Error, TaskContext};
 
@@ -94,7 +97,7 @@ impl<S> CommitTaskRunner for CommitTaskRunnerImpl<S>
 where
     S: Storage + 'static,
 {
-    #[tracing::instrument(name="commit_run", skip(self, ctx), fields(task_id = %ctx.id()))]
+    #[tracing::instrument(name="commit_run", skip(self, ctx), fields(task_id = %ctx.task().id()))]
     async fn run(&self, ctx: &TaskContext) -> Result<CommitResult, CommitTaskFailure> {
         let cancel_token = ctx.cancel_token();
         if cancel_token.is_cancelled() {
@@ -104,7 +107,7 @@ where
             });
         }
 
-        let input: CommitInput = super::executor::parse_task_input(ctx.input())
+        let input: CommitInput = super::executor::parse_task_input(ctx.task().get_input())
             .map_err(|err| CommitTaskFailure::new(CommitFailureReason::Serialization, err))?;
 
         // TODO(low): Move to CommitTaskRunnerWithMetrics aka instrumentation.
@@ -187,10 +190,17 @@ where
                 CommitTaskFailure::new(CommitFailureReason::GetDataFiles, Error::Other(err.to_string()))
             })?;
 
-        self.storage
-            .commit(data_files, &self.topic, input.last_offset, cancel_token)
+        let writer = TaskIdentity::from_task_context(ctx);
+        let committed_snapshot = self
+            .storage
+            .commit(data_files, &self.topic, input.last_offset, &writer, cancel_token)
             .await
             .map_err(|err| CommitTaskFailure::new(CommitFailureReason::Commit, Error::Other(err.to_string())))?;
+        record_execution_baggage(
+            ctx,
+            SNAPSHOT_ID_KEY,
+            &format_snapshot_id(committed_snapshot.snapshot_id),
+        );
 
         Ok(CommitResult {
             status: TaskStatus::Ok,

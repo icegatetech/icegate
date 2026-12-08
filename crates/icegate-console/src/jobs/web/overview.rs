@@ -172,7 +172,7 @@ fn render_job_row(service: &str, job: &JobSummary, trace_link_template: Option<&
                     td class="align-top" {
                         (render_cell_label(CULPRIT_LABEL))
                         @if let Some(task) = culprit {
-                            (render_culprit(&run_url, task, now))
+                            (render_culprit(&run_url, run, task, now))
                         } @else {
                             (ABSENT_VALUE)
                         }

@@ -15,7 +15,7 @@ use self::tabs::{TabContext, WalListing, render_tab, render_tabs};
 use super::ident::{decode_namespace, encode_location, encode_namespace, encode_table_name, format_namespace};
 use super::read::{NamespaceDetail, TableListing, TableRow, UnreadableTable};
 use crate::error::ConsoleError;
-use crate::queue::read::WAL_LINK_CHECK_TIMEOUT;
+use crate::queue::read::LINK_CHECK_TIMEOUT;
 use crate::queue::web::{build_segment_url, build_topic_url};
 use crate::server::AppState;
 use crate::shift::find_last_shift_commit;
@@ -186,18 +186,26 @@ pub(crate) fn render_snapshot_link(table_url: &str, snapshot_id: i64) -> Markup 
     }
 }
 
+/// Renders snapshot `snapshot_id` shortened as [`render_snapshot_link`] shortens it, unlinked:
+/// for a reference to a snapshot no page was found for.
+pub(crate) fn render_unlinked_snapshot_id(snapshot_id: i64) -> Markup {
+    html! {
+        span class="font-mono" {
+            (render_shortened(&snapshot_id.to_string(), SNAPSHOT_ID_MAX_CHARS, None, "snapshot id"))
+        }
+    }
+}
+
 /// Renders a reference to snapshot `snapshot_id` of the table at `table_url`: a link, as
 /// [`render_snapshot_link`] draws it, when the table's `metadata` still holds the snapshot,
 /// otherwise the id shortened the same way and that the table no longer holds it, so a link
 /// never leads to a snapshot that is gone.
-fn render_snapshot_reference(metadata: &TableMetadata, table_url: &str, snapshot_id: i64) -> Markup {
+pub(crate) fn render_snapshot_reference(metadata: &TableMetadata, table_url: &str, snapshot_id: i64) -> Markup {
     html! {
         @if metadata.snapshot_by_id(snapshot_id).is_some() {
             (render_snapshot_link(table_url, snapshot_id))
         } @else {
-            span class="font-mono" {
-                (render_shortened(&snapshot_id.to_string(), SNAPSHOT_ID_MAX_CHARS, None, "snapshot id"))
-            }
+            (render_unlinked_snapshot_id(snapshot_id))
             (render_missing_mark())
         }
     }
@@ -604,18 +612,16 @@ pub async fn show_table(
     let result = async {
         // Only the Snapshots tab links recorded offsets, so only it lists the feeding topic: one
         // listing, the cost of opening the topic page, run beside the table load. The listing is
-        // a link check bounded by `WAL_LINK_CHECK_TIMEOUT`: one that fails or runs out leaves the
+        // a link check bounded by `LINK_CHECK_TIMEOUT`: one that fails or runs out leaves the
         // offsets unlinked, and nothing else on the tab depends on the WAL.
         let topic = find_feeding_topic(&ident).filter(|_| tab == Tab::Snapshots);
         let listing = async {
             let segments = match topic {
-                Some(topic) => {
-                    tokio::time::timeout(WAL_LINK_CHECK_TIMEOUT, state.wal.list_topic(topic, &state.shutdown))
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .unwrap_or_default()
-                }
+                Some(topic) => tokio::time::timeout(LINK_CHECK_TIMEOUT, state.wal.list_topic(topic, &state.shutdown))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default(),
                 None => Vec::new(),
             };
             Ok::<_, ConsoleError>(segments)

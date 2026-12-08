@@ -19,6 +19,8 @@ use std::sync::Arc;
 use arrow::array::{StringArray, TimestampMicrosecondArray};
 use arrow::record_batch::RecordBatch;
 use chrono::Utc;
+use common::execution_trace::install_execution_tracing;
+use common::job_state::wait_for_settled_task;
 use common::{
     BUCKET_NAME, DAY_MICROS, StorageConn, build_operator_registry, build_s3_catalog, list_all_object_keys, logs_batch,
     logs_batch_for_tenant, setup_object_store, write_one_file,
@@ -33,10 +35,11 @@ use icegate_catalog_s3::S3Catalog;
 use icegate_common::manifest_scan::list_data_files_with_stats;
 use icegate_common::merge::sort_key::SortColumnsDescriptor;
 use icegate_common::schema::{logs_partition_spec, logs_schema, logs_sort_order};
-use icegate_common::testing::create_s3_object_store;
+use icegate_common::testing::{create_s3_object_store, verify_task_execution_traces};
 use icegate_maintain::gc::config::GcOrphansConfig;
 use icegate_maintain::gc::metrics::GcMetrics;
 use icegate_maintain::gc::sweep::run_sweep;
+use jobmanager::{JobCode, JobStateReader, TaskRun};
 use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use tokio_util::sync::CancellationToken;
@@ -490,26 +493,14 @@ async fn gc_fails_closed_and_deletes_nothing_when_a_manifest_is_unreadable() {
     assert_eq!(before.len(), after.len(), "fail-closed: no objects may be deleted");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gc_runner_reclaims_in_the_background() {
+/// GC config of a runner over `logs` alone: orphans of any age, one worker, a tight discovery
+/// loop, and job state in the test bucket.
+fn build_gc_runner_config(conn: &StorageConn) -> icegate_maintain::gc::config::GcConfig {
     use icegate_common::jobs_storage::{JobStateCodec, JobsStorageConfig};
-    use icegate_maintain::gc::GcRunner;
     use icegate_maintain::gc::config::GcConfig;
     use icegate_maintain::jobs::JobsManagerConfig;
 
-    let (_store, conn) = setup_object_store().await;
-    let catalog = Arc::new(build_s3_catalog(&conn));
-    let ident = create_logs_table(&catalog).await;
-
-    let live = write_one_file(
-        &catalog.load_table(&ident).await.unwrap(),
-        logs_batch(&[("svc", DAY_MICROS)], 0),
-    )
-    .await;
-    fast_append_one(&catalog, &ident, live.clone()).await;
-    write_leaked_data_file(&catalog, &ident, 1).await; // the orphan the background sweep should reclaim
-
-    let gc = GcConfig {
+    GcConfig {
         enabled: true,
         spans_enabled: false,
         events_enabled: false,
@@ -536,7 +527,26 @@ async fn gc_runner_reclaims_in_the_background() {
             },
         },
         ..GcConfig::default()
-    };
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_runner_reclaims_in_the_background() {
+    use icegate_maintain::gc::GcRunner;
+
+    let (_store, conn) = setup_object_store().await;
+    let catalog = Arc::new(build_s3_catalog(&conn));
+    let ident = create_logs_table(&catalog).await;
+
+    let live = write_one_file(
+        &catalog.load_table(&ident).await.unwrap(),
+        logs_batch(&[("svc", DAY_MICROS)], 0),
+    )
+    .await;
+    fast_append_one(&catalog, &ident, live.clone()).await;
+    write_leaked_data_file(&catalog, &ident, 1).await; // the orphan the background sweep should reclaim
+
+    let gc = build_gc_runner_config(&conn);
 
     let dyn_catalog: Arc<dyn Catalog> = catalog.clone();
     let spec = icegate_maintain::gc::GcRunnerSpec {
@@ -572,4 +582,36 @@ async fn gc_runner_reclaims_in_the_background() {
     assert!(!rows.is_empty(), "committed rows must remain after background gc");
 
     handle.shutdown().await.expect("shutdown runner");
+}
+
+/// Every GC task records the trace id of its execution, which only the start hook the
+/// `GcRunner` registers writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_gc_task_records_its_execution_trace() {
+    use icegate_maintain::gc::GcRunner;
+
+    let span_exporter = install_execution_tracing();
+    let (_store, conn) = setup_object_store().await;
+    let catalog = Arc::new(build_s3_catalog(&conn));
+    create_logs_table(&catalog).await;
+    let config = build_gc_runner_config(&conn);
+    let reader = JobStateReader::s3(config.jobsmanager.storage.to_s3_config().expect("job state storage"))
+        .await
+        .expect("job state reader");
+    let dyn_catalog: Arc<dyn Catalog> = catalog.clone();
+    let spec = icegate_maintain::gc::GcRunnerSpec {
+        operator_registry: build_operator_registry(&conn).await,
+        config,
+    };
+    let runner = GcRunner::new_with_max_iterations(dyn_catalog, spec, Some(1))
+        .await
+        .expect("build runner");
+    let handle = runner.start().expect("start runner");
+
+    let job_run = wait_for_settled_task(&reader, &JobCode::new("gc_logs")).await;
+    handle.shutdown().await.expect("shutdown runner");
+
+    let tasks: Vec<&TaskRun> = job_run.tasks().collect();
+    assert_eq!(tasks.len(), 1, "a GC iteration runs one sweep task");
+    verify_task_execution_traces(span_exporter, tasks).expect("every task records the trace of its execution");
 }

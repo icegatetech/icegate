@@ -76,8 +76,12 @@ futures = { workspace = true }
 [dev-dependencies]
 # The shift end-to-end test drives the production assembly against a real object store, which the
 # `testing` feature provides (container bootstrap plus bucket/object-store helpers).
-icegate-common = { workspace = true, features = ["testing", "grpc"] }
+icegate-common = { workspace = true, features = ["testing", "grpc", "jobs"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
+# The shift end-to-end test installs a `tracing-opentelemetry` layer on its runtime threads, so the
+# Shifter's start hook has a trace context to record for each task.
+tracing-subscriber = { workspace = true }
+tracing-opentelemetry = { workspace = true }
 flate2 = "1"
 zstd = "0.13"
 # Owns the configuration documents `tests/config_file.rs` hands

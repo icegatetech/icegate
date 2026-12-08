@@ -84,7 +84,7 @@ chrono = { workspace = true }
 tikv-jemallocator = { workspace = true }
 
 [dev-dependencies]
-icegate-common = { workspace = true, features = ["testing"] }
+icegate-common = { workspace = true, features = ["testing", "jobs"] }
 # Integration tests seed tables over object storage through the concrete S3 catalog and
 # then drive compaction against it as an `Arc<dyn Catalog>`.
 icegate-catalog-s3 = { workspace = true }
@@ -92,3 +92,8 @@ testcontainers = { workspace = true }
 # The WAL-cleanup cycle test runs on a memory catalog, which still needs a
 # warehouse directory on disk.
 tempfile = { workspace = true }
+# The pool tests install a `tracing-opentelemetry` layer over an SDK tracer with an in-memory
+# exporter: without it an execution span carries no trace context, so the start hook that
+# records a task's trace id records nothing, and the exported spans are the independent oracle.
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+tracing-opentelemetry = { workspace = true }

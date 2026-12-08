@@ -2,8 +2,9 @@
 //!
 //! One runner per task code, each registered as the jobmanager [`TaskExecutor`] of that code.
 //! A runner is the ONLY place that knows about the jobmanager: it opens the task's tracing
-//! span, parses the serialized payload, drives the matching domain executor, and returns the
-//! outcome the worker applies to the task. The domain modules
+//! span, parses the serialized payload, drives the matching domain executor with the task
+//! named as the writer of the snapshot it commits, records that snapshot in the task's
+//! baggage, and returns the outcome the worker applies to the task. The domain modules
 //! ([`crate::compact::data`], [`crate::compact::manifest`]) stay free of jobmanager
 //! dependencies and are unit-testable without one.
 //!
@@ -23,12 +24,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use iceberg::Catalog;
 use icegate_common::icegate_table_ident;
+use icegate_common::job_baggage::{
+    SNAPSHOT_ID_KEY, TABLE_KEY, TaskIdentity, format_snapshot_id, insert_baggage_entry, record_execution_baggage,
+};
 use icegate_common::job_payload::{
     COMPACT_FILES_TASK_CODE, COMPACT_MANIFEST_TASK_CODE, ManifestCompactInput, RewriteInput,
 };
 use icegate_common::manifest_scan::list_data_files_with_stats;
 use jobmanager::{
-    Error as JobError, TaskCode, TaskContext, TaskDefinition, TaskExecutor, TaskOutcome, TaskRef, TaskResult,
+    Baggage, Error as JobError, TaskCode, TaskContext, TaskDefinition, TaskExecutor, TaskOutcome, TaskRef, TaskResult,
 };
 use tracing::{Instrument, info, info_span};
 
@@ -137,6 +141,10 @@ impl PlanTaskRunner {
         // Every task of this fan-out links back to the same `compact_plan` span,
         // so the context is extracted once rather than per group.
         let plan_trace_context = icegate_common::extract_current_trace_context();
+        // Every task of this fan-out works on the one table, so they share one
+        // definition baggage naming it.
+        let mut table_baggage = Baggage::new();
+        insert_baggage_entry(&mut table_baggage, TABLE_KEY, self.spec.table);
         for group in outcome.groups {
             // Stop fanning out promptly on shutdown. Nothing planned so far is
             // persisted, so the PLAN task re-runs from scratch next cycle.
@@ -173,7 +181,8 @@ impl PlanTaskRunner {
             // large path list. Cap files-per-group (or chunk the payload) so a
             // pathological partition degrades gracefully instead of erroring.
             let files_task = TaskDefinition::new(TaskCode::new(COMPACT_FILES_TASK_CODE), self.compact_files_timeout)
-                .with_input(payload);
+                .with_input(payload)
+                .with_baggage(table_baggage.clone());
             rewrite_tasks.push(ctx.job().add_task(files_task)?);
         }
 
@@ -186,6 +195,7 @@ impl PlanTaskRunner {
         let manifest_task =
             TaskDefinition::new(TaskCode::new(COMPACT_MANIFEST_TASK_CODE), self.compact_manifest_timeout)
                 .with_input(payload)
+                .with_baggage(table_baggage)
                 .with_dependencies(rewrite_tasks);
         ctx.job().add_task(manifest_task)?;
 
@@ -225,14 +235,15 @@ impl CompactFilesRunner {
     }
 
     async fn run_compact(&self, ctx: &TaskContext) -> Result<TaskOutcome, JobError> {
-        let input: RewriteInput = serde_json::from_slice(ctx.input())
+        let input: RewriteInput = serde_json::from_slice(ctx.task().get_input())
             .map_err(|e| JobError::Other(format!("failed to parse rewrite input: {e}")))?;
         tracing::Span::current().record("partition", input.partition_key.as_str());
         link_planning_span(input.trace_context.as_deref());
 
+        let writer = TaskIdentity::from_task_context(ctx);
         let outcome = self
             .executor
-            .execute(&input, ctx.cancel_token())
+            .execute(&input, &writer, ctx.cancel_token())
             .await
             .map_err(|e| JobError::Other(format!("rewrite of table '{}' failed: {e}", self.table)))?;
 
@@ -241,11 +252,13 @@ impl CompactFilesRunner {
                 input_files,
                 output_files,
                 rows,
+                snapshot_id,
                 ..
             } => {
+                record_execution_baggage(ctx, SNAPSHOT_ID_KEY, &format_snapshot_id(snapshot_id));
                 info!(
-                    "compact files: table '{}' replaced {} file(s) with {} file(s) holding {} row(s)",
-                    self.table, input_files, output_files, rows
+                    "compact files: table '{}' replaced {} file(s) with {} file(s) holding {} row(s) in snapshot {}",
+                    self.table, input_files, output_files, rows, snapshot_id
                 );
             }
             RewriteOutcome::Aborted => {
@@ -297,13 +310,14 @@ impl CompactManifestRunner {
         if ctx.is_cancelled() {
             return Ok(TaskOutcome::Cancelled);
         }
-        let input: ManifestCompactInput = serde_json::from_slice(ctx.input())
+        let input: ManifestCompactInput = serde_json::from_slice(ctx.task().get_input())
             .map_err(|e| JobError::Other(format!("failed to parse manifest compact input: {e}")))?;
         link_planning_span(input.trace_context.as_deref());
 
+        let writer = TaskIdentity::from_task_context(ctx);
         let outcome = self
             .executor
-            .execute(&input, ctx.cancel_token())
+            .execute(&input, &writer, ctx.cancel_token())
             .await
             .map_err(|e| JobError::Other(format!("manifest compaction of table '{}' failed: {e}", self.table)))?;
 
@@ -311,10 +325,12 @@ impl CompactManifestRunner {
             ManifestCompactOutcome::Committed {
                 input_manifests,
                 output_manifests,
+                snapshot_id,
             } => {
+                record_execution_baggage(ctx, SNAPSHOT_ID_KEY, &format_snapshot_id(snapshot_id));
                 info!(
-                    "compact manifest: table '{}' repacked {} manifest(s) into {}",
-                    self.table, input_manifests, output_manifests
+                    "compact manifest: table '{}' repacked {} manifest(s) into {} in snapshot {}",
+                    self.table, input_manifests, output_manifests, snapshot_id
                 );
             }
             ManifestCompactOutcome::Skipped => {

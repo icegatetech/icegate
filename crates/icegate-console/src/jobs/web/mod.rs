@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use icegate_common::job_baggage::TRACE_ID_KEY;
 use jobmanager::{IterationListing, JobCode, JobRun, SkipCause, TaskCondition, TaskRun, Uuid};
 use maud::{Markup, html};
 
@@ -14,7 +15,9 @@ use super::{JobHealth, JobsReader, build_trace_link, judge_health};
 use crate::config::JobsConfig;
 use crate::error::ConsoleError;
 use crate::server::AppState;
-use crate::web::format::{ABSENT_VALUE, encode_path_segment, render_long_value, render_shortened, render_time_and_age};
+use crate::web::format::{
+    ABSENT_VALUE, OptionalValue, encode_path_segment, render_long_value, render_shortened, render_time_and_age,
+};
 use crate::web::severity::{Severity, render_severity_badge};
 use crate::web::shell::{Area, PageSpec};
 
@@ -22,7 +25,7 @@ mod job;
 mod overview;
 mod run;
 
-pub use job::{NewestRunQuery, show_job, show_newest_run};
+pub use job::{NewestRunQuery, RunResolverQuery, show_job, show_newest_run, show_run_resolver};
 pub use overview::show_jobs;
 pub use run::show_run;
 
@@ -39,8 +42,9 @@ const LAST_ERROR_COLUMN: &str = "Last error";
 /// Head of the column of a task's trace link, and that cell's label on a phone.
 const TRACE_COLUMN: &str = "Trace";
 
-/// Longest worker or task id a page shows whole: an id is 36 characters, and its head and tail
-/// tell the ids of one run apart. A shortened id has a button that copies it whole.
+/// Longest worker, task or trace id a page shows whole: such an id is 32 or 36 characters, and
+/// its head and tail tell the ids of one run apart. A shortened id has a button that copies it
+/// whole.
 const ID_MAX_CHARS: usize = 13;
 
 /// What the jobs screens read and link to. The console shows a Jobs section only when it has one.
@@ -124,19 +128,29 @@ pub(crate) fn build_newest_run_url(code: &str) -> String {
     format!("{JOBS_PATH}/newest-run?job={}", encode_path_segment(code))
 }
 
+/// The URL that leads to task `task_id` of run `iter_num` of the job `code`, in whichever service
+/// keeps the job ([`show_run_resolver`]): for a page that knows a task but not its service, such as
+/// a snapshot's, which names the task that wrote it in its summary properties.
+pub(crate) fn build_run_resolver_url(code: &str, iter_num: u64, task_id: Uuid) -> String {
+    format!(
+        "{JOBS_PATH}/run?job={}&iteration={iter_num}&task={task_id}",
+        encode_path_segment(code)
+    )
+}
+
 /// The fragment id of a task's row on its run's page.
 fn build_task_anchor(task_id: Uuid) -> String {
     format!("task-{task_id}")
 }
 
 /// Formats a run's number the way every jobs screen writes it, e.g. `#252`.
-fn format_run_number(iter_num: u64) -> String {
+pub(crate) fn format_run_number(iter_num: u64) -> String {
     format!("#{iter_num}")
 }
 
 /// Renders a worker or task id, shortened to [`ID_MAX_CHARS`] with a button that copies it
 /// whole; `what` names it in the button's label.
-fn render_id(id: Uuid, what: &str) -> Markup {
+pub(crate) fn render_id(id: Uuid, what: &str) -> Markup {
     html! {
         span class="font-mono" { (render_shortened(&id.to_string(), ID_MAX_CHARS, None, what)) }
     }
@@ -145,7 +159,7 @@ fn render_id(id: Uuid, what: &str) -> Markup {
 /// Judges the health of the job whose newest run is `run` and whose kept runs `iterations` lists,
 /// newest first, at `now` ([`judge_health`]).
 fn judge_run_health(run: &JobRun, iterations: &[IterationListing], now: DateTime<Utc>) -> JobHealth {
-    let conditions: Vec<TaskCondition> = run.tasks().iter().map(|task| task.condition(now)).collect();
+    let conditions: Vec<TaskCondition> = run.tasks().filter_map(|task| run.condition(task.id(), now)).collect();
     let written: Vec<DateTime<Utc>> = iterations.iter().filter_map(IterationListing::last_modified).collect();
     judge_health(run.status(), &conditions, &written, now)
 }
@@ -186,27 +200,32 @@ const fn label_condition(condition: TaskCondition) -> &'static str {
     match condition {
         TaskCondition::Waiting => "waiting",
         TaskCondition::Running => "running",
-        TaskCondition::LeaseExpired => "lease expired",
+        TaskCondition::DeadlineExpired => "deadline expired",
         TaskCondition::PastLifetime => "past lifetime",
         TaskCondition::RetryPending { .. } => "retry pending",
         TaskCondition::FailedForGood => "failed",
         TaskCondition::Skipped(SkipCause::ExecutorDecision) => "skipped",
         TaskCondition::Skipped(SkipCause::FailedDependency) => "skipped: dependency failed",
         TaskCondition::Skipped(SkipCause::SkippedDependency) => "skipped: dependency skipped",
+        TaskCondition::Unreachable(SkipCause::ExecutorDecision) => "unreachable",
+        TaskCondition::Unreachable(SkipCause::FailedDependency) => "unreachable: dependency failed",
+        TaskCondition::Unreachable(SkipCause::SkippedDependency) => "unreachable: dependency skipped",
         TaskCondition::Completed => "completed",
     }
 }
 
 /// How much `condition` asks of an operator, by the health it makes of its job: a task stuck or
-/// refused for good is a fault, one to be started again waits. A task skipped for a failed
-/// dependency is settled: the fault is the dependency's.
+/// refused for good is a fault, one to be started again waits. A task skipped, or to be skipped,
+/// for a failed dependency is settled: the fault is the dependency's.
 const fn judge_condition_severity(condition: TaskCondition) -> Severity {
     match condition {
-        TaskCondition::LeaseExpired | TaskCondition::PastLifetime | TaskCondition::FailedForGood => Severity::Fault,
+        TaskCondition::DeadlineExpired | TaskCondition::PastLifetime | TaskCondition::FailedForGood => Severity::Fault,
         TaskCondition::RetryPending { .. } => Severity::Waiting,
-        TaskCondition::Waiting | TaskCondition::Running | TaskCondition::Skipped(_) | TaskCondition::Completed => {
-            Severity::Settled
-        }
+        TaskCondition::Waiting
+        | TaskCondition::Running
+        | TaskCondition::Unreachable(_)
+        | TaskCondition::Skipped(_)
+        | TaskCondition::Completed => Severity::Settled,
     }
 }
 
@@ -215,13 +234,14 @@ fn render_condition_badge(condition: TaskCondition) -> Markup {
     render_severity_badge(judge_condition_severity(condition), label_condition(condition))
 }
 
-/// Renders the task to read first of a run ([`super::find_culprit`]): its code, linking to its
-/// row of the run page at `run_url`, its condition at `now` and its attempts.
-fn render_culprit(run_url: &str, task: &TaskRun, now: DateTime<Utc>) -> Markup {
+/// Renders `task`, the task of `run` to read first ([`super::find_culprit`]): its code, linking to
+/// its row of the run page at `run_url`, its condition at `now` and its attempts.
+fn render_culprit(run_url: &str, run: &JobRun, task: &TaskRun, now: DateTime<Utc>) -> Markup {
     html! {
         a class="font-mono" href={ (run_url) "#" (build_task_anchor(task.id())) } { (task.code()) }
         div class="text-sm text-muted-foreground" {
-            (label_condition(task.condition(now))) ", attempt " (task.attempt()) "/" (task.max_attempts())
+            (OptionalValue(run.condition(task.id(), now).map(label_condition)))
+            ", attempt " (task.attempt()) "/" (task.max_attempts())
         }
     }
 }
@@ -240,12 +260,15 @@ fn render_last_error(task: &TaskRun) -> Markup {
 }
 
 /// Renders the link to the trace of `task`'s latest execution: `template` filled with the trace
-/// id the execution recorded. A dash without a template, without a recorded id, or with an id
-/// that is not a trace id; the payload's own trace context is never linked.
+/// id its baggage holds under [`TRACE_ID_KEY`]. A dash without a template, without a recorded id,
+/// or with an id that is not a trace id; the payload's own trace context is never linked.
 fn render_trace_link(template: Option<&str>, task: &TaskRun) -> Markup {
-    let link = template
-        .zip(task.execution_trace_id())
-        .and_then(|(template, trace_id)| build_trace_link(template, trace_id));
+    // The baggage is assembled on every call, so it is read only when there is a link to fill.
+    let link = template.and_then(|template| {
+        task.baggage()
+            .get(TRACE_ID_KEY)
+            .and_then(|trace_id| build_trace_link(template, trace_id))
+    });
     html! {
         @if let Some(link) = link {
             a href=(link) { "trace" }
@@ -293,10 +316,11 @@ mod tests {
         let cases = [
             (TaskCondition::Waiting, "secondary"),
             (TaskCondition::Running, "secondary"),
-            (TaskCondition::LeaseExpired, "destructive"),
+            (TaskCondition::DeadlineExpired, "destructive"),
             (TaskCondition::PastLifetime, "destructive"),
             (TaskCondition::RetryPending { attempts_left: 2 }, "primary"),
             (TaskCondition::FailedForGood, "destructive"),
+            (TaskCondition::Unreachable(SkipCause::FailedDependency), "secondary"),
             (TaskCondition::Skipped(SkipCause::FailedDependency), "secondary"),
             (TaskCondition::Completed, "secondary"),
         ];
@@ -324,5 +348,10 @@ mod tests {
             "/jobs/WAL%20cleanup/clean_wal_logs/runs/12"
         );
         assert_eq!(build_newest_run_url("shift_logs"), "/jobs/newest-run?job=shift_logs");
+        let task_id = Uuid::parse_str("0192f3a4-7b1c-7d2e-9a10-5c3b8e4f6a21").expect("a UUID");
+        assert_eq!(
+            build_run_resolver_url("shift_logs", 12, task_id),
+            "/jobs/run?job=shift_logs&iteration=12&task=0192f3a4-7b1c-7d2e-9a10-5c3b8e4f6a21"
+        );
     }
 }
