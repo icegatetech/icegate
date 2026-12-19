@@ -74,7 +74,7 @@ data:
         poll_interval_ms: {{ .Values.ingest.shift.jobsmanager.pollIntervalMs }}
         iteration_interval_millisecs: {{ .Values.ingest.shift.jobsmanager.iterationIntervalMillisecs }}
         storage:
-          {{- with include "icegate.jobsStorageEndpointYaml" (dict "context" . "storage" .Values.ingest.shift.jobsmanager.storage) }}
+          {{- with include "icegate.jobsStorageLocationYaml" (dict "context" . "storage" .Values.ingest.shift.jobsmanager.storage) }}
           {{- . | nindent 10 }}
           {{- end }}
           bucket: {{ .Values.ingest.shift.jobsmanager.storage.bucket | quote }}

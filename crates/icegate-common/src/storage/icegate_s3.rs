@@ -165,3 +165,23 @@ pub fn build_s3_operator(cfg: &S3Config, bucket: &str) -> Result<Operator> {
         .map_err(from_opendal_error)
         .map(opendal::OperatorBuilder::finish)
 }
+
+/// Build a bare `OpenDAL` [`Operator`] for the blob container `container`
+/// from an [`AzureBlobConfig`](super::config::AzureBlobConfig).
+///
+/// Like [`build_s3_operator`], the operator carries **no** layers.
+///
+/// # Errors
+///
+/// Returns an error if `OpenDAL` rejects the configuration.
+pub fn build_azblob_operator(cfg: &super::config::AzureBlobConfig, container: &str) -> Result<Operator> {
+    let builder = opendal::services::Azblob::default()
+        .endpoint(&cfg.endpoint)
+        .account_name(&cfg.account_name)
+        .account_key(&cfg.account_key)
+        .container(container);
+
+    Operator::new(builder)
+        .map_err(from_opendal_error)
+        .map(opendal::OperatorBuilder::finish)
+}

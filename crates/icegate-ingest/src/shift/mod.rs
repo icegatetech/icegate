@@ -41,13 +41,14 @@ pub(crate) use icegate_common::job_payload::{
     CommitInput, PlannedRowGroup, SHIFT_COMMIT_TASK_CODE, SHIFT_PLAN_TASK_CODE, SHIFT_TASK_CODE, SegmentToRead,
     ShiftInput, ShiftOutput,
 };
+use icegate_common::jobs_storage::JobStateStoreConfig;
 use icegate_common::parquet_writer::ColumnEncoding;
 use icegate_queue::ParquetQueueReader;
 use instrumentation::{
     CommitTaskRunnerWithMetrics, PlanTaskRunnerWithMetrics, QueueReaderWithMetrics, RowGroupsMergerObserverWithMetrics,
     ShiftTaskRunnerWithMetrics, StorageWithMetrics,
 };
-use jobmanager::{JobsManager, JobsManagerHandle, MetricsSink, S3Config, TaskDefinition};
+use jobmanager::{JobsManager, JobsManagerHandle, MetricsSink, TaskDefinition};
 use plan_runner::PlanTaskRunnerImpl;
 pub use planner_partitioning::{CURRENT_PLANNER_PARTITION_SPEC, PlannerPartitionSpec};
 use shift_runner::ShiftTaskRunnerImpl;
@@ -109,7 +110,7 @@ impl Shifter {
         catalog: Arc<dyn Catalog>,
         queue_reader: Arc<ParquetQueueReader>,
         shift_config: Arc<ShiftConfig>,
-        jobs_storage: S3Config,
+        jobs_storage: JobStateStoreConfig,
         shift_metrics: ShiftMetrics,
         jobs_manager_metrics: Arc<dyn MetricsSink>,
         jobs: &[ShiftJobSpec],
@@ -146,7 +147,7 @@ impl Shifter {
         catalog: Arc<dyn Catalog>,
         queue_reader: Arc<ParquetQueueReader>,
         shift_config: Arc<ShiftConfig>,
-        jobs_storage: S3Config,
+        jobs_storage: JobStateStoreConfig,
         shift_metrics: ShiftMetrics,
         jobs_manager_metrics: Arc<dyn MetricsSink>,
         jobs: &[ShiftJobSpec],
@@ -162,8 +163,8 @@ impl Shifter {
         let plan_timeout = timeouts.plan_timeout();
         let iteration_interval = Duration::from_millis(shift_config.jobsmanager.iteration_interval_millisecs);
 
-        let mut builder = JobsManager::builder()
-            .s3(jobs_storage)
+        let mut builder = jobs_storage
+            .attach_to(JobsManager::builder())
             .workers(shift_config.jobsmanager.worker_count)
             .poll_interval(Duration::from_millis(shift_config.jobsmanager.poll_interval_ms))
             .metrics(jobs_manager_metrics)

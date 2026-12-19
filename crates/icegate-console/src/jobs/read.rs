@@ -6,7 +6,8 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::future::join_all;
 use futures::stream::FuturesOrdered;
-use jobmanager::{IterationListing, JobCode, JobListing, JobRun, JobStateReader, RetrierConfig, S3Config, Uuid};
+use icegate_common::jobs_storage::JobStateStoreConfig;
+use jobmanager::{IterationListing, JobCode, JobListing, JobRun, JobStateReader, RetrierConfig, Uuid};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -48,12 +49,12 @@ fn build_store_retrier_config() -> RetrierConfig {
 /// # Errors
 ///
 /// [`ConsoleError::Config`] when the storage names only one half of a key pair.
-fn build_s3_config(service: &JobServiceConfig) -> Result<S3Config, ConsoleError> {
-    let s3_config = service
+fn build_store_config(service: &JobServiceConfig) -> Result<JobStateStoreConfig, ConsoleError> {
+    let store_config = service
         .storage
-        .to_s3_config()
+        .to_store_config()
         .map_err(|error| ConsoleError::Config(format!("jobs service {:?} storage: {error}", service.label)))?;
-    Ok(s3_config.with_retrier_config(build_store_retrier_config()))
+    Ok(store_config.with_retrier_config(build_store_retrier_config()))
 }
 
 /// One service on the overview.
@@ -167,10 +168,10 @@ struct ServiceReader {
 }
 
 impl ServiceReader {
-    /// The reader of the store `s3_config` names, connecting unless a connection already
+    /// The reader of the store `store_config` names, connecting unless a connection already
     /// succeeded.
-    async fn connect_store(&self, s3_config: S3Config) -> Result<&JobStateReader, ConsoleError> {
-        Ok(load_or_connect_store(&self.store, || JobStateReader::s3(s3_config)).await?)
+    async fn connect_store(&self, store_config: JobStateStoreConfig) -> Result<&JobStateReader, ConsoleError> {
+        Ok(load_or_connect_store(&self.store, || store_config.connect_reader()).await?)
     }
 
     /// The reader of the service's store, connecting first while no connection has succeeded.
@@ -180,7 +181,7 @@ impl ServiceReader {
             // Boxed: the future that builds a store's client is large (clippy's `large_futures`),
             // and every read awaiting this one would carry it inline, though it runs only until a
             // connection is kept.
-            None => Box::pin(self.connect_store(build_s3_config(&self.config)?)).await,
+            None => Box::pin(self.connect_store(build_store_config(&self.config)?)).await,
         }
     }
 
@@ -262,7 +263,7 @@ impl JobsReader {
     ///
     /// [`ConsoleError::Config`] when a service's storage names only one half of a key pair.
     pub async fn connect(config: &JobsConfig) -> Result<Self, ConsoleError> {
-        let s3_configs = config.services.iter().map(build_s3_config).collect::<Result<Vec<_>, _>>()?;
+        let store_configs = config.services.iter().map(build_store_config).collect::<Result<Vec<_>, _>>()?;
         let services: Arc<[ServiceReader]> = config
             .services
             .iter()
@@ -275,8 +276,8 @@ impl JobsReader {
         let connections = join_all(
             services
                 .iter()
-                .zip(s3_configs)
-                .map(|(service, s3_config)| service.connect_store(s3_config)),
+                .zip(store_configs)
+                .map(|(service, store_config)| service.connect_store(store_config)),
         )
         .await;
         for (service, connection) in services.iter().zip(connections) {

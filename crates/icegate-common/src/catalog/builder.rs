@@ -15,7 +15,7 @@ use iceberg_catalog_glue::GlueCatalogBuilder;
 use iceberg_catalog_rest::RestCatalogBuilder;
 use iceberg_catalog_s3tables::S3TablesCatalogBuilder;
 use icegate_catalog_s3::{
-    CatalogCodecKind, S3Catalog, S3CatalogConfig, format_warehouse_uri, resolve_path_style_access,
+    AzureBlobCatalogConfig, CatalogCodecKind, S3Catalog, S3CatalogConfig, resolve_path_style_access,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -23,7 +23,7 @@ use super::{CacheConfig, CatalogBackend, CatalogConfig};
 use crate::error::{CommonError, Result};
 use crate::storage::cache::{StorageCache, build_storage_cache};
 use crate::storage::icegate_storage::IceGateStorageFactory;
-use crate::storage::{OperatorRegistry, PrefetchConfig, StorageBackend, StorageLayersConfig};
+use crate::storage::{AZURE_ACCOUNT_KEY_ENV, OperatorRegistry, PrefetchConfig, StorageBackend, StorageLayersConfig};
 
 /// `OpenTelemetry` scope of the operators a catalog's `FileIO` reads through.
 const ICEBERG_STORAGE_SCOPE: &str = "iceberg-storage";
@@ -175,9 +175,11 @@ impl IoHandle {
     /// registry is built again and then retained for the lifetime of the
     /// process (see the `storage::layers` module).
     pub fn storage_factory(&self) -> Arc<dyn iceberg::io::StorageFactory> {
-        let factory = self
-            .factory
-            .get_or_init(|| Arc::new(IceGateStorageFactory::new(self.layers_for(ICEBERG_STORAGE_SCOPE))));
+        let factory = self.factory.get_or_init(|| {
+            Arc::new(
+                IceGateStorageFactory::new(self.layers_for(ICEBERG_STORAGE_SCOPE)).with_backend(self.backend.as_ref()),
+            )
+        });
         Arc::clone(factory) as Arc<dyn iceberg::io::StorageFactory>
     }
 
@@ -423,6 +425,7 @@ impl CatalogBuilder {
             secret_access_key,
             warehouse: warehouse.to_string(),
             codec,
+            azure: read_azure_catalog_config(&config.properties)?,
             ..S3CatalogConfig::default()
         };
         let file_io = FileIOBuilder::new(io_cache.storage_factory())
@@ -453,6 +456,39 @@ impl CatalogBuilder {
     }
 }
 
+/// Read the Azure Blob root of an S3-protocol catalog from `catalog.properties`.
+///
+/// Returns `None` when no `azure.endpoint` is set, so the root stays on S3.
+///
+/// # Errors
+///
+/// Returns `CommonError::Config` when `azure.endpoint` is set without both
+/// `azure.account-name` and `azure.account-key`.
+fn read_azure_catalog_config(properties: &HashMap<String, String>) -> Result<Option<AzureBlobCatalogConfig>> {
+    let Some(endpoint) = properties.get("azure.endpoint") else {
+        return Ok(None);
+    };
+    let read_required = |key: &str| {
+        properties
+            .get(key)
+            .cloned()
+            .ok_or_else(|| CommonError::Config(format!("S3 catalog: `azure.endpoint` is set but `{key}` is missing")))
+    };
+    let account_key = match properties.get("azure.account-key") {
+        Some(account_key) => account_key.clone(),
+        None => std::env::var(AZURE_ACCOUNT_KEY_ENV).map_err(|_| {
+            CommonError::Config(format!(
+                "S3 catalog: `azure.endpoint` is set but `azure.account-key` is missing and {AZURE_ACCOUNT_KEY_ENV} is unset"
+            ))
+        })?,
+    };
+    Ok(Some(AzureBlobCatalogConfig {
+        endpoint: endpoint.clone(),
+        account_name: read_required("azure.account-name")?,
+        account_key,
+    }))
+}
+
 /// Assemble the `FileIO` properties for tables the S3 catalog returns.
 ///
 /// Every key `s3_config` also owns is written from it rather than from
@@ -462,10 +498,7 @@ impl CatalogBuilder {
 /// `s3_config` was itself built from them.
 fn build_file_io_props(properties: &HashMap<String, String>, s3_config: &S3CatalogConfig) -> HashMap<String, String> {
     let mut file_io_props = properties.clone();
-    file_io_props.insert(
-        "warehouse".to_string(),
-        format_warehouse_uri(&s3_config.bucket, &s3_config.warehouse),
-    );
+    file_io_props.insert("warehouse".to_string(), s3_config.format_warehouse_uri());
     file_io_props.insert(
         "s3.path-style-access".to_string(),
         resolve_path_style_access(s3_config.path_style_access, s3_config.endpoint.as_deref()).to_string(),
@@ -631,6 +664,44 @@ mod tests {
             .expect_err("unparsable s3.path-style-access must fail");
 
         assert!(matches!(error, CommonError::Config(_)), "{error}");
+    }
+
+    #[test]
+    fn azure_catalog_root_is_absent_without_an_endpoint() {
+        let properties = HashMap::from([("bucket".to_string(), "warehouse".to_string())]);
+        assert!(matches!(read_azure_catalog_config(&properties), Ok(None)));
+    }
+
+    #[test]
+    fn azure_catalog_root_requires_the_account_key() {
+        let properties = HashMap::from([
+            (
+                "azure.endpoint".to_string(),
+                "http://127.0.0.1:10000/devstoreaccount1".to_string(),
+            ),
+            ("azure.account-name".to_string(), "devstoreaccount1".to_string()),
+        ]);
+        assert!(matches!(
+            read_azure_catalog_config(&properties),
+            Err(CommonError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn azure_catalog_root_reads_every_account_property() {
+        let properties = HashMap::from([
+            (
+                "azure.endpoint".to_string(),
+                "http://127.0.0.1:10000/devstoreaccount1".to_string(),
+            ),
+            ("azure.account-name".to_string(), "devstoreaccount1".to_string()),
+            ("azure.account-key".to_string(), "a2V5".to_string()),
+        ]);
+        let azure = read_azure_catalog_config(&properties)
+            .expect("complete azure properties")
+            .expect("an azure root");
+        assert_eq!(azure.account_name, "devstoreaccount1");
+        assert_eq!(azure.account_key, "a2V5");
     }
 
     #[test]

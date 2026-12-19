@@ -14,7 +14,7 @@ use iceberg::{
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{S3CatalogConfig, format_warehouse_uri};
+use crate::config::S3CatalogConfig;
 use crate::domain::{
     CatalogRoot, CatalogTableLink, DomainError, IcebergTableMetadata, MergeOutcome, TableId, TableKey,
     TableMetadataLocation, TableUpdate,
@@ -126,10 +126,7 @@ impl S3Catalog {
     }
 
     fn compute_tables_uri_prefix(config: &S3CatalogConfig) -> String {
-        format!(
-            "{}/catalog/tables",
-            format_warehouse_uri(&config.bucket, &config.warehouse)
-        )
+        format!("{}/catalog/tables", config.format_warehouse_uri())
     }
 
     /// Load the current root as an owned value plus its CAS version, for the

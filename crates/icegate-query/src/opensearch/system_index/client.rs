@@ -195,9 +195,11 @@ pub(crate) fn resolve_system_indices_location(config: &QueryConfig) -> Result<St
             s3.bucket,
             SystemIndicesConfig::DEFAULT_LOCATION_PREFIX
         )),
-        StorageBackend::Memory | StorageBackend::FileSystem { .. } => Err(QueryError::Config(
-            "opensearch.system_indices.location must be set when storage.backend is not s3".to_string(),
-        )),
+        StorageBackend::Memory | StorageBackend::FileSystem { .. } | StorageBackend::Azure(_) => {
+            Err(QueryError::Config(
+                "opensearch.system_indices.location must be set when storage.backend is not s3".to_string(),
+            ))
+        }
     }
 }
 
@@ -410,7 +412,7 @@ mod tests {
 
     use async_trait::async_trait;
     use futures::stream::{BoxStream, StreamExt as _, TryStreamExt as _};
-    use icegate_common::{LOGS_TABLE, S3Config, SPANS_TABLE, StorageConfig};
+    use icegate_common::{AzureBlobConfig, LOGS_TABLE, S3Config, SPANS_TABLE, StorageConfig};
     use object_store::memory::InMemory;
     use object_store::{
         CopyOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMultipartOptions, PutPayload,
@@ -515,15 +517,23 @@ mod tests {
             },
             ..QueryConfig::default()
         };
+        let azure = QueryConfig {
+            storage: StorageConfig {
+                backend: StorageBackend::Azure(AzureBlobConfig {
+                    endpoint: "http://azurite:10000/devstoreaccount1".to_string(),
+                    account_name: "devstoreaccount1".to_string(),
+                    account_key: "key".to_string(),
+                }),
+            },
+            ..QueryConfig::default()
+        };
 
-        assert!(matches!(
-            resolve_system_indices_location(&memory),
-            Err(QueryError::Config(_))
-        ));
-        assert!(matches!(
-            resolve_system_indices_location(&filesystem),
-            Err(QueryError::Config(_))
-        ));
+        for config in [&memory, &filesystem, &azure] {
+            assert!(matches!(
+                resolve_system_indices_location(config),
+                Err(QueryError::Config(_))
+            ));
+        }
     }
 
     /// A configured location builds the client whatever the storage backend, since only an S3

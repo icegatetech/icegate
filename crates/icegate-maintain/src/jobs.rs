@@ -8,7 +8,7 @@
 //! rather than in one service's module so no service owns another's knobs, and
 //! so a validation message can name the block it came from.
 
-use icegate_common::jobs_storage::JobsStorageConfig;
+use icegate_common::jobs_storage::{JobStateStoreConfig, JobsStorageConfig};
 use jobmanager::S3Config;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -101,6 +101,18 @@ impl JobsManagerConfig {
     pub fn to_s3_config(&self, config_block: &str) -> Result<S3Config, MaintainError> {
         self.storage
             .to_s3_config()
+            .map_err(|error| MaintainError::Config(format!("{config_block}.jobsmanager.storage: {error}")))
+    }
+
+    /// Convert the job-state storage to the jobmanager store it selects: Azure Blob when the
+    /// block names an `azure` account, S3 otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::to_s3_config`] for an S3 store.
+    pub fn to_store_config(&self, config_block: &str) -> Result<JobStateStoreConfig, MaintainError> {
+        self.storage
+            .to_store_config()
             .map_err(|error| MaintainError::Config(format!("{config_block}.jobsmanager.storage: {error}")))
     }
 }

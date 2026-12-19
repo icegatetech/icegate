@@ -18,7 +18,8 @@ mod tests;
 #[cfg(feature = "rest")]
 pub use api::{CatalogApiConfig, CatalogApiConfigError, CatalogPrefix, CatalogPrefixError};
 pub use config::{
-    CatalogCodecKind, S3CatalogConfig, UnsupportedCatalogCodecError, format_warehouse_uri, resolve_path_style_access,
+    AzureBlobCatalogConfig, CatalogCodecKind, S3CatalogConfig, UnsupportedCatalogCodecError,
+    format_azure_warehouse_uri, format_warehouse_uri, resolve_path_style_access,
 };
 #[cfg(feature = "rest")]
 pub use config::{CatalogServerConfig, CatalogServerConfigError, CatalogServerHttpConfig, CatalogServerS3Config};

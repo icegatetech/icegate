@@ -119,6 +119,24 @@ pub fn format_warehouse_uri(bucket: &str, warehouse: &str) -> String {
     }
 }
 
+/// Format the warehouse URI of an Azure root,
+/// `abfss://{container}@{account_name}.dfs.core.windows.net[/{warehouse}]`.
+///
+/// Table locations are derived from it, so engines that read the tables from
+/// outside `IceGate` resolve them against the account itself. `IceGate` reads
+/// only the container and key back; the configured endpoint, which may be an
+/// emulator, decides where requests go.
+#[must_use]
+pub fn format_azure_warehouse_uri(container: &str, account_name: &str, warehouse: &str) -> String {
+    let warehouse = warehouse.trim_matches('/');
+    let root = format!("abfss://{container}@{account_name}.dfs.core.windows.net");
+    if warehouse.is_empty() {
+        root
+    } else {
+        format!("{root}/{warehouse}")
+    }
+}
+
 /// Catalog root serialization codec kind.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CatalogCodecKind {
@@ -148,6 +166,31 @@ impl std::str::FromStr for CatalogCodecKind {
             "json" => Ok(Self::Json),
             other => Err(UnsupportedCatalogCodecError(other.to_string())),
         }
+    }
+}
+
+/// Azure Blob Storage account of the catalog root, authenticated with a
+/// shared account key.
+#[derive(Clone)]
+pub struct AzureBlobCatalogConfig {
+    /// Blob service endpoint of the account, for example
+    /// `https://<account>.blob.core.windows.net`, or an Azurite address that
+    /// includes the account path.
+    pub endpoint: String,
+    /// Storage account name.
+    pub account_name: String,
+    /// Storage account key. Redacted in [`Debug`](std::fmt::Debug) output.
+    pub account_key: String,
+}
+
+impl std::fmt::Debug for AzureBlobCatalogConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AzureBlobCatalogConfig")
+            .field("endpoint", &self.endpoint)
+            .field("account_name", &self.account_name)
+            .field("account_key", &"<redacted>")
+            .finish()
     }
 }
 
@@ -205,6 +248,23 @@ pub struct S3CatalogConfig {
     /// long-lived ingest process, where every commit mints a fresh location
     /// read exactly once. Only consulted when [`Self::enable_cache`] is set.
     pub metadata_cache_cap: NonZeroUsize,
+    /// Azure Blob Storage account that holds the catalog root, or `None` for S3.
+    ///
+    /// When set, [`Self::bucket`] names the blob container and the S3 fields
+    /// (`region`, `endpoint`, keys, path style) are not used for the root.
+    pub azure: Option<AzureBlobCatalogConfig>,
+}
+
+impl S3CatalogConfig {
+    /// Warehouse URI that table locations of this catalog are derived from:
+    /// `abfss://` for an Azure root, `s3://` otherwise.
+    #[must_use]
+    pub fn format_warehouse_uri(&self) -> String {
+        self.azure.as_ref().map_or_else(
+            || format_warehouse_uri(&self.bucket, &self.warehouse),
+            |azure| format_azure_warehouse_uri(&self.bucket, &azure.account_name, &self.warehouse),
+        )
+    }
 }
 
 impl Default for S3CatalogConfig {
@@ -222,6 +282,7 @@ impl Default for S3CatalogConfig {
             cas_retrier_config: cas_retrier_config_default(),
             enable_cache: true,
             metadata_cache_cap: DEFAULT_METADATA_CACHE_CAP,
+            azure: None,
         }
     }
 }
@@ -539,6 +600,36 @@ mod tests {
 
     use super::*;
     use crate::infra::retrier::{Retrier, RetryError};
+
+    #[test]
+    fn an_azure_root_announces_an_abfss_warehouse() {
+        let config = S3CatalogConfig {
+            bucket: "icegate".to_string(),
+            warehouse: "/catalog/".to_string(),
+            azure: Some(AzureBlobCatalogConfig {
+                endpoint: "http://azurite:10000/devstoreaccount1".to_string(),
+                account_name: "devstoreaccount1".to_string(),
+                account_key: "key".to_string(),
+            }),
+            ..S3CatalogConfig::default()
+        };
+
+        assert_eq!(
+            config.format_warehouse_uri(),
+            "abfss://icegate@devstoreaccount1.dfs.core.windows.net/catalog"
+        );
+    }
+
+    #[test]
+    fn an_s3_root_keeps_the_s3_warehouse() {
+        let config = S3CatalogConfig {
+            bucket: "icegate".to_string(),
+            warehouse: "catalog".to_string(),
+            ..S3CatalogConfig::default()
+        };
+
+        assert_eq!(config.format_warehouse_uri(), "s3://icegate/catalog");
+    }
 
     #[cfg(feature = "rest")]
     #[test]

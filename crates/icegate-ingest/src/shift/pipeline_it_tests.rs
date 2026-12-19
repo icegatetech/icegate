@@ -37,7 +37,7 @@ use icegate_common::{
         JOB_CODE_PROPERTY, JOB_ITERATION_PROPERTY, JOB_TASK_PROPERTY, SNAPSHOT_ID_KEY, TABLE_KEY, WAL_OFFSETS_KEY,
         WAL_SEGMENTS_KEY, WAL_TOPIC_KEY,
     },
-    jobs_storage::JobsStorageConfig,
+    jobs_storage::{JobStateStoreConfig, JobsStorageConfig},
     list_data_files_with_stats,
     parquet_encoding::{
         LOGS_BLOOM_COLUMNS, LOGS_COLUMN_ENCODINGS, METRICS_BLOOM_COLUMNS, METRICS_COLUMN_ENCODINGS,
@@ -50,12 +50,13 @@ use icegate_common::{
         metrics_sort_order, operations_partition_spec, operations_schema, operations_sort_order, spans_partition_spec,
         spans_schema, spans_sort_order,
     },
-    testing::{S3TestContainer, create_s3_bucket, create_s3_object_store, verify_task_execution_traces},
+    storage::{AzureBlobConfig, OperatorRegistry, StorageBackend, StorageLayersConfig},
+    testing::{
+        AzuriteTestContainer, S3TestContainer, create_s3_bucket, create_s3_object_store, verify_task_execution_traces,
+    },
 };
 use icegate_queue::{ParquetQueueReader, PreparedWalRowGroup, QueueConfig, QueueWriter, WriteRequest, channel};
-use jobmanager::{
-    Baggage, JobCode, JobRun, JobStateReader, JobsManager, S3Config, TaskDefinition, TaskRun, TaskStatus,
-};
+use jobmanager::{Baggage, JobCode, JobRun, JobStateReader, JobsManager, TaskDefinition, TaskRun, TaskStatus};
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_proto::tonic::{
     collector::{
@@ -119,12 +120,23 @@ struct CommittedFile {
     row_bodies: Vec<String>,
 }
 
-/// Object storage, plus the credentials every component in this test authenticates with.
+/// Object storage, plus the account every component in this test authenticates with.
 pub(super) struct ObjectStorage {
-    _container: S3TestContainer,
-    endpoint: String,
-    access_key: String,
-    secret_key: String,
+    /// The S3-compatible store, kept running for the test's duration when the run uses one.
+    _s3_container: Option<S3TestContainer>,
+    /// The Azure Blob emulator, kept running for the test's duration when the run uses one.
+    _azurite_container: Option<AzuriteTestContainer>,
+    account: StorageAccount,
+}
+
+/// What the services of one run address their object storage with.
+enum StorageAccount {
+    S3 {
+        endpoint: String,
+        access_key: String,
+        secret_key: String,
+    },
+    Azure(AzureBlobConfig),
 }
 
 /// Start object storage and create the bucket the run works in.
@@ -134,10 +146,107 @@ pub(super) async fn start_object_storage() -> ObjectStorage {
         .await
         .expect("create bucket");
     ObjectStorage {
-        endpoint: container.endpoint().to_string(),
-        access_key: container.username().to_string(),
-        secret_key: container.password().to_string(),
-        _container: container,
+        account: StorageAccount::S3 {
+            endpoint: container.endpoint().to_string(),
+            access_key: container.username().to_string(),
+            secret_key: container.password().to_string(),
+        },
+        _s3_container: Some(container),
+        _azurite_container: None,
+    }
+}
+
+/// Start the Azure Blob emulator and create the container the run works in, named as the bucket
+/// of an S3 run is.
+async fn start_azure_storage() -> ObjectStorage {
+    let container = AzuriteTestContainer::start().await.expect("start Azurite");
+    container.create_container(BUCKET_NAME).await.expect("create blob container");
+    ObjectStorage {
+        account: StorageAccount::Azure(container.backend_config()),
+        _s3_container: None,
+        _azurite_container: Some(container),
+    }
+}
+
+impl ObjectStorage {
+    /// The WAL's store over the run's bucket.
+    ///
+    /// An Azure run resolves it through the operator registry, as the ingest binary does for any
+    /// backend; an S3 run keeps the direct client the S3 cases were written against.
+    fn build_wal_store(&self) -> Arc<dyn object_store::ObjectStore> {
+        match &self.account {
+            StorageAccount::S3 { endpoint, .. } => {
+                create_s3_object_store(endpoint, BUCKET_NAME).expect("wal object store")
+            }
+            StorageAccount::Azure(azure) => {
+                let backend = StorageBackend::Azure(azure.clone());
+                OperatorRegistry::new(&StorageLayersConfig::default(), Some(&backend))
+                    .resolve_object_store(&format!("s3://{BUCKET_NAME}"))
+                    .expect("wal object store")
+                    .0
+            }
+        }
+    }
+
+    /// The catalog properties that point the S3 catalog's root and table files at the run's
+    /// bucket.
+    fn build_catalog_properties(&self) -> HashMap<String, String> {
+        let mut properties = HashMap::from([("bucket".to_string(), BUCKET_NAME.to_string())]);
+        match &self.account {
+            StorageAccount::S3 {
+                endpoint,
+                access_key,
+                secret_key,
+            } => properties.extend([
+                ("region".to_string(), "us-east-1".to_string()),
+                ("endpoint".to_string(), endpoint.clone()),
+                ("access_key_id".to_string(), access_key.clone()),
+                ("secret_access_key".to_string(), secret_key.clone()),
+            ]),
+            StorageAccount::Azure(azure) => properties.extend([
+                ("azure.endpoint".to_string(), azure.endpoint.clone()),
+                ("azure.account-name".to_string(), azure.account_name.clone()),
+                ("azure.account-key".to_string(), azure.account_key.clone()),
+            ]),
+        }
+        properties
+    }
+
+    /// The I/O handle the catalog reads and writes table files through. An S3 run configures the
+    /// files from the catalog properties alone; an Azure run needs the backend, as the ingest
+    /// binary passes it.
+    async fn build_io_handle(&self) -> IoHandle {
+        match &self.account {
+            StorageAccount::S3 { .. } => IoHandle::noop(),
+            StorageAccount::Azure(azure) => IoHandle::from_config(None, Some(&StorageBackend::Azure(azure.clone())))
+                .await
+                .expect("io handle"),
+        }
+    }
+
+    /// The job-state storage of the run, under `jobs_prefix` of its bucket.
+    fn build_jobs_storage(&self, jobs_prefix: &str) -> JobsStorageConfig {
+        let storage = JobsStorageConfig {
+            bucket: BUCKET_NAME.to_string(),
+            prefix: jobs_prefix.to_string(),
+            ..JobsStorageConfig::with_default_prefix(jobs_prefix)
+        };
+        match &self.account {
+            StorageAccount::S3 {
+                endpoint,
+                access_key,
+                secret_key,
+            } => JobsStorageConfig {
+                endpoint: Some(endpoint.clone()),
+                access_key_id: Some(access_key.clone()),
+                secret_access_key: Some(secret_key.clone()),
+                ..storage
+            },
+            StorageAccount::Azure(azure) => JobsStorageConfig {
+                azure: Some(azure.clone()),
+                ..storage
+            },
+        }
     }
 }
 
@@ -155,7 +264,7 @@ pub(super) async fn write_wal_segments(
     segments: Vec<Vec<PreparedWalRowGroup>>,
 ) -> Arc<ParquetQueueReader> {
     let (bloom_filter_columns, column_encodings) = encodings;
-    let store = create_s3_object_store(&storage.endpoint, BUCKET_NAME).expect("wal object store");
+    let store = storage.build_wal_store();
     let queue_config = QueueConfig::new(base_path);
     let max_row_group_size = queue_config.common.max_row_group_size;
     let (write_tx, write_rx) = channel(queue_config.common.channel_capacity);
@@ -196,18 +305,16 @@ pub(super) async fn build_catalog(storage: &ObjectStorage, catalog_prefix: &str)
             warehouse: catalog_prefix.to_string(),
         },
         warehouse: BUCKET_NAME.to_string(),
-        properties: HashMap::from([
-            ("bucket".to_string(), BUCKET_NAME.to_string()),
-            ("region".to_string(), "us-east-1".to_string()),
-            ("endpoint".to_string(), storage.endpoint.clone()),
-            ("access_key_id".to_string(), storage.access_key.clone()),
-            ("secret_access_key".to_string(), storage.secret_key.clone()),
-        ]),
+        properties: storage.build_catalog_properties(),
         cache: None,
     };
-    let catalog = CatalogBuilder::from_config(&catalog_config, &IoHandle::noop(), CancellationToken::new())
-        .await
-        .expect("S3 catalog");
+    let catalog = CatalogBuilder::from_config(
+        &catalog_config,
+        &storage.build_io_handle().await,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("S3 catalog");
     catalog
         .create_namespace(&NamespaceIdent::new(ICEGATE_NAMESPACE.to_string()), HashMap::new())
         .await
@@ -256,14 +363,7 @@ pub(super) fn shift_config(storage: &ObjectStorage, jobs_prefix: &str) -> ShiftC
     let mut config = ShiftConfig::default();
     config.jobsmanager.worker_count = 4;
     config.jobsmanager.poll_interval_ms = 50;
-    config.jobsmanager.storage = JobsStorageConfig {
-        endpoint: Some(storage.endpoint.clone()),
-        bucket: BUCKET_NAME.to_string(),
-        prefix: jobs_prefix.to_string(),
-        access_key_id: Some(storage.access_key.clone()),
-        secret_access_key: Some(storage.secret_key.clone()),
-        ..JobsStorageConfig::with_default_prefix(jobs_prefix)
-    };
+    config.jobsmanager.storage = storage.build_jobs_storage(jobs_prefix);
     config
 }
 
@@ -330,7 +430,7 @@ struct LogsShiftRun {
     catalog: Arc<dyn Catalog>,
     ident: TableIdent,
     /// The job state the shifter keeps, for a reader of it.
-    jobs_storage: S3Config,
+    jobs_storage: JobStateStoreConfig,
     handle: ShifterHandle,
 }
 
@@ -367,8 +467,8 @@ async fn start_logs_shifter(storage: &ObjectStorage, run_id: &str) -> LogsShiftR
     let (catalog, ident) = create_logs_table(storage, &format!("catalog-{run_id}")).await;
 
     let config = shift_config(storage, &format!("jobs-{run_id}"));
-    let jobs_storage = config.jobsmanager.to_s3_config().expect("job state storage");
-    let reader_storage = config.jobsmanager.to_s3_config().expect("job state storage");
+    let jobs_storage = config.jobsmanager.to_store_config().expect("job state storage");
+    let reader_storage = config.jobsmanager.to_store_config().expect("job state storage");
     let jobs = &[ShiftJobSpec {
         job_name: "shift_logs",
         topic: LOGS_TOPIC,
@@ -474,6 +574,45 @@ async fn the_production_shifter_commits_every_tenant_of_the_wal_in_sort_key_orde
     }
 }
 
+/// The same iteration over Azure Blob Storage: the WAL, the catalog root, the table files and the
+/// job state all live in one blob container. Every tenant still reaches Iceberg exactly once in
+/// sort-key order, and the commit task's completion is read back from the job state on Azure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_production_shifter_over_azure_blob_storage_commits_every_tenant_and_its_job_state() {
+    let storage = start_azure_storage().await;
+    let run_id = Uuid::new_v4().simple().to_string();
+    let shift_run = start_logs_shifter(&storage, &run_id).await;
+
+    let committed_offset = wait_for_committed_offset(&shift_run.catalog, &shift_run.ident).await;
+    let reader = shift_run.jobs_storage.connect_reader().await.expect("job state reader");
+    let job_run = wait_for_completed_commit_task(&reader, &JobCode::new("shift_logs")).await;
+    shift_run.handle.shutdown().await.expect("shut the shifter down");
+
+    assert_eq!(committed_offset, FIXTURE_LAST_OFFSET);
+    assert_eq!(
+        job_run
+            .tasks()
+            .filter(|task| task.code().as_str() == SHIFT_COMMIT_TASK_CODE)
+            .count(),
+        1,
+        "one iteration plans one commit task"
+    );
+    let table = shift_run
+        .catalog
+        .load_table(&shift_run.ident)
+        .await
+        .expect("load committed logs table");
+    let committed = read_committed_files(&table).await;
+    assert_eq!(
+        committed.iter().map(|file| file.tenant_id.as_str()).collect::<Vec<_>>(),
+        vec!["tenant-a", "tenant-b"],
+        "the fan-out must commit one file per tenant"
+    );
+    for file in &committed {
+        assert_eq!(file.row_bodies, expected_row_bodies(&file.tenant_id));
+    }
+}
+
 /// The commit task names itself in the snapshot it writes and records that snapshot's id in its
 /// baggage, so the snapshot leads to the task that wrote it and the task to its snapshot. The
 /// commit task's baggage also holds what the plan task defined it with: the run and the table.
@@ -524,7 +663,7 @@ async fn assert_commit_snapshot_and_task_traces(span_exporter: &InMemorySpanExpo
     let storage = start_object_storage().await;
     let run_id = Uuid::new_v4().simple().to_string();
     let shift_run = start_logs_shifter(&storage, &run_id).await;
-    let reader = JobStateReader::s3(shift_run.jobs_storage).await.expect("job state reader");
+    let reader = shift_run.jobs_storage.connect_reader().await.expect("job state reader");
 
     let job_run = wait_for_completed_commit_task(&reader, &JobCode::new("shift_logs")).await;
     shift_run.handle.shutdown().await.expect("shut the shifter down");
@@ -959,7 +1098,7 @@ async fn run_operations_shifter(
     run_id: &str,
 ) -> u64 {
     let config = shift_config(storage, &format!("jobs-{run_id}"));
-    let jobs_storage = config.jobsmanager.to_s3_config().expect("job state storage");
+    let jobs_storage = config.jobsmanager.to_store_config().expect("job state storage");
     let jobs = &[ShiftJobSpec {
         job_name: "shift_operations",
         topic: OPERATIONS_TOPIC,

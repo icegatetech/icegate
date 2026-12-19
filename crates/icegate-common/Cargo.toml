@@ -15,7 +15,17 @@ repository = { workspace = true }
 workspace = true
 
 [features]
-testing = ["test-harness", "testcontainers", "aws-config", "aws-sdk-s3", "opentelemetry_sdk/testing"]
+testing = [
+    "test-harness",
+    "testcontainers",
+    "aws-config",
+    "aws-sdk-s3",
+    "dep:reqwest",
+    "dep:hmac",
+    "dep:sha2",
+    "dep:base64",
+    "opentelemetry_sdk/testing",
+]
 # Harness helpers for draining a spawned server task. tokio-only, so a test or
 # benchmark that needs them does not also build the testcontainers/S3 stack.
 test-harness = []
@@ -102,6 +112,11 @@ opentelemetry-otlp = { workspace = true }
 testcontainers = { workspace = true, optional = true }
 aws-config = { workspace = true, optional = true }
 aws-sdk-s3 = { workspace = true, optional = true }
+# Signing the request that creates an Azurite blob container (feature `testing`).
+reqwest = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Self-reference with `testing` enabled so integration tests under `tests/`

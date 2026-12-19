@@ -496,8 +496,10 @@ impl PricingRunner {
         // storage S3 latency / cache hits), mirroring GcRunner: binds to the global
         // meter installed by `MetricsRuntime`; inert when metrics are disabled (no
         // provider set).
-        let manager = JobsManager::builder()
-            .s3(config.jobsmanager.to_s3_config(PRICING_CONFIG_BLOCK)?)
+        let manager = config
+            .jobsmanager
+            .to_store_config(PRICING_CONFIG_BLOCK)?
+            .attach_to(JobsManager::builder())
             .workers(config.jobsmanager.worker_count)
             .poll_interval(Duration::from_millis(config.jobsmanager.poll_interval_ms))
             .metrics(Arc::new(OtelMetrics::new(&opentelemetry::global::meter(

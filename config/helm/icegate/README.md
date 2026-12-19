@@ -73,6 +73,14 @@ endpoint and set credentials. S3 addressing is derived from the endpoint by defa
 path-style for S3-compatible endpoints, virtual-hosted on AWS S3 — so leave
 `catalog.s3.pathStyleAccess` unset unless you need to overrule that.
 
+## Running against Azure Blob Storage
+
+Set `storage.azure.endpoint` and `storage.azure.accountName`, and keep the account key
+in a Secret named by `azure.existingSecret`, under the key `azure-storage-account-key`.
+Every component then keeps its table files, WAL, catalog root and job state in that
+account. The bucket names in the values name blob containers, which must exist before
+the release starts.
+
 ## Using an external Iceberg REST catalog
 
 Set `catalog.backend` to `rest` and give `catalog.rest.uri` the catalog's address. The
@@ -117,6 +125,7 @@ an image pinned by digest (`icegate-ingest@sha256:...`) verifies the same way.
 |-----|------|---------|-------------|
 | aws.existingSecret | string | `""` |  |
 | aws.region | string | `"us-east-1"` |  |
+| azure.existingSecret | string | `""` |  |
 | catalog.backend | string | `"s3"` |  |
 | catalog.glue.catalogId | string | `""` |  |
 | catalog.properties | object | `{}` |  |
@@ -556,6 +565,8 @@ an image pinned by digest (`icegate-ingest@sha256:...`) verifies the same way.
 | serviceMonitor.interval | string | `"30s"` |  |
 | serviceMonitor.labels | object | `{}` |  |
 | serviceMonitor.scrapeTimeout | string | `"10s"` |  |
+| storage.azure.accountName | string | `""` |  |
+| storage.azure.endpoint | string | `""` |  |
 | storage.s3.bucket | string | `"warehouse"` |  |
 | storage.s3.endpoint | string | `""` |  |
 | storage.s3.region | string | `"us-east-1"` |  |

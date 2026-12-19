@@ -29,11 +29,11 @@ use object_store_opendal::OpendalStore;
 use opendal::Operator;
 use opendal::services::S3Config;
 
-use super::base_path::{is_local_base_path, strip_s3_scheme};
+use super::base_path::{is_local_base_path, split_azure_location, strip_s3_scheme};
 use super::builder::{ObjectStoreWithPath, create_local_store, create_memory_store};
 use super::config::StorageBackend;
 use super::credentials::{StaticCredentials, discard_blank_value};
-use super::icegate_s3::build_s3_operator;
+use super::icegate_s3::{build_azblob_operator, build_s3_operator};
 use super::layers::{StorageLayers, StorageLayersConfig};
 use crate::error::{CommonError, Result};
 
@@ -201,17 +201,19 @@ impl OperatorRegistry {
     /// `from_opendal_error`), and [`CommonError::ObjectStore`] if a local store
     /// cannot be opened.
     pub fn resolve_object_store(&self, base_path: &str) -> Result<ObjectStoreWithPath> {
-        let Some(bucket_and_prefix) = strip_s3_scheme(base_path) else {
+        let (bucket, prefix) = if let Some(container_and_key) = split_azure_location(base_path) {
+            container_and_key
+        } else if let Some(bucket_and_prefix) = strip_s3_scheme(base_path) {
+            bucket_and_prefix
+                .split_once('/')
+                .map_or_else(|| (bucket_and_prefix, ""), |(bucket, prefix)| (bucket, prefix))
+        } else {
             return if is_local_base_path(base_path) {
                 create_local_store(base_path)
             } else {
                 Ok(create_memory_store(base_path))
             };
         };
-
-        let (bucket, prefix) = bucket_and_prefix
-            .split_once('/')
-            .map_or_else(|| (bucket_and_prefix, ""), |(bucket, prefix)| (bucket, prefix));
 
         let config = S3ConfigKey::new(self.s3_config()?);
         // Scoped so the cache entry is released before the caller gets the
@@ -262,8 +264,15 @@ impl OperatorRegistry {
     }
 
     /// Build an operator for `bucket` with the full layer stack, and report it.
+    ///
+    /// With an Azure backend the bucket names the blob container and `config`
+    /// is not used: the account key of the backend signs every request.
     fn build_operator(&self, config: &S3Config, bucket: &str) -> iceberg::Result<CachedOperator> {
-        let operator = self.layers.wrap_operator(build_s3_operator(config, bucket)?);
+        let bare_operator = match &self.backend {
+            Some(StorageBackend::Azure(azure_config)) => build_azblob_operator(azure_config, bucket)?,
+            _ => build_s3_operator(config, bucket)?,
+        };
+        let operator = self.layers.wrap_operator(bare_operator);
 
         // Counted here rather than read off the map: the entry that triggered
         // this build is held, and asking the map for its length would wait on

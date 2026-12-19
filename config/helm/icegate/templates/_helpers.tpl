@@ -193,6 +193,10 @@ properties:
   {{- with .Values.catalog.s3.codec }}
   codec: {{ . | quote }}
   {{- end }}
+  {{- with .Values.storage.azure.endpoint }}
+  azure.endpoint: {{ . | quote }}
+  azure.account-name: {{ $.Values.storage.azure.accountName | quote }}
+  {{- end }}
   {{- if not (kindIs "invalid" .Values.catalog.s3.pathStyleAccess) }}
   s3.path-style-access: {{ .Values.catalog.s3.pathStyleAccess | quote }}
   {{- end }}
@@ -212,6 +216,11 @@ Produces the YAML tagged union: `!s3 { bucket, region, endpoint? }`.
 Callers must use `nindent N` to place at the correct indentation level.
 */}}
 {{- define "icegate.storageYaml" -}}
+{{- if .Values.storage.azure.endpoint -}}
+backend: !azure
+  endpoint: {{ .Values.storage.azure.endpoint | quote }}
+  account_name: {{ required "storage.azure.accountName is required when storage.azure.endpoint is set" .Values.storage.azure.accountName | quote }}
+{{- else -}}
 backend: !s3
   bucket: {{ .Values.storage.s3.bucket }}
   region: {{ .Values.storage.s3.region }}
@@ -219,22 +228,33 @@ backend: !s3
   endpoint: {{ .Values.storage.s3.endpoint }}
 {{- end }}
 {{- end }}
+{{- end }}
 
 {{/*
-Render the `endpoint` line of a job-storage block (zero-indented), or nothing.
+Render where a job-storage block's store is (zero-indented): the `azure` block, the
+`endpoint` line, or nothing.
 
-The block's own `endpoint` wins over `storage.s3.endpoint`. When both are empty the key
-is left out rather than rendered as `endpoint: ""`: an absent endpoint is how the
-services are told to use the regional AWS endpoint.
+When `storage.azure.endpoint` is set the job state lives in that Azure account, the
+block's `bucket` naming the container, and the account key comes from the environment
+(`azure.existingSecret`). Otherwise the block's own `endpoint` wins over
+`storage.s3.endpoint`, and when both are empty the key is left out rather than rendered
+as `endpoint: ""`: an absent endpoint is how the services are told to use the regional
+AWS endpoint.
 
 Call it as `with include ...` and print `.` under it, so that the empty result adds no
 line.
 
-Usage: include "icegate.jobsStorageEndpointYaml" (dict "context" . "storage" .Values.ingest.shift.jobsmanager.storage)
+Usage: include "icegate.jobsStorageLocationYaml" (dict "context" . "storage" .Values.ingest.shift.jobsmanager.storage)
 */}}
-{{- define "icegate.jobsStorageEndpointYaml" -}}
+{{- define "icegate.jobsStorageLocationYaml" -}}
+{{- with .context.Values.storage.azure.endpoint -}}
+azure:
+  endpoint: {{ . | quote }}
+  account_name: {{ required "storage.azure.accountName is required when storage.azure.endpoint is set" $.context.Values.storage.azure.accountName | quote }}
+{{- else -}}
 {{- with .storage.endpoint | default .context.Values.storage.s3.endpoint -}}
 endpoint: {{ . | quote }}
+{{- end }}
 {{- end }}
 {{- end }}
 
@@ -288,7 +308,7 @@ jobs:
     {{- range $services }}
     - label: {{ .label | quote }}
       storage:
-        {{- with include "icegate.jobsStorageEndpointYaml" (dict "context" $ "storage" .storage) }}
+        {{- with include "icegate.jobsStorageLocationYaml" (dict "context" $ "storage" .storage) }}
         {{- . | nindent 8 }}
         {{- end }}
         bucket: {{ .storage.bucket | quote }}
@@ -695,6 +715,13 @@ Render AWS credential env vars from an existing Secret.
 Usage: include "icegate.awsEnv" .
 */}}
 {{- define "icegate.awsEnv" -}}
+{{- with .Values.azure.existingSecret }}
+- name: AZURE_STORAGE_ACCOUNT_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ . }}
+      key: azure-storage-account-key
+{{- end }}
 {{- if .Values.aws.existingSecret }}
 - name: AWS_ACCESS_KEY_ID
   valueFrom:

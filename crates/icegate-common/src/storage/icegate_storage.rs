@@ -22,6 +22,8 @@ use opendal::Operator;
 use opendal::services::S3Config;
 use serde::{Deserialize, Serialize};
 
+use super::base_path::split_azure_location;
+use super::config::StorageBackend;
 use super::icegate_s3::{from_opendal_error, parse_s3_bucket, s3_config_parse};
 use super::layers::StorageLayersConfig;
 use super::registry::{OperatorRegistry, S3ConfigKey};
@@ -142,6 +144,11 @@ impl IceGateStorage {
                 config,
                 registry,
             } => {
+                // An `abfss://` location names its container directly; the
+                // operator for it is whatever backend the registry was built for.
+                if let Some((container, key)) = split_azure_location(path) {
+                    return Ok((registry.resolve_operator(config, container)?, key));
+                }
                 let bucket = parse_s3_bucket(path)?;
                 let prefix = format!("{configured_scheme}://{bucket}/");
 
@@ -331,6 +338,10 @@ pub struct IceGateStorageFactory {
     /// warehouses registers no instruments and spawns no sweep task.
     #[serde(skip)]
     registry: Arc<OnceLock<Arc<OperatorRegistry>>>,
+    /// The component's storage backend. Only an Azure backend changes what the
+    /// registry builds: its operators then address blob containers.
+    #[serde(skip)]
+    backend: Option<StorageBackend>,
 }
 
 impl IceGateStorageFactory {
@@ -340,7 +351,16 @@ impl IceGateStorageFactory {
         Self {
             layers,
             registry: Arc::new(OnceLock::new()),
+            backend: None,
         }
+    }
+
+    /// Build every operator for `backend`, the storage backend of the
+    /// component. Must be set before the first storage is built.
+    #[must_use]
+    pub fn with_backend(mut self, backend: Option<&StorageBackend>) -> Self {
+        self.backend = backend.cloned();
+        self
     }
 
     /// Return this factory's operator registry, building it on first use.
@@ -351,9 +371,10 @@ impl IceGateStorageFactory {
     fn resolve_registry(&self) -> Arc<OperatorRegistry> {
         self.registry
             .get_or_init(|| {
-                // No backend: an Iceberg storage carries the S3 configuration
-                // its `FileIO` was built with, and never resolves by path.
-                Arc::new(OperatorRegistry::new(&self.layers, None))
+                // An Iceberg storage carries the S3 configuration its `FileIO`
+                // was built with and never resolves by path, so the backend
+                // only matters when it moves the operators to Azure.
+                Arc::new(OperatorRegistry::new(&self.layers, self.backend.as_ref()))
             })
             .clone()
     }
