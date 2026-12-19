@@ -120,16 +120,31 @@ pub fn format_warehouse_uri(bucket: &str, warehouse: &str) -> String {
 }
 
 /// Format the warehouse URI of an Azure root,
-/// `abfss://{container}@{account_name}.dfs.core.windows.net[/{warehouse}]`.
+/// `abfss://{container}@{account_name}.dfs.{suffix}[/{warehouse}]`.
 ///
 /// Table locations are derived from it, so engines that read the tables from
-/// outside `IceGate` resolve them against the account itself. `IceGate` reads
-/// only the container and key back; the configured endpoint, which may be an
-/// emulator, decides where requests go.
+/// outside `IceGate` resolve them against the account itself. The DNS suffix
+/// is the one of `endpoint` when it is `{account_name}.blob.{suffix}`, so a
+/// sovereign cloud keeps its own; any other endpoint, such as an emulator's,
+/// announces the public cloud's `core.windows.net`. `IceGate` reads only the
+/// container and key back; the configured endpoint decides where requests go.
 #[must_use]
-pub fn format_azure_warehouse_uri(container: &str, account_name: &str, warehouse: &str) -> String {
+pub fn format_azure_warehouse_uri(container: &str, azure: &AzureBlobCatalogConfig, warehouse: &str) -> String {
     let warehouse = warehouse.trim_matches('/');
-    let root = format!("abfss://{container}@{account_name}.dfs.core.windows.net");
+    let account_name = azure.account_name.as_str();
+    let endpoint_host = azure
+        .endpoint
+        .split_once("://")
+        .map_or(azure.endpoint.as_str(), |(_scheme, rest)| rest)
+        .split(['/', ':'])
+        .next()
+        .unwrap_or_default();
+    let dns_suffix = endpoint_host
+        .strip_prefix(account_name)
+        .and_then(|rest| rest.strip_prefix(".blob."))
+        .filter(|suffix| !suffix.is_empty())
+        .unwrap_or("core.windows.net");
+    let root = format!("abfss://{container}@{account_name}.dfs.{dns_suffix}");
     if warehouse.is_empty() {
         root
     } else {
@@ -262,7 +277,7 @@ impl S3CatalogConfig {
     pub fn format_warehouse_uri(&self) -> String {
         self.azure.as_ref().map_or_else(
             || format_warehouse_uri(&self.bucket, &self.warehouse),
-            |azure| format_azure_warehouse_uri(&self.bucket, &azure.account_name, &self.warehouse),
+            |azure| format_azure_warehouse_uri(&self.bucket, azure, &self.warehouse),
         )
     }
 }
@@ -617,6 +632,20 @@ mod tests {
         assert_eq!(
             config.format_warehouse_uri(),
             "abfss://icegate@devstoreaccount1.dfs.core.windows.net/catalog"
+        );
+    }
+
+    #[test]
+    fn an_azure_root_keeps_the_dns_suffix_of_its_endpoint() {
+        let azure = AzureBlobCatalogConfig {
+            endpoint: "https://acct.blob.core.chinacloudapi.cn/".to_string(),
+            account_name: "acct".to_string(),
+            account_key: "key".to_string(),
+        };
+
+        assert_eq!(
+            format_azure_warehouse_uri("icegate", &azure, "catalog"),
+            "abfss://icegate@acct.dfs.core.chinacloudapi.cn/catalog"
         );
     }
 

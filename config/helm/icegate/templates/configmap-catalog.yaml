@@ -1,6 +1,9 @@
 {{- if and .Values.catalogServer.enabled (ne .Values.catalog.backend "s3") -}}
 {{- fail "catalogServer.enabled requires catalog.backend=s3: the catalog REST server supports only the S3 catalog" -}}
 {{- end -}}
+{{- if and .Values.catalogServer.enabled (.Values.storage.azure | default dict).endpoint -}}
+{{- fail "catalogServer.enabled cannot be combined with storage.azure.endpoint: the catalog REST server reads its root from S3 only" -}}
+{{- end -}}
 {{- if .Values.catalogServer.enabled -}}
 apiVersion: v1
 kind: ConfigMap

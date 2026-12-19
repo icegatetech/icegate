@@ -461,7 +461,7 @@ impl CatalogBuilder {
 
 /// Read the Azure Blob root of an S3-protocol catalog from `catalog.properties`.
 ///
-/// Returns `None` when no `azure.endpoint` is set, so the root stays on S3.
+/// Returns `None` when `azure.endpoint` is unset or blank, so the root stays on S3.
 /// `environment_account_key` is the value of [`AZURE_ACCOUNT_KEY_ENV`], used
 /// when the properties leave the key out; the caller reads it, so this stays a
 /// pure function of its inputs.
@@ -474,16 +474,18 @@ fn read_azure_catalog_config(
     properties: &HashMap<String, String>,
     environment_account_key: Option<String>,
 ) -> Result<Option<AzureBlobCatalogConfig>> {
-    let Some(endpoint) = properties.get("azure.endpoint") else {
+    // A blank value counts as absent, so a template that renders `key: ""` is refused here
+    // instead of failing later at the first request.
+    let read_property = |key: &str| properties.get(key).filter(|value| !value.trim().is_empty());
+    let Some(endpoint) = read_property("azure.endpoint") else {
         return Ok(None);
     };
     let read_required = |key: &str| {
-        properties
-            .get(key)
+        read_property(key)
             .cloned()
             .ok_or_else(|| CommonError::Config(format!("S3 catalog: `azure.endpoint` is set but `{key}` is missing")))
     };
-    let account_key = match properties.get("azure.account-key") {
+    let account_key = match read_property("azure.account-key") {
         Some(account_key) => account_key.clone(),
         None => environment_account_key.ok_or_else(|| {
             CommonError::Config(format!(
@@ -689,6 +691,22 @@ mod tests {
                 "http://127.0.0.1:10000/devstoreaccount1".to_string(),
             ),
             ("azure.account-name".to_string(), "devstoreaccount1".to_string()),
+        ]);
+        assert!(matches!(
+            read_azure_catalog_config(&properties, None),
+            Err(CommonError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn azure_catalog_root_refuses_a_blank_account_name() {
+        let properties = HashMap::from([
+            (
+                "azure.endpoint".to_string(),
+                "http://127.0.0.1:10000/devstoreaccount1".to_string(),
+            ),
+            ("azure.account-name".to_string(), " ".to_string()),
+            ("azure.account-key".to_string(), "a2V5".to_string()),
         ]);
         assert!(matches!(
             read_azure_catalog_config(&properties, None),

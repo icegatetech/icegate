@@ -4,6 +4,8 @@
 # because a REST reader pointed at a different root would serve an empty
 # catalog rather than fail. Credentials are inline for the same reason they are
 # inline in query.yaml: the catalog's S3 client is a separate path from storage.
+# The server reads an S3 root only: a stack switched to Azure storage leaves
+# this catalog on S3, so its readers do not see the Azure tables.
 http:
   host: 0.0.0.0
   port: 8181
