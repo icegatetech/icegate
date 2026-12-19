@@ -431,6 +431,7 @@ impl CatalogBuilder {
             )?,
             ..S3CatalogConfig::default()
         };
+        validate_root_store(s3_config.azure.as_ref(), io_cache.backend.as_ref())?;
         let file_io = FileIOBuilder::new(io_cache.storage_factory())
             .with_props(build_file_io_props(&config.properties, &s3_config))
             .build();
@@ -498,6 +499,45 @@ fn read_azure_catalog_config(
         account_name: read_required("azure.account-name")?,
         account_key,
     }))
+}
+
+/// Refuse a catalog root kept in a different store from the component's table files.
+///
+/// The catalog derives table locations from its own root, while the component reads them
+/// through its storage backend and ignores the host of an `abfss://` location, so a root and
+/// a backend naming different stores would leave the root apart from the tables it lists. A
+/// handle without a backend, as a catalog-only tool builds, has nothing to compare against.
+///
+/// # Errors
+///
+/// Returns `CommonError::Config` when exactly one of the root and the backend is on Azure, or
+/// when both are but name different accounts or endpoints.
+fn validate_root_store(root_account: Option<&AzureBlobCatalogConfig>, backend: Option<&StorageBackend>) -> Result<()> {
+    match (root_account, backend) {
+        (_, None)
+        | (None, Some(StorageBackend::S3(_) | StorageBackend::Memory | StorageBackend::FileSystem { .. })) => Ok(()),
+        (Some(root_account), Some(StorageBackend::Azure(storage_account))) => {
+            let is_same_account = root_account.account_name == storage_account.account_name
+                && root_account.endpoint.trim_end_matches('/') == storage_account.endpoint.trim_end_matches('/');
+            if is_same_account {
+                Ok(())
+            } else {
+                Err(CommonError::Config(format!(
+                    "S3 catalog: the root's Azure account `{}` at `{}` differs from the storage backend's `{}` at `{}`",
+                    root_account.account_name,
+                    root_account.endpoint,
+                    storage_account.account_name,
+                    storage_account.endpoint
+                )))
+            }
+        }
+        (Some(_), Some(StorageBackend::S3(_) | StorageBackend::Memory | StorageBackend::FileSystem { .. })) => Err(
+            CommonError::Config("S3 catalog: `azure.endpoint` is set but the storage backend is not azure".to_string()),
+        ),
+        (None, Some(StorageBackend::Azure(_))) => Err(CommonError::Config(
+            "S3 catalog: the storage backend is azure but catalog.properties sets no `azure.endpoint`".to_string(),
+        )),
+    }
 }
 
 /// Assemble the `FileIO` properties for tables the S3 catalog returns.
@@ -696,6 +736,38 @@ mod tests {
             read_azure_catalog_config(&properties, None),
             Err(CommonError::Config(_))
         ));
+    }
+
+    #[test]
+    fn catalog_root_must_live_in_the_store_of_the_storage_backend() {
+        let root_account = AzureBlobCatalogConfig {
+            endpoint: "http://127.0.0.1:10000/devstoreaccount1/".to_string(),
+            account_name: "devstoreaccount1".to_string(),
+            account_key: "a2V5".to_string(),
+        };
+        let azure_backend = |account_name: &str| {
+            StorageBackend::Azure(crate::storage::AzureBlobConfig {
+                endpoint: "http://127.0.0.1:10000/devstoreaccount1".to_string(),
+                account_name: account_name.to_string(),
+                account_key: "a2V5".to_string(),
+            })
+        };
+        let non_azure_backend = StorageBackend::Memory;
+
+        assert!(validate_root_store(Some(&root_account), None).is_ok());
+        assert!(validate_root_store(None, Some(&non_azure_backend)).is_ok());
+        assert!(validate_root_store(Some(&root_account), Some(&azure_backend("devstoreaccount1"))).is_ok());
+
+        for (root, backend) in [
+            (Some(&root_account), non_azure_backend),
+            (None, azure_backend("devstoreaccount1")),
+            (Some(&root_account), azure_backend("otheraccount")),
+        ] {
+            assert!(
+                matches!(validate_root_store(root, Some(&backend)), Err(CommonError::Config(_))),
+                "{backend:?}"
+            );
+        }
     }
 
     #[test]

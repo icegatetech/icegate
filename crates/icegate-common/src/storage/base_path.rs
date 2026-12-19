@@ -24,7 +24,7 @@ pub fn strip_s3_scheme(base_path: &str) -> Option<&str> {
 }
 
 /// URI scheme of Azure Data Lake Storage Gen2 locations.
-const AZURE_SCHEME: &str = "abfss://";
+pub(super) const AZURE_SCHEME: &str = "abfss://";
 
 /// Split an `abfss://<container>@<account host>/<key>` location into its
 /// container and key.

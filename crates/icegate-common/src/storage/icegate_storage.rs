@@ -22,7 +22,6 @@ use opendal::Operator;
 use opendal::services::S3Config;
 use serde::{Deserialize, Serialize};
 
-use super::base_path::split_azure_location;
 use super::config::StorageBackend;
 use super::icegate_s3::{from_opendal_error, parse_s3_bucket, s3_config_parse};
 use super::layers::StorageLayersConfig;
@@ -145,8 +144,11 @@ impl IceGateStorage {
                 registry,
             } => {
                 // An `abfss://` location names its container directly; the
-                // operator for it is whatever backend the registry was built for.
-                if let Some((container, key)) = split_azure_location(path) {
+                // registry refuses one unless its backend is Azure.
+                let azure_location = registry
+                    .split_azure_location(path)
+                    .map_err(|error| Error::new(ErrorKind::DataInvalid, error.to_string()))?;
+                if let Some((container, key)) = azure_location {
                     return Ok((registry.resolve_operator(config, container)?, key));
                 }
                 let bucket = parse_s3_bucket(path)?;

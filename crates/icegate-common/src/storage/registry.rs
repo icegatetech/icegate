@@ -29,7 +29,7 @@ use object_store_opendal::OpendalStore;
 use opendal::Operator;
 use opendal::services::S3Config;
 
-use super::base_path::{is_local_base_path, split_azure_location, strip_s3_scheme};
+use super::base_path::{AZURE_SCHEME, is_local_base_path, split_azure_location, strip_s3_scheme};
 use super::builder::{ObjectStoreWithPath, create_local_store, create_memory_store};
 use super::config::StorageBackend;
 use super::credentials::{StaticCredentials, discard_blank_value};
@@ -195,13 +195,14 @@ impl OperatorRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`CommonError::Config`] if the AWS credentials are only
+    /// Returns [`CommonError::Config`] for an `abfss://` path the backend cannot serve (see
+    /// [`Self::split_azure_location`]) or if the AWS credentials are only
     /// partially configured, [`CommonError::Iceberg`] if `OpenDAL` rejects the
     /// S3 configuration (the rejection reaches the caller through
     /// `from_opendal_error`), and [`CommonError::ObjectStore`] if a local store
     /// cannot be opened.
     pub fn resolve_object_store(&self, base_path: &str) -> Result<ObjectStoreWithPath> {
-        let (bucket, prefix) = if let Some(container_and_key) = split_azure_location(base_path) {
+        let (bucket, prefix) = if let Some(container_and_key) = self.split_azure_location(base_path)? {
             container_and_key
         } else if let Some(bucket_and_prefix) = strip_s3_scheme(base_path) {
             bucket_and_prefix
@@ -238,6 +239,30 @@ impl OperatorRegistry {
     /// Returns an error if `OpenDAL` rejects the S3 configuration.
     pub(crate) fn resolve_operator(&self, config: &S3ConfigKey, bucket: &str) -> iceberg::Result<Operator> {
         Ok(self.resolve_cached_operator(config, bucket)?.operator.clone())
+    }
+
+    /// Split an `abfss://` `location` into its container and key; `None` for any other
+    /// scheme.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommonError::Config`] for an `abfss://` location when the backend is not
+    /// Azure, since its container would otherwise be read as a bucket of another store, and
+    /// for one that names no container.
+    pub(crate) fn split_azure_location<'a>(&self, location: &'a str) -> Result<Option<(&'a str, &'a str)>> {
+        if !location.starts_with(AZURE_SCHEME) {
+            return Ok(None);
+        }
+        if !matches!(self.backend, Some(StorageBackend::Azure(_))) {
+            return Err(CommonError::Config(format!(
+                "`{location}` is an Azure Blob location, but the storage backend is not azure"
+            )));
+        }
+        split_azure_location(location).map(Some).ok_or_else(|| {
+            CommonError::Config(format!(
+                "`{location}` names no container: expected abfss://<container>@<host>/<key>"
+            ))
+        })
     }
 
     /// Return the cache entry for `(config, bucket)`, building it on first use.
@@ -716,6 +741,16 @@ mod tests {
         let (_, memory_prefix) = registry.resolve_object_store("memory://table").expect("memory store");
 
         assert_eq!(memory_prefix, "memory://table");
+        assert_eq!(registry.operator_count(), 0);
+    }
+
+    #[test]
+    fn an_azure_location_is_refused_unless_the_backend_is_azure() {
+        let registry = OperatorRegistry::new(&StorageLayersConfig::default(), None);
+
+        let result = registry.resolve_object_store("abfss://warehouse@account.dfs.core.windows.net/wal");
+
+        assert!(matches!(result, Err(CommonError::Config(_))));
         assert_eq!(registry.operator_count(), 0);
     }
 }

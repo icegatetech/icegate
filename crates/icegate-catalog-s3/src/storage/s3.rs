@@ -24,6 +24,9 @@ const CATALOG_SEGMENT: &str = "catalog";
 pub(crate) struct S3CatalogStorage {
     store: Arc<dyn ObjectStore>,
     bucket: String,
+    /// Whether the root lives in Azure Blob Storage, the only store an `abfss://` location
+    /// may name.
+    is_azure_root: bool,
     root_path: Path,
     root_codec: Arc<dyn CatalogCodec>,
     retrier: Retrier,
@@ -54,6 +57,7 @@ impl S3CatalogStorage {
         Ok(Self {
             store,
             bucket: config.bucket.clone(),
+            is_azure_root: config.azure.is_some(),
             root_path,
             root_codec,
             retrier,
@@ -168,12 +172,13 @@ impl S3CatalogStorage {
         self.run_with_retry(|| self.put_unconditional_inner(path, data.clone())).await
     }
 
-    fn parse_s3_location(location: &str, expected_bucket: &str) -> Result<Path> {
-        // `s3://<bucket>/<key>` or `abfss://<container>@<host>/<key>`; the host
-        // of an Azure location is not checked, the configured endpoint serves it.
+    fn parse_s3_location(location: &str, expected_bucket: &str, is_azure_root: bool) -> Result<Path> {
+        // `s3://<bucket>/<key>` or, for an Azure root only, `abfss://<container>@<host>/<key>`;
+        // the host of an Azure location is not checked, the configured endpoint serves it. An
+        // S3 root refuses `abfss://`: its container would be read as a bucket of another store.
         let (bucket, key) = if let Some(without_scheme) = location.strip_prefix("s3://") {
             without_scheme.split_once('/')
-        } else if let Some(without_scheme) = location.strip_prefix("abfss://") {
+        } else if let Some(without_scheme) = location.strip_prefix("abfss://").filter(|_| is_azure_root) {
             without_scheme
                 .split_once('/')
                 .and_then(|(authority, key)| authority.split_once('@').map(|(container, _host)| (container, key)))
@@ -241,7 +246,7 @@ impl CatalogStorage for S3CatalogStorage {
     }
 
     async fn read_table_metadata(&self, location: &str) -> Result<Arc<TableMetadata>> {
-        let path = Self::parse_s3_location(location, &self.bucket)?;
+        let path = Self::parse_s3_location(location, &self.bucket, self.is_azure_root)?;
         let (payload, _) = self
             .get_with_etag(&path, None)
             .await?
@@ -254,7 +259,7 @@ impl CatalogStorage for S3CatalogStorage {
     }
 
     async fn write_table_metadata(&self, location: &str, metadata: &TableMetadata) -> Result<()> {
-        let object_path = Self::parse_s3_location(location, &self.bucket)?;
+        let object_path = Self::parse_s3_location(location, &self.bucket, self.is_azure_root)?;
         let payload = serde_json::to_vec(metadata)
             .map(Bytes::from)
             .map_err(|error| Error::InvalidMetadata(format!("Failed to serialize metadata: {error}")))?;
@@ -417,6 +422,7 @@ mod tests {
         let path = S3CatalogStorage::parse_s3_location(
             "abfss://bucket@account.dfs.core.windows.net/catalog/tables/t/metadata/00001-uuid.json",
             "bucket",
+            true,
         )
         .expect("azure location");
 
@@ -425,9 +431,12 @@ mod tests {
 
     #[test]
     fn an_azure_location_in_another_container_is_rejected() {
-        let error =
-            S3CatalogStorage::parse_s3_location("abfss://other@account.dfs.core.windows.net/catalog/a.json", "bucket")
-                .expect_err("container mismatch must fail");
+        let error = S3CatalogStorage::parse_s3_location(
+            "abfss://other@account.dfs.core.windows.net/catalog/a.json",
+            "bucket",
+            true,
+        )
+        .expect_err("container mismatch must fail");
 
         assert!(matches!(error, Error::InvalidMetadata(_)));
     }
@@ -435,8 +444,20 @@ mod tests {
     #[test]
     fn an_azure_location_without_a_container_is_rejected() {
         let error =
-            S3CatalogStorage::parse_s3_location("abfss://account.dfs.core.windows.net/catalog/a.json", "bucket")
+            S3CatalogStorage::parse_s3_location("abfss://account.dfs.core.windows.net/catalog/a.json", "bucket", true)
                 .expect_err("missing container must fail");
+
+        assert!(matches!(error, Error::InvalidMetadata(_)));
+    }
+
+    #[test]
+    fn an_s3_root_refuses_an_azure_location() {
+        let error = S3CatalogStorage::parse_s3_location(
+            "abfss://bucket@account.dfs.core.windows.net/catalog/a.json",
+            "bucket",
+            false,
+        )
+        .expect_err("an S3 root must not read an Azure location");
 
         assert!(matches!(error, Error::InvalidMetadata(_)));
     }
