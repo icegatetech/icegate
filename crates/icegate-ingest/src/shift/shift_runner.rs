@@ -2106,7 +2106,11 @@ mod tests {
     #[tokio::test]
     async fn shift_segments_fails_fast_on_a_queue_read_error_and_skips_the_storage_write() {
         let queue_reader = Arc::new(FakeQueueReader {
-            batches_by_offset: HashMap::from([(1, vec![test_batch(1)]), (3, vec![test_batch(3)])]),
+            batches_by_offset: HashMap::from([
+                (1, vec![test_batch(1)]),
+                (2, vec![test_batch(2)]),
+                (3, vec![test_batch(3)]),
+            ]),
             delay_by_offset: HashMap::from([(1, Duration::from_millis(40)), (2, Duration::from_millis(5))]),
             fail_offset: Some(2),
             started_reads: None,
@@ -2148,6 +2152,11 @@ mod tests {
             panic!("queue read must fail");
         };
         assert_eq!(err.reason(), ShiftTaskFailureReason::QueueRead);
+        let error = err.into_error().to_string();
+        assert!(
+            error.contains("read failed for segment 2"),
+            "the failure must come from opening segment 2: {error}"
+        );
         assert_eq!(
             storage.write_calls.load(Ordering::SeqCst),
             0,

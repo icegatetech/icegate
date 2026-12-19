@@ -614,13 +614,13 @@ async fn run_services(
         },
     );
     let queue_reader = Arc::new(
-        ParquetQueueReader::with_metadata_entries_cache_capacity(
+        ParquetQueueReader::new(
             queue_config.common.base_path.clone(),
             queue_reader_store,
             queue_config.common.max_row_group_size,
-            queue_config.read.metadata_entries_cache_capacity,
         )?
-        .with_plan_segment_read_parallelism(shift_config.read.plan_segment_read_parallelism)?,
+        .with_plan_segment_read_parallelism(shift_config.read.plan_segment_read_parallelism)?
+        .with_metadata_cache_max_bytes(shift_config.read.metadata_cache_max_bytes),
     );
     let shift_metrics = metrics_runtime.as_ref().map_or_else(ShiftMetrics::new_disabled, |runtime| {
         ShiftMetrics::new(&runtime.meter())
