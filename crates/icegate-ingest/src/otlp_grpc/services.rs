@@ -203,9 +203,9 @@ impl TraceService for OtlpGrpcService {
         let (batch_opt, drops) = spans_result.map_err(|e| Status::from(GrpcError(e)))?;
         request_metrics.record_transform_duration(spans_transform_elapsed, SIGNAL_TRACES, STATUS_OK);
 
-        // Spans (authoritative) and operations (best-effort) are written with
-        // overlapping WAL acknowledgements; the operations leg can never fail or
-        // alter the traces response.
+        // Spans (authoritative) are written first and operations (best-effort)
+        // only after the spans ack; the operations leg can never fail or alter the
+        // traces response.
         let operations_metrics =
             OtlpRequestRecorder::new(&self.metrics, PROTOCOL_GRPC, SIGNAL_OPERATIONS, ENCODING_PROTOBUF);
         let payload = crate::wal::write_traces_with_operations_to_wal(

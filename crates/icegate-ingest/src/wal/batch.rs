@@ -262,8 +262,7 @@ async fn await_signal(
 /// Operations is a best-effort projection of spans (TRI-72): a transform, sort,
 /// enqueue, or ack failure must never fail or alter the authoritative traces
 /// response. Each failure path logs once, and `submit_signal`/`await_signal`
-/// record their own terminal metric, so this returns `()` and is safe to overlap
-/// with the spans ack via `join!`.
+/// record their own terminal metric, so this returns `()`.
 async fn run_operations_best_effort(
     write_channel: &WriteChannel,
     operations_metrics: &OtlpRequestRecorder<'_>,
@@ -305,17 +304,18 @@ async fn run_operations_best_effort(
     }
 }
 
-/// Write the authoritative spans batch and the best-effort operations batch to
-/// the WAL with overlapping acknowledgements. Shared by the HTTP and gRPC traces
-/// handlers, which derive both batches from the same OTLP traces request.
+/// Write the authoritative spans batch, then the best-effort operations batch, to
+/// the WAL. Shared by the HTTP and gRPC traces handlers, which derive both
+/// batches from the same OTLP traces request.
 ///
-/// Spans are submitted first (preserving WAL channel ordering), then the spans
-/// ack is awaited concurrently with the entire operations leg via `join!`. This
-/// collapses the two serial WAL flush round-trips into one: the response-critical
-/// latency drops from `spans_ack + operations_ack` to `max(spans_ack,
-/// operations_ack)`. Spans are authoritative — a spans transform, sort, enqueue,
-/// or ack failure fails the whole request. Operations are best-effort and can
-/// never fail or alter the traces response (see [`run_operations_best_effort`]).
+/// The operations batch is submitted only after the spans write is
+/// acknowledged. A failed spans write makes the client retry the whole request,
+/// so an operations row written alongside it would be stored twice, while the
+/// `operations` table holds one row per span. Spans are authoritative: a spans
+/// sort, enqueue, or ack failure fails the whole request and leaves the
+/// operations leg unsubmitted, which records an `error` status for it.
+/// Operations are best-effort and can never fail or alter the traces response
+/// (see [`run_operations_best_effort`]).
 ///
 /// `operations_result` is the operations transform outcome (`Err` when the
 /// transform itself failed, kept best-effort). The returned payload is derived
@@ -334,11 +334,7 @@ pub async fn write_traces_with_operations_to_wal(
     operations_result: Result<(Option<RecordBatch>, usize), IngestError>,
     wal_row_group_size: usize,
 ) -> Result<Option<(i64, String)>, IngestError> {
-    // Submit spans FIRST so the spans WriteRequest reaches the WAL channel before
-    // the operations one (preserves topic ordering) and so a full bounded channel
-    // can never gate the authoritative path behind the best-effort leg. A spans
-    // submit failure (sort/enqueue) is authoritative and fails the request.
-    let spans_submit = submit_signal(
+    let spans_payload = match submit_signal(
         write_channel,
         traces_metrics,
         spans_batch_opt,
@@ -348,16 +344,17 @@ pub async fn write_traces_with_operations_to_wal(
         SPANS_TOPIC,
         sort_spans,
     )
-    .await?;
+    .await
+    {
+        Ok(spans_submit) => await_signal(traces_metrics, spans_submit, SPANS_TOPIC).await,
+        Err(err) => Err(err),
+    };
 
-    // Overlap: await the authoritative spans ack concurrently with the entire
-    // best-effort operations leg (sort + enqueue + ack). `join!` runs both on the
-    // current task, so no spawn/`'static` bound is needed and the tracing span is
-    // retained; the operations leg never returns an error to gate the response.
-    let (spans_payload, ()) = tokio::join!(
-        await_signal(traces_metrics, spans_submit, SPANS_TOPIC),
-        run_operations_best_effort(write_channel, operations_metrics, operations_result, wal_row_group_size),
-    );
+    if spans_payload.is_ok() {
+        run_operations_best_effort(write_channel, operations_metrics, operations_result, wal_row_group_size).await;
+    } else {
+        operations_metrics.finish_error();
+    }
 
     spans_payload
 }
@@ -448,13 +445,21 @@ pub async fn write_metrics_batch_to_wal(
 mod tests {
     use icegate_common::{OPERATIONS_TOPIC, SPANS_TOPIC};
     use icegate_queue::{WriteResult, channel};
+    use opentelemetry::metrics::MeterProvider as _;
+    use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
     use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
     use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value::Value};
+    use opentelemetry_proto::tonic::metrics::v1::{
+        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric, number_data_point,
+    };
     use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 
     use super::*;
     use crate::error::IngestError;
-    use crate::infra::metrics::OtlpMetrics;
+    use crate::infra::metrics::{
+        OtlpMetrics,
+        test_support::{build_meter_provider, find_counter_total},
+    };
 
     /// One LLM span (carries `gen_ai.operation.name`) so the spans transform
     /// yields one row AND the operations projection yields one row.
@@ -510,13 +515,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn driver_submits_spans_before_operations_and_overlaps_acks() {
+    async fn driver_submits_operations_only_after_the_spans_ack() {
         let (tx, mut rx) = channel(2);
         let writer = tokio::spawn(async move {
             let mut topics = Vec::new();
             for _ in 0..2 {
                 let req = rx.recv().await.expect("write request");
                 topics.push(req.topic.clone());
+                // Give the driver a chance to submit more before this write is acked: an
+                // operations request queued now would be written even if the spans write failed.
+                tokio::task::yield_now().await;
+                assert!(rx.is_empty(), "nothing is submitted while the spans write is unacked");
                 let rows = req.row_groups.iter().map(|rg| rg.batch.num_rows()).sum::<usize>();
                 req.response_tx.send(WriteResult::success(1, rows, None)).expect("ack");
             }
@@ -599,6 +608,115 @@ mod tests {
             result.is_err(),
             "a spans WAL failure is authoritative and must fail the request"
         );
+    }
+
+    /// Answer the first write request on `rx` with a failed WAL write and hand back the topic it
+    /// named, then report whether any further request arrived before every sender was dropped.
+    fn fail_first_write(mut rx: icegate_queue::WriteReceiver) -> tokio::task::JoinHandle<(String, bool)> {
+        tokio::spawn(async move {
+            let req = rx.recv().await.expect("write request");
+            let topic = req.topic.clone();
+            req.response_tx
+                .send(WriteResult::failed("max retries exceeded on conflict", None))
+                .expect("failure reaches the request");
+            (topic, rx.recv().await.is_some())
+        })
+    }
+
+    fn requests_with_status(
+        exporter: &opentelemetry_sdk::metrics::InMemoryMetricExporter,
+        signal: &str,
+        status: &str,
+    ) -> u64 {
+        find_counter_total(
+            exporter,
+            "icegate_ingest_otlp_requests",
+            &[("signal", signal), ("status", status)],
+        )
+    }
+
+    /// A failed spans write makes the client retry the whole request, so the operations row
+    /// must not be written by the failed attempt: the retry would store it a second time.
+    #[tokio::test]
+    async fn driver_writes_no_operations_when_the_spans_wal_write_fails() {
+        let (provider, exporter) = build_meter_provider();
+        let metrics = OtlpMetrics::new(&provider.meter("test_traces_wal_failure"));
+        let (tx, rx) = channel(2);
+        let writer = fail_first_write(rx);
+
+        let ((spans_batch, _), (ops_batch, ops_drops)) = spans_and_operations();
+        let result = write_traces_with_operations_to_wal(
+            &tx,
+            &recorder(&metrics, "traces"),
+            &recorder(&metrics, "operations"),
+            spans_batch,
+            1,
+            Ok((ops_batch, ops_drops)),
+            4,
+        )
+        .await;
+        drop(tx);
+        let (topic, has_more_writes) = writer.await.expect("writer task");
+
+        let err = result.expect_err("a failed spans write fails the request");
+        assert!(matches!(err, IngestError::WalWrite(_)), "got {err:?}");
+        assert!(err.is_retryable());
+        assert_eq!(topic, SPANS_TOPIC);
+        assert!(!has_more_writes, "no operations write follows a failed spans write");
+
+        provider.force_flush().expect("flush metrics");
+        assert_eq!(requests_with_status(&exporter, "traces", "error"), 1);
+        assert_eq!(requests_with_status(&exporter, "traces", "partial"), 0);
+        assert_eq!(requests_with_status(&exporter, "operations", "error"), 1);
+    }
+
+    /// One gauge data point, so the metrics transform yields one row.
+    fn one_gauge_request() -> ExportMetricsServiceRequest {
+        ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![Metric {
+                        name: "queue_depth".to_string(),
+                        data: Some(metric::Data::Gauge(Gauge {
+                            data_points: vec![NumberDataPoint {
+                                time_unix_nano: 1_700_000_000_000_000_000,
+                                value: Some(number_data_point::Value::AsDouble(1.0)),
+                                ..Default::default()
+                            }],
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+    }
+
+    /// Transform drops on the request must not turn a failed WAL write into a partial success,
+    /// which the client would never retry.
+    #[tokio::test]
+    async fn metrics_write_returns_a_retryable_error_when_the_wal_write_fails() {
+        let (provider, exporter) = build_meter_provider();
+        let metrics = OtlpMetrics::new(&provider.meter("test_metrics_wal_failure"));
+        let (tx, rx) = channel(1);
+        let writer = fail_first_write(rx);
+        let tenant = crate::transform::test_support::test_tenant("tenant-a");
+        let (batch, _) =
+            crate::transform::metrics_to_record_batch(&one_gauge_request(), &tenant).expect("metrics transform");
+
+        let result = write_metrics_batch_to_wal(&tx, &recorder(&metrics, "metrics"), batch, 1, 4).await;
+        drop(tx);
+        let (topic, _) = writer.await.expect("writer task");
+
+        let err = result.expect_err("a failed metrics write fails the request");
+        assert!(matches!(err, IngestError::WalWrite(_)), "got {err:?}");
+        assert!(err.is_retryable());
+        assert_eq!(topic, METRICS_TOPIC);
+
+        provider.force_flush().expect("flush metrics");
+        assert_eq!(requests_with_status(&exporter, "metrics", "error"), 1);
+        assert_eq!(requests_with_status(&exporter, "metrics", "partial"), 0);
     }
 
     #[tokio::test]
