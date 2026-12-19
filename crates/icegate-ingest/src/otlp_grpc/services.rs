@@ -9,9 +9,7 @@ use std::time::Instant;
 use icegate_common::TenantId;
 use icegate_queue::WriteChannel;
 use opentelemetry_proto::tonic::collector::{
-    logs::v1::{
-        ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse, logs_service_server::LogsService,
-    },
+    logs::v1::{ExportLogsServiceRequest, ExportLogsServiceResponse, logs_service_server::LogsService},
     metrics::v1::{
         ExportMetricsPartialSuccess, ExportMetricsServiceRequest, ExportMetricsServiceResponse,
         metrics_service_server::MetricsService,
@@ -125,17 +123,11 @@ impl LogsService for OtlpGrpcService {
         .map_err(|e| Status::internal(format!("Transform task panicked: {e}")))?
         .map_err(|e| Status::from(GrpcError(e)))?;
         request_metrics.record_transform_duration(transform_start.elapsed(), SIGNAL_LOGS, STATUS_OK);
-        let payload =
-            crate::wal::write_logs_batch_to_wal(&self.write_channel, &request_metrics, batch, self.wal_row_group_size)
-                .await
-                .map_err(|err| Status::from(GrpcError(err)))?;
+        crate::wal::write_logs_batch_to_wal(&self.write_channel, &request_metrics, batch, self.wal_row_group_size)
+            .await
+            .map_err(|err| Status::from(GrpcError(err)))?;
 
-        Ok(Response::new(ExportLogsServiceResponse {
-            partial_success: payload.map(|(rejected_log_records, error_message)| ExportLogsPartialSuccess {
-                rejected_log_records,
-                error_message,
-            }),
-        }))
+        Ok(Response::new(ExportLogsServiceResponse { partial_success: None }))
     }
 }
 
@@ -378,26 +370,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn export_logs_returns_partial_success_on_wal_partial_failure() {
+    async fn export_logs_returns_unavailable_when_the_wal_write_fails() {
         let (tx, mut rx) = channel(1);
         let writer = tokio::spawn(async move {
             let request = rx.recv().await.expect("write request");
             request
                 .response_tx
-                .send(WriteResult::failed("wal partial failure", None))
+                .send(WriteResult::failed("segment conflict", None))
                 .expect("send wal ack");
         });
 
         let service = test_service(tx);
-        let response = LogsService::export(&service, request_with_tenant(create_test_request()))
+        let status = LogsService::export(&service, request_with_tenant(create_test_request()))
             .await
-            .expect("grpc response")
-            .into_inner();
+            .expect_err("a failed WAL write must not be answered as success");
         writer.await.expect("writer task");
 
-        let partial = response.partial_success.expect("partial success");
-        assert_eq!(partial.rejected_log_records, 1);
-        assert_eq!(partial.error_message, "wal partial failure");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(status.message().contains("segment conflict"));
     }
 
     #[tokio::test]

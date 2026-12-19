@@ -21,7 +21,7 @@ use icegate_queue::WriteChannel;
 use tracing::debug;
 
 use super::writer::{PendingWalWrite, PreparedWalWrite};
-use super::{WalAckOutcome, sort_logs, sort_metrics, sort_operations, sort_spans, submit_sorted_rows_to_wal};
+use super::{sort_logs, sort_metrics, sort_operations, sort_spans, submit_sorted_rows_to_wal};
 use crate::error::IngestError;
 use crate::infra::metrics::OtlpRequestRecorder;
 use crate::partial_otlp;
@@ -53,28 +53,27 @@ const fn wal_unavailable_reason(error: &IngestError) -> &'static str {
     }
 }
 
-/// Sort a logs `RecordBatch`, submit it to the WAL, await the ack, and return the
-/// partial-success payload. Shared by the HTTP and gRPC logs handlers.
+/// Sort a logs `RecordBatch`, submit it to the WAL and await the ack. Shared by
+/// the HTTP and gRPC logs handlers.
 ///
 /// Logs have no transform-time drops, so `batch_opt` is `None` only when the
-/// transform produced no records. Returns `Some((rejected_log_records,
-/// error_message))` when the WAL reports a partial write, or `None` on a
-/// fully-accepted (or empty) request. All failures propagate as [`IngestError`].
+/// transform produced no records, and `Ok` means every record is durable in the
+/// WAL: logs never yield a partial-success payload.
 ///
 /// # Errors
 ///
-/// Returns `IngestError` if WAL sorting, submission, or the ack fails, or if the
-/// rejected-record count overflows `i64`.
+/// Returns `IngestError` if WAL sorting, submission, or the ack fails; a failed
+/// WAL write is the retryable [`IngestError::WalWrite`].
 pub async fn write_logs_batch_to_wal(
     write_channel: &WriteChannel,
     request_metrics: &OtlpRequestRecorder<'_>,
     batch_opt: Option<RecordBatch>,
     wal_row_group_size: usize,
-) -> Result<Option<(i64, String)>, IngestError> {
+) -> Result<(), IngestError> {
     let Some(batch) = batch_opt else {
         request_metrics.record_records_per_request(0);
         request_metrics.finish_ok();
-        return Ok(None);
+        return Ok(());
     };
 
     let record_count = batch.num_rows();
@@ -117,36 +116,22 @@ pub async fn write_logs_batch_to_wal(
     request_metrics.record_wal_enqueue_duration(enqueue_start.elapsed(), LOGS_TOPIC, STATUS_OK);
 
     let ack_start = Instant::now();
-    let ack_outcome = pending.wait_for_ack().await.inspect_err(|_| {
+    let write_result = pending.wait_for_ack().await.inspect_err(|_| {
         request_metrics.record_wal_ack_duration(ack_start.elapsed(), LOGS_TOPIC, STATUS_ERROR);
         request_metrics.finish_error();
     })?;
 
-    match ack_outcome {
-        WalAckOutcome::Success(write_result) => {
-            if let Some(ctx) = write_result.trace_context.as_deref() {
-                icegate_common::add_span_link(ctx);
-            }
-            debug!(
-                offset = write_result.offset.unwrap_or_default(),
-                records = write_result.records,
-                "Logs written to WAL"
-            );
-            request_metrics.record_wal_ack_duration(ack_start.elapsed(), LOGS_TOPIC, STATUS_OK);
-            request_metrics.finish_ok();
-            Ok(None)
-        }
-        WalAckOutcome::Partial(partial) => {
-            if let Some(ctx) = partial.trace_context.as_deref() {
-                icegate_common::add_span_link(ctx);
-            }
-            request_metrics.record_wal_ack_duration(ack_start.elapsed(), LOGS_TOPIC, STATUS_ERROR);
-            request_metrics.finish_partial();
-            let rejected = i64::try_from(partial.rejected_records)
-                .map_err(|_| IngestError::Validation("Rejected logs count exceeds i64".to_string()))?;
-            Ok(Some((rejected, partial.reason)))
-        }
+    if let Some(ctx) = write_result.trace_context.as_deref() {
+        icegate_common::add_span_link(ctx);
     }
+    debug!(
+        offset = write_result.offset.unwrap_or_default(),
+        records = write_result.records,
+        "Logs written to WAL"
+    );
+    request_metrics.record_wal_ack_duration(ack_start.elapsed(), LOGS_TOPIC, STATUS_OK);
+    request_metrics.finish_ok();
+    Ok(())
 }
 
 /// A submitted-but-not-yet-acknowledged WAL write together with its
@@ -240,8 +225,8 @@ async fn submit_signal(
 ///
 /// # Errors
 ///
-/// Returns `IngestError` if the WAL ack channel fails or the rejected-record
-/// count overflows.
+/// Returns `IngestError` if the WAL ack fails (a failed WAL write is the
+/// retryable [`IngestError::WalWrite`]) or the dropped-record count overflows.
 async fn await_signal(
     request_metrics: &OtlpRequestRecorder<'_>,
     submit: SignalSubmit,
@@ -253,43 +238,23 @@ async fn await_signal(
     };
 
     let ack_start = Instant::now();
-    let ack_outcome = pending.wait_for_ack().await.inspect_err(|_| {
+    let write_result = pending.wait_for_ack().await.inspect_err(|_| {
         request_metrics.record_wal_ack_duration(ack_start.elapsed(), topic, STATUS_ERROR);
         request_metrics.finish_error();
     })?;
 
-    match ack_outcome {
-        WalAckOutcome::Success(write_result) => {
-            if let Some(ctx) = write_result.trace_context.as_deref() {
-                icegate_common::add_span_link(ctx);
-            }
-            debug!(
-                offset = write_result.offset.unwrap_or_default(),
-                records = write_result.records,
-                topic,
-                "Signal written to WAL"
-            );
-            request_metrics.record_wal_ack_duration(ack_start.elapsed(), topic, STATUS_OK);
-            partial_otlp::traces::finish_metrics_with_drops(request_metrics, drops);
-            partial_otlp::traces::partial_from_drops(drops)
-        }
-        WalAckOutcome::Partial(partial) => {
-            if let Some(ctx) = partial.trace_context.as_deref() {
-                icegate_common::add_span_link(ctx);
-            }
-            request_metrics.record_wal_ack_duration(ack_start.elapsed(), topic, STATUS_ERROR);
-            request_metrics.finish_partial();
-            let combined = drops
-                .checked_add(partial.rejected_records)
-                .ok_or_else(|| IngestError::Validation("Rejected spans count exceeds usize::MAX".to_string()))?;
-            let rejected = i64::try_from(combined)
-                .map_err(|_| IngestError::Validation("Rejected spans count exceeds i64".to_string()))?;
-            Ok(Some((
-                rejected,
-                partial_otlp::traces::compose_partial_reason(&partial.reason, drops),
-            )))
-        }
+    if let Some(ctx) = write_result.trace_context.as_deref() {
+        icegate_common::add_span_link(ctx);
     }
+    debug!(
+        offset = write_result.offset.unwrap_or_default(),
+        records = write_result.records,
+        topic,
+        "Signal written to WAL"
+    );
+    request_metrics.record_wal_ack_duration(ack_start.elapsed(), topic, STATUS_OK);
+    partial_otlp::traces::finish_metrics_with_drops(request_metrics, drops);
+    partial_otlp::traces::partial_from_drops(drops)
 }
 
 /// Run the best-effort operations WAL leg to completion, swallowing every error.
@@ -402,13 +367,14 @@ pub async fn write_traces_with_operations_to_wal(
 ///
 /// `batch_opt` is `None` when the transform dropped every data point; `drops` is
 /// the transform-time drop count. Returns `Some((rejected_data_points,
-/// error_message))` when a partial-success payload must be reported, or `None`
-/// on a fully-accepted request. All failures propagate as [`IngestError`].
+/// error_message))` when the transform dropped data points, or `None` on a
+/// fully-accepted request. All failures propagate as [`IngestError`].
 ///
 /// # Errors
 ///
-/// Returns `IngestError` if WAL sorting, submission, or the ack fails, or if the
-/// combined rejected-data-point count overflows.
+/// Returns `IngestError` if WAL sorting, submission, or the ack fails (a failed
+/// WAL write is the retryable [`IngestError::WalWrite`]), or if the drop count
+/// overflows.
 pub async fn write_metrics_batch_to_wal(
     write_channel: &WriteChannel,
     request_metrics: &OtlpRequestRecorder<'_>,
@@ -460,42 +426,22 @@ pub async fn write_metrics_batch_to_wal(
     request_metrics.record_wal_enqueue_duration(enqueue_start.elapsed(), METRICS_TOPIC, STATUS_OK);
 
     let ack_start = Instant::now();
-    let ack_outcome = pending.wait_for_ack().await.inspect_err(|_| {
+    let write_result = pending.wait_for_ack().await.inspect_err(|_| {
         request_metrics.record_wal_ack_duration(ack_start.elapsed(), METRICS_TOPIC, STATUS_ERROR);
         request_metrics.finish_error();
     })?;
 
-    match ack_outcome {
-        WalAckOutcome::Success(write_result) => {
-            if let Some(ctx) = write_result.trace_context.as_deref() {
-                icegate_common::add_span_link(ctx);
-            }
-            debug!(
-                offset = write_result.offset.unwrap_or_default(),
-                records = write_result.records,
-                "Metrics written to WAL"
-            );
-            request_metrics.record_wal_ack_duration(ack_start.elapsed(), METRICS_TOPIC, STATUS_OK);
-            partial_otlp::metrics::finish_metrics_with_drops(request_metrics, drops);
-            partial_otlp::metrics::partial_from_drops(drops)
-        }
-        WalAckOutcome::Partial(partial) => {
-            if let Some(ctx) = partial.trace_context.as_deref() {
-                icegate_common::add_span_link(ctx);
-            }
-            request_metrics.record_wal_ack_duration(ack_start.elapsed(), METRICS_TOPIC, STATUS_ERROR);
-            request_metrics.finish_partial();
-            let combined = drops
-                .checked_add(partial.rejected_records)
-                .ok_or_else(|| IngestError::Validation("Rejected data points count exceeds usize::MAX".to_string()))?;
-            let rejected = i64::try_from(combined)
-                .map_err(|_| IngestError::Validation("Rejected data points count exceeds i64".to_string()))?;
-            Ok(Some((
-                rejected,
-                partial_otlp::metrics::compose_partial_reason(&partial.reason, drops),
-            )))
-        }
+    if let Some(ctx) = write_result.trace_context.as_deref() {
+        icegate_common::add_span_link(ctx);
     }
+    debug!(
+        offset = write_result.offset.unwrap_or_default(),
+        records = write_result.records,
+        "Metrics written to WAL"
+    );
+    request_metrics.record_wal_ack_duration(ack_start.elapsed(), METRICS_TOPIC, STATUS_OK);
+    partial_otlp::metrics::finish_metrics_with_drops(request_metrics, drops);
+    partial_otlp::metrics::partial_from_drops(drops)
 }
 
 #[cfg(test)]

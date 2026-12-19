@@ -15,8 +15,7 @@ use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use super::{
     error::{OtlpError, OtlpResult},
     models::{
-        ExportLogsResponse, ExportMetricsResponse, ExportTracesResponse, LogsPartialSuccess, MetricsPartialSuccess,
-        TracesPartialSuccess,
+        ExportLogsResponse, ExportMetricsResponse, ExportTracesResponse, MetricsPartialSuccess, TracesPartialSuccess,
     },
     server::OtlpHttpState,
 };
@@ -84,17 +83,11 @@ pub async fn ingest_logs(
     })
     .await??;
     request_metrics.record_transform_duration(transform_start.elapsed(), SIGNAL_LOGS, STATUS_OK);
-    let payload =
-        crate::wal::write_logs_batch_to_wal(&state.write_channel, &request_metrics, batch, state.wal_row_group_size)
-            .await
-            .map_err(OtlpError)?;
+    crate::wal::write_logs_batch_to_wal(&state.write_channel, &request_metrics, batch, state.wal_row_group_size)
+        .await
+        .map_err(OtlpError)?;
 
-    Ok(Json(ExportLogsResponse {
-        partial_success: payload.map(|(rejected_log_records, message)| LogsPartialSuccess {
-            rejected_log_records,
-            error_message: Some(message),
-        }),
-    }))
+    Ok(Json(ExportLogsResponse { partial_success: None }))
 }
 
 /// Decode an OTLP export request body as protobuf or JSON, selected by the
@@ -451,29 +444,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ingest_logs_returns_partial_success_on_wal_partial_failure() {
+    async fn ingest_logs_returns_wal_write_error_when_the_wal_write_fails() {
         let (tx, mut rx) = channel(1);
         let writer = tokio::spawn(async move {
             let request = rx.recv().await.expect("write request");
             request
                 .response_tx
-                .send(WriteResult::failed("wal partial failure", None))
+                .send(WriteResult::failed("segment conflict", None))
                 .expect("send wal ack");
         });
 
-        let response = ingest_logs(
+        let result = ingest_logs(
             State(test_state(tx)),
             test_tenant(),
             HeaderMap::new(),
             encode_protobuf_request(),
         )
-        .await
-        .expect("http response");
+        .await;
         writer.await.expect("writer task");
 
-        let partial = response.0.partial_success.expect("partial success");
-        assert_eq!(partial.rejected_log_records, 1);
-        assert_eq!(partial.error_message.as_deref(), Some("wal partial failure"));
+        assert!(matches!(
+            result,
+            Err(OtlpError(IngestError::WalWrite(reason))) if reason == "segment conflict"
+        ));
     }
 
     #[tokio::test]

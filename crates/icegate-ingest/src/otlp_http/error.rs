@@ -58,11 +58,12 @@ impl IntoResponse for OtlpError {
             IngestError::Cancelled => (StatusCode::REQUEST_TIMEOUT, ErrorType::Internal),
 
             // Retryable load-shedding: 429 when the WAL channel is full (request
-            // not enqueued), 503 when retries are exhausted or the durability ack
-            // exceeds its deadline. Lets a stock OTLP collector retry gracefully
-            // instead of tripping its own client timeout (GH-158).
+            // not enqueued), 503 when retries are exhausted, the durability ack
+            // exceeds its deadline or the WAL write fails. Lets a stock OTLP
+            // collector retry gracefully instead of tripping its own client
+            // timeout (GH-158).
             IngestError::QueueFull => (StatusCode::TOO_MANY_REQUESTS, ErrorType::Internal),
-            IngestError::MaxAttemptsReached | IngestError::AckTimeout => {
+            IngestError::MaxAttemptsReached | IngestError::AckTimeout | IngestError::WalWrite(_) => {
                 (StatusCode::SERVICE_UNAVAILABLE, ErrorType::Internal)
             }
         };
@@ -91,6 +92,16 @@ mod tests {
     fn ack_timeout_maps_to_503() {
         assert_eq!(
             OtlpError(IngestError::AckTimeout).into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn wal_write_failure_maps_to_503() {
+        assert_eq!(
+            OtlpError(IngestError::WalWrite("segment conflict".to_string()))
+                .into_response()
+                .status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
     }

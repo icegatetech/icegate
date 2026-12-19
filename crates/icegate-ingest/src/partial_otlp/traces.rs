@@ -1,7 +1,7 @@
 //! Helpers for composing OTLP traces partial-success responses.
 //!
-//! Transform-time drops (invalid `trace_id` / `span_id`) and WAL-side partial
-//! failures both contribute to `rejected_spans`. The HTTP and gRPC handlers
+//! Transform-time drops (invalid `trace_id` / `span_id`) make up
+//! `rejected_spans`. The HTTP and gRPC handlers
 //! share these so the two protocols stay in lockstep; the WAL-write
 //! orchestration that consumes them lives in [`crate::wal`].
 
@@ -14,8 +14,6 @@ pub const INVALID_TRACE_MSG: &str = "invalid trace_id or span_id";
 
 /// Noun used in traces partial-success error messages.
 const COUNT_NOUN: &str = "spans";
-/// Noun used in the combined transform/WAL partial-success message.
-const DROP_NOUN: &str = "span(s)";
 
 /// Narrow a `usize` drop count to `i64` for OTLP partial-success reporting.
 ///
@@ -37,18 +35,6 @@ pub fn finish_metrics_with_drops(request_metrics: &OtlpRequestRecorder, drops: u
     super::finish_with_drops(request_metrics, drops);
 }
 
-/// Compose a combined error message when both transform-time drops and a
-/// WAL-side partial failure contributed to rejections.
-///
-/// * `wal_reason` — reason reported by the WAL writer.
-/// * `drops` — spans dropped at transform time (invalid IDs).
-///
-/// When `drops == 0` the WAL reason is returned verbatim so existing
-/// WAL-only failures keep their original wording.
-pub fn compose_partial_reason(wal_reason: &str, drops: usize) -> String {
-    super::compose_partial_reason(wal_reason, drops, DROP_NOUN, INVALID_TRACE_MSG)
-}
-
 /// Partial-success payload from transform-time drops alone: `Some((rejected,
 /// message))` when `drops > 0`, otherwise `None`.
 pub(crate) fn partial_from_drops(drops: usize) -> Result<Option<(i64, String)>, IngestError> {
@@ -67,18 +53,5 @@ mod tests {
     #[test]
     fn rejected_spans_from_drops_small_value_passes_through() {
         assert_eq!(rejected_spans_from_drops(5).expect("ok"), Some(5));
-    }
-
-    #[test]
-    fn compose_partial_reason_without_drops_returns_wal_verbatim() {
-        assert_eq!(compose_partial_reason("wal-err", 0), "wal-err".to_string());
-    }
-
-    #[test]
-    fn compose_partial_reason_with_drops_combines_causes() {
-        let msg = compose_partial_reason("wal-err", 3);
-        assert!(msg.starts_with("wal-err"));
-        assert!(msg.contains("3 span(s)"));
-        assert!(msg.contains(INVALID_TRACE_MSG));
     }
 }

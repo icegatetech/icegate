@@ -23,5 +23,4 @@ pub(crate) use sorter::sort_operations;
 pub(crate) use sorter::sort_spans;
 #[cfg(test)]
 pub(crate) use test_utils::logs_row_group_boundary_range_from_batch;
-pub(crate) use writer::WalAckOutcome;
 pub(crate) use writer::submit_sorted_rows_to_wal;
