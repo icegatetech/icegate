@@ -30,7 +30,6 @@ use crate::{
 pub(super) const SIGNAL_LOGS: &str = "logs";
 pub(super) const SIGNAL_TRACES: &str = "traces";
 pub(super) const SIGNAL_METRICS: &str = "metrics";
-const SIGNAL_OPERATIONS: &str = "operations";
 pub(super) const PROTOCOL_GRPC: &str = "grpc";
 const ENCODING_PROTOBUF: &str = "protobuf";
 const STATUS_OK: &str = "ok";
@@ -206,12 +205,15 @@ impl TraceService for OtlpGrpcService {
         // Spans (authoritative) are written first and operations (best-effort)
         // only after the spans ack; the operations leg can never fail or alter the
         // traces response.
-        let operations_metrics =
-            OtlpRequestRecorder::new(&self.metrics, PROTOCOL_GRPC, SIGNAL_OPERATIONS, ENCODING_PROTOBUF);
+        let operations_labels = crate::wal::OperationsMetricsLabels {
+            metrics: self.metrics.clone(),
+            protocol: PROTOCOL_GRPC,
+            encoding: ENCODING_PROTOBUF,
+        };
         let payload = crate::wal::write_traces_with_operations_to_wal(
             &self.write_channel,
             &request_metrics,
-            &operations_metrics,
+            operations_labels,
             batch_opt,
             drops,
             operations_result,

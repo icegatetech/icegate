@@ -37,7 +37,6 @@ const DECODE_OFFLOAD_THRESHOLD_BYTES: usize = 64 * 1024;
 
 pub(super) const SIGNAL_LOGS: &str = "logs";
 pub(super) const SIGNAL_TRACES: &str = "traces";
-const SIGNAL_OPERATIONS: &str = "operations";
 pub(super) const PROTOCOL_HTTP: &str = "http";
 const STATUS_OK: &str = "ok";
 
@@ -227,11 +226,15 @@ pub async fn ingest_traces(
     // Spans (authoritative) are written first and operations (best-effort)
     // only after the spans ack; the operations leg can never fail or alter the
     // traces response.
-    let operations_metrics = OtlpRequestRecorder::new(&state.metrics, PROTOCOL_HTTP, SIGNAL_OPERATIONS, encoding);
+    let operations_labels = crate::wal::OperationsMetricsLabels {
+        metrics: state.metrics.clone(),
+        protocol: PROTOCOL_HTTP,
+        encoding,
+    };
     let payload = crate::wal::write_traces_with_operations_to_wal(
         &state.write_channel,
         &request_metrics,
-        &operations_metrics,
+        operations_labels,
         batch_opt,
         drops,
         operations_result,

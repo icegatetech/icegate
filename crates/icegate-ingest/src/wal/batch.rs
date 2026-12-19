@@ -4,11 +4,11 @@
 //! Logs and metrics each keep one `write_<signal>_batch_to_wal` that runs the
 //! sort -> submit -> ack -> partial pipeline in lockstep. Traces are different:
 //! every traces request also derives a best-effort `operations` projection, so
-//! [`write_traces_with_operations_to_wal`] drives both signals with overlapping
-//! acknowledgements. It splits the pipeline into a [`submit_signal`] phase (sort
-//! off the reactor, then enqueue) and an [`await_signal`] phase (await ack, then
-//! compose partial), submits spans first, then awaits the authoritative spans ack
-//! concurrently with the entire best-effort operations leg. Each handler only
+//! [`write_traces_with_operations_to_wal`] drives both signals. It splits the
+//! pipeline into a [`submit_signal`] phase (sort off the reactor, then enqueue)
+//! and an [`await_signal`] phase (await ack, then compose partial), writes the
+//! authoritative spans first, and hands the operations leg to a task of its own
+//! once the spans ack is in, so the response does not wait for it. Each handler only
 //! adapts the request decode and the protocol-specific response/error type. The
 //! partial-success composition primitives live in [`crate::partial_otlp`]; logs
 //! carry no transform-time drops, so their writer needs none.
@@ -18,12 +18,12 @@ use std::time::Instant;
 use arrow::record_batch::RecordBatch;
 use icegate_common::{LOGS_TOPIC, METRICS_TOPIC, OPERATIONS_TOPIC, SPANS_TOPIC};
 use icegate_queue::WriteChannel;
-use tracing::debug;
+use tracing::{Instrument, debug};
 
 use super::writer::{PendingWalWrite, PreparedWalWrite};
 use super::{sort_logs, sort_metrics, sort_operations, sort_spans, submit_sorted_rows_to_wal};
 use crate::error::IngestError;
-use crate::infra::metrics::OtlpRequestRecorder;
+use crate::infra::metrics::{OtlpMetrics, OtlpRequestRecorder};
 use crate::partial_otlp;
 
 /// Signal label for the logs WAL pipeline timing metrics.
@@ -304,6 +304,19 @@ async fn run_operations_best_effort(
     }
 }
 
+/// Request-metrics labels of the operations leg of one traces request.
+///
+/// The leg outlives the handler that started it, so it records into its own
+/// handle on the metrics rather than into a recorder borrowed from the request.
+pub struct OperationsMetricsLabels {
+    /// Metrics the operations leg records into.
+    pub metrics: OtlpMetrics,
+    /// Protocol label of the traces request.
+    pub protocol: &'static str,
+    /// Encoding label of the traces request.
+    pub encoding: &'static str,
+}
+
 /// Write the authoritative spans batch, then the best-effort operations batch, to
 /// the WAL. Shared by the HTTP and gRPC traces handlers, which derive both
 /// batches from the same OTLP traces request.
@@ -314,8 +327,14 @@ async fn run_operations_best_effort(
 /// `operations` table holds one row per span. Spans are authoritative: a spans
 /// sort, enqueue, or ack failure fails the whole request and leaves the
 /// operations leg unsubmitted, which records an `error` status for it.
-/// Operations are best-effort and can never fail or alter the traces response
-/// (see [`run_operations_best_effort`]).
+///
+/// Once the spans write is acknowledged this returns without waiting for the
+/// operations leg, which runs on a task of its own (see
+/// [`run_operations_best_effort`]). The response therefore follows the spans
+/// WAL ack alone: a client that disconnects while operations is still being
+/// written does not lose an answer for spans already durable, and the request
+/// stays within one WAL ack timeout. Operations can never fail or alter the
+/// traces response, and an operations write still in flight at shutdown is lost.
 ///
 /// `operations_result` is the operations transform outcome (`Err` when the
 /// transform itself failed, kept best-effort). The returned payload is derived
@@ -328,7 +347,7 @@ async fn run_operations_best_effort(
 pub async fn write_traces_with_operations_to_wal(
     write_channel: &WriteChannel,
     traces_metrics: &OtlpRequestRecorder<'_>,
-    operations_metrics: &OtlpRequestRecorder<'_>,
+    operations_labels: OperationsMetricsLabels,
     spans_batch_opt: Option<RecordBatch>,
     spans_drops: usize,
     operations_result: Result<(Option<RecordBatch>, usize), IngestError>,
@@ -351,9 +370,33 @@ pub async fn write_traces_with_operations_to_wal(
     };
 
     if spans_payload.is_ok() {
-        run_operations_best_effort(write_channel, operations_metrics, operations_result, wal_row_group_size).await;
+        let write_channel = write_channel.clone();
+        tokio::spawn(
+            async move {
+                let operations_metrics = OtlpRequestRecorder::new(
+                    &operations_labels.metrics,
+                    operations_labels.protocol,
+                    SIGNAL_OPERATIONS,
+                    operations_labels.encoding,
+                );
+                run_operations_best_effort(
+                    &write_channel,
+                    &operations_metrics,
+                    operations_result,
+                    wal_row_group_size,
+                )
+                .await;
+            }
+            .in_current_span(),
+        );
     } else {
-        operations_metrics.finish_error();
+        OtlpRequestRecorder::new(
+            &operations_labels.metrics,
+            operations_labels.protocol,
+            SIGNAL_OPERATIONS,
+            operations_labels.encoding,
+        )
+        .finish_error();
     }
 
     spans_payload
@@ -514,6 +557,54 @@ mod tests {
         OtlpRequestRecorder::new(metrics, "grpc", signal, "protobuf")
     }
 
+    fn operations_labels(metrics: &OtlpMetrics) -> OperationsMetricsLabels {
+        OperationsMetricsLabels {
+            metrics: metrics.clone(),
+            protocol: "grpc",
+            encoding: "protobuf",
+        }
+    }
+
+    /// The traces answer follows the spans ack alone: it must not wait for the operations ack,
+    /// or a client that gives up in that wait retries spans that are already durable.
+    #[tokio::test]
+    async fn driver_answers_before_the_operations_ack() {
+        let (tx, mut rx) = channel(2);
+        let (operations_request_tx, operations_request_rx) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn(async move {
+            let spans_req = rx.recv().await.expect("spans request");
+            let rows = spans_req.row_groups.iter().map(|rg| rg.batch.num_rows()).sum::<usize>();
+            spans_req.response_tx.send(WriteResult::success(1, rows, None)).expect("ack");
+            let ops_req = rx.recv().await.expect("operations request");
+            assert_eq!(ops_req.topic, OPERATIONS_TOPIC);
+            operations_request_tx.send(ops_req).expect("test holds the operations request");
+        });
+
+        let metrics = OtlpMetrics::new_disabled();
+        let ((spans_batch, spans_drops), (ops_batch, ops_drops)) = spans_and_operations();
+        let payload = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            write_traces_with_operations_to_wal(
+                &tx,
+                &recorder(&metrics, "traces"),
+                operations_labels(&metrics),
+                spans_batch,
+                spans_drops,
+                Ok((ops_batch, ops_drops)),
+                4,
+            ),
+        )
+        .await
+        .expect("the answer must not wait for the operations ack")
+        .expect("driver ok");
+
+        writer.await.expect("writer task");
+        let ops_req = operations_request_rx.await.expect("operations write was submitted");
+        assert!(payload.is_none());
+        let rows = ops_req.row_groups.iter().map(|rg| rg.batch.num_rows()).sum::<usize>();
+        ops_req.response_tx.send(WriteResult::success(2, rows, None)).expect("ack");
+    }
+
     #[tokio::test]
     async fn driver_submits_operations_only_after_the_spans_ack() {
         let (tx, mut rx) = channel(2);
@@ -537,7 +628,7 @@ mod tests {
         let payload = write_traces_with_operations_to_wal(
             &tx,
             &recorder(&metrics, "traces"),
-            &recorder(&metrics, "operations"),
+            operations_labels(&metrics),
             spans_batch,
             spans_drops,
             Ok((ops_batch, ops_drops)),
@@ -571,7 +662,7 @@ mod tests {
         let payload = write_traces_with_operations_to_wal(
             &tx,
             &recorder(&metrics, "traces"),
-            &recorder(&metrics, "operations"),
+            operations_labels(&metrics),
             spans_batch,
             spans_drops,
             Ok((ops_batch, ops_drops)),
@@ -596,7 +687,7 @@ mod tests {
         let result = write_traces_with_operations_to_wal(
             &tx,
             &recorder(&metrics, "traces"),
-            &recorder(&metrics, "operations"),
+            operations_labels(&metrics),
             spans_batch,
             spans_drops,
             Ok((ops_batch, ops_drops)),
@@ -648,7 +739,7 @@ mod tests {
         let result = write_traces_with_operations_to_wal(
             &tx,
             &recorder(&metrics, "traces"),
-            &recorder(&metrics, "operations"),
+            operations_labels(&metrics),
             spans_batch,
             1,
             Ok((ops_batch, ops_drops)),
@@ -740,7 +831,7 @@ mod tests {
         let payload = write_traces_with_operations_to_wal(
             &tx,
             &recorder(&metrics, "traces"),
-            &recorder(&metrics, "operations"),
+            operations_labels(&metrics),
             spans_batch,
             spans_drops,
             Err(IngestError::Validation("operations transform failed".to_string())),
