@@ -245,8 +245,15 @@ impl JobsStorageConfig {
         if self.azure.is_none() && self.region.trim().is_empty() {
             return Err(invalid("region", "cannot be empty"));
         }
-        if self.azure.as_ref().is_some_and(|azure| azure.account_key.trim().is_empty()) {
-            return Err(invalid("azure.account_key", "cannot be empty"));
+        if let Some(azure) = &self.azure {
+            let azure_fields = [
+                ("azure.endpoint", &azure.endpoint),
+                ("azure.account_name", &azure.account_name),
+                ("azure.account_key", &azure.account_key),
+            ];
+            if let Some((field, _)) = azure_fields.into_iter().find(|(_, value)| value.trim().is_empty()) {
+                return Err(invalid(field, "cannot be empty"));
+            }
         }
         if self.request_timeout_secs == 0 {
             return Err(invalid("request_timeout_secs", "must be greater than zero"));
@@ -605,6 +612,28 @@ mod tests {
                     ..valid_storage()
                 },
                 "gc.jobsmanager.storage.azure.account_key cannot be empty",
+            ),
+            (
+                JobsStorageConfig {
+                    azure: Some(AzureBlobConfig {
+                        endpoint: " ".to_string(),
+                        account_name: "devstoreaccount1".to_string(),
+                        account_key: "key".to_string(),
+                    }),
+                    ..valid_storage()
+                },
+                "gc.jobsmanager.storage.azure.endpoint cannot be empty",
+            ),
+            (
+                JobsStorageConfig {
+                    azure: Some(AzureBlobConfig {
+                        endpoint: "http://azurite:10000/devstoreaccount1".to_string(),
+                        account_name: String::new(),
+                        account_key: "key".to_string(),
+                    }),
+                    ..valid_storage()
+                },
+                "gc.jobsmanager.storage.azure.account_name cannot be empty",
             ),
         ];
 

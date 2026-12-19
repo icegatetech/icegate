@@ -425,7 +425,10 @@ impl CatalogBuilder {
             secret_access_key,
             warehouse: warehouse.to_string(),
             codec,
-            azure: read_azure_catalog_config(&config.properties)?,
+            azure: read_azure_catalog_config(
+                &config.properties,
+                std::env::var(AZURE_ACCOUNT_KEY_ENV).ok().filter(|key| !key.trim().is_empty()),
+            )?,
             ..S3CatalogConfig::default()
         };
         let file_io = FileIOBuilder::new(io_cache.storage_factory())
@@ -459,12 +462,18 @@ impl CatalogBuilder {
 /// Read the Azure Blob root of an S3-protocol catalog from `catalog.properties`.
 ///
 /// Returns `None` when no `azure.endpoint` is set, so the root stays on S3.
+/// `environment_account_key` is the value of [`AZURE_ACCOUNT_KEY_ENV`], used
+/// when the properties leave the key out; the caller reads it, so this stays a
+/// pure function of its inputs.
 ///
 /// # Errors
 ///
-/// Returns `CommonError::Config` when `azure.endpoint` is set without both
-/// `azure.account-name` and `azure.account-key`.
-fn read_azure_catalog_config(properties: &HashMap<String, String>) -> Result<Option<AzureBlobCatalogConfig>> {
+/// Returns `CommonError::Config` when `azure.endpoint` is set without
+/// `azure.account-name`, or without an account key in either place.
+fn read_azure_catalog_config(
+    properties: &HashMap<String, String>,
+    environment_account_key: Option<String>,
+) -> Result<Option<AzureBlobCatalogConfig>> {
     let Some(endpoint) = properties.get("azure.endpoint") else {
         return Ok(None);
     };
@@ -476,7 +485,7 @@ fn read_azure_catalog_config(properties: &HashMap<String, String>) -> Result<Opt
     };
     let account_key = match properties.get("azure.account-key") {
         Some(account_key) => account_key.clone(),
-        None => std::env::var(AZURE_ACCOUNT_KEY_ENV).map_err(|_| {
+        None => environment_account_key.ok_or_else(|| {
             CommonError::Config(format!(
                 "S3 catalog: `azure.endpoint` is set but `azure.account-key` is missing and {AZURE_ACCOUNT_KEY_ENV} is unset"
             ))
@@ -669,7 +678,7 @@ mod tests {
     #[test]
     fn azure_catalog_root_is_absent_without_an_endpoint() {
         let properties = HashMap::from([("bucket".to_string(), "warehouse".to_string())]);
-        assert!(matches!(read_azure_catalog_config(&properties), Ok(None)));
+        assert!(matches!(read_azure_catalog_config(&properties, None), Ok(None)));
     }
 
     #[test]
@@ -682,7 +691,7 @@ mod tests {
             ("azure.account-name".to_string(), "devstoreaccount1".to_string()),
         ]);
         assert!(matches!(
-            read_azure_catalog_config(&properties),
+            read_azure_catalog_config(&properties, None),
             Err(CommonError::Config(_))
         ));
     }
@@ -697,11 +706,32 @@ mod tests {
             ("azure.account-name".to_string(), "devstoreaccount1".to_string()),
             ("azure.account-key".to_string(), "a2V5".to_string()),
         ]);
-        let azure = read_azure_catalog_config(&properties)
+        let azure = read_azure_catalog_config(&properties, None)
             .expect("complete azure properties")
             .expect("an azure root");
         assert_eq!(azure.account_name, "devstoreaccount1");
         assert_eq!(azure.account_key, "a2V5");
+    }
+
+    #[test]
+    fn azure_catalog_root_takes_the_environment_key_only_when_the_properties_omit_it() {
+        let mut properties = HashMap::from([
+            (
+                "azure.endpoint".to_string(),
+                "http://127.0.0.1:10000/devstoreaccount1".to_string(),
+            ),
+            ("azure.account-name".to_string(), "devstoreaccount1".to_string()),
+        ]);
+        let from_environment = read_azure_catalog_config(&properties, Some("ZW52".to_string()))
+            .expect("a key from the environment")
+            .expect("an azure root");
+        assert_eq!(from_environment.account_key, "ZW52");
+
+        properties.insert("azure.account-key".to_string(), "a2V5".to_string());
+        let from_properties = read_azure_catalog_config(&properties, Some("ZW52".to_string()))
+            .expect("a key in the properties")
+            .expect("an azure root");
+        assert_eq!(from_properties.account_key, "a2V5");
     }
 
     #[test]

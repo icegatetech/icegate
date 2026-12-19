@@ -193,7 +193,7 @@ properties:
   {{- with .Values.catalog.s3.codec }}
   codec: {{ . | quote }}
   {{- end }}
-  {{- with .Values.storage.azure.endpoint }}
+  {{- with (.Values.storage.azure | default dict).endpoint }}
   azure.endpoint: {{ . | quote }}
   azure.account-name: {{ $.Values.storage.azure.accountName | quote }}
   {{- end }}
@@ -216,7 +216,7 @@ Produces the YAML tagged union: `!s3 { bucket, region, endpoint? }`.
 Callers must use `nindent N` to place at the correct indentation level.
 */}}
 {{- define "icegate.storageYaml" -}}
-{{- if .Values.storage.azure.endpoint -}}
+{{- if (.Values.storage.azure | default dict).endpoint -}}
 backend: !azure
   endpoint: {{ .Values.storage.azure.endpoint | quote }}
   account_name: {{ required "storage.azure.accountName is required when storage.azure.endpoint is set" .Values.storage.azure.accountName | quote }}
@@ -247,7 +247,7 @@ line.
 Usage: include "icegate.jobsStorageLocationYaml" (dict "context" . "storage" .Values.ingest.shift.jobsmanager.storage)
 */}}
 {{- define "icegate.jobsStorageLocationYaml" -}}
-{{- with .context.Values.storage.azure.endpoint -}}
+{{- with (.context.Values.storage.azure | default dict).endpoint -}}
 azure:
   endpoint: {{ . | quote }}
   account_name: {{ required "storage.azure.accountName is required when storage.azure.endpoint is set" $.context.Values.storage.azure.accountName | quote }}
@@ -715,7 +715,7 @@ Render AWS credential env vars from an existing Secret.
 Usage: include "icegate.awsEnv" .
 */}}
 {{- define "icegate.awsEnv" -}}
-{{- with .Values.azure.existingSecret }}
+{{- with (.Values.azure | default dict).existingSecret }}
 - name: AZURE_STORAGE_ACCOUNT_KEY
   valueFrom:
     secretKeyRef:

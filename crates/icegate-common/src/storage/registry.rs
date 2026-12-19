@@ -307,6 +307,12 @@ impl OperatorRegistry {
     /// Returns [`CommonError::Config`] when only one half of the key pair, or a
     /// session token without a key pair, is configured.
     fn s3_config(&self) -> Result<S3Config> {
+        // An Azure operator signs with the backend's account key and never
+        // reads this config, which then only keys the operator cache; the
+        // ambient AWS environment must not be able to fail its resolution.
+        if matches!(self.backend, Some(StorageBackend::Azure(_))) {
+            return Ok(S3Config::default());
+        }
         let (endpoint, region, configured_key_id, configured_secret_key) = match &self.backend {
             Some(StorageBackend::S3(s3)) => (
                 s3.endpoint.clone(),
