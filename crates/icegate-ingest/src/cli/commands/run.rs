@@ -614,10 +614,11 @@ async fn run_services(
         },
     );
     let queue_reader = Arc::new(
-        ParquetQueueReader::new(
+        ParquetQueueReader::with_metadata_entries_cache_capacity(
             queue_config.common.base_path.clone(),
             queue_reader_store,
             queue_config.common.max_row_group_size,
+            queue_config.read.metadata_entries_cache_capacity,
         )?
         .with_plan_segment_read_parallelism(shift_config.read.plan_segment_read_parallelism)?,
     );

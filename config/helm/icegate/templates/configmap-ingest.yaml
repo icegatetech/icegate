@@ -50,7 +50,8 @@ data:
         records_per_flush_multiplier: {{ .Values.queue.write.recordsPerFlushMultiplier }}
         max_bytes_per_flush: {{ .Values.queue.write.maxBytesPerFlush | int }}
         flush_interval_ms: {{ .Values.queue.write.flushIntervalMs }}
-      read: {}
+      read:
+        metadata_entries_cache_capacity: {{ .Values.queue.read.metadataEntriesCacheCapacity }}
     shift:
       read:
         max_record_batches_per_task: {{ .Values.ingest.shift.read.maxRecordBatchesPerTask }}
