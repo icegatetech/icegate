@@ -108,6 +108,20 @@ impl icegate_queue::QueueReader for WalQueueReader {
         Ok(build_segments_plan(&pending_segments))
     }
 
+    async fn read_row_group_entries(
+        &self,
+        _topic: &icegate_queue::Topic,
+        segment_offsets: &[u64],
+        _fields: &[icegate_queue::ExtractField],
+        _cancel_token: &CancellationToken,
+    ) -> icegate_queue::Result<Vec<RowGroupPlanEntry>> {
+        let requested_segments = segment_offsets
+            .iter()
+            .filter_map(|offset| self.segments.iter().find(|segment| segment.offset == *offset).cloned())
+            .collect::<Vec<_>>();
+        Ok(build_segments_plan(&requested_segments).entries)
+    }
+
     async fn read_segment(
         &self,
         _topic: &icegate_queue::Topic,

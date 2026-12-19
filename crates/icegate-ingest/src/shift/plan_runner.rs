@@ -242,16 +242,13 @@ where
         for PlanRowGroup {
             wal_offset,
             row_group_idx,
-            row_group_bytes,
-            boundary_range,
-            partition: _,
+            ..
         } in chunk.row_groups
         {
-            by_segment.entry(wal_offset).or_default().push(super::PlannedRowGroup {
-                row_group_idx,
-                row_group_bytes,
-                boundary_range,
-            });
+            by_segment
+                .entry(wal_offset)
+                .or_default()
+                .push(super::PlannedRowGroup { row_group_idx });
         }
 
         let segments: Vec<SegmentToRead> = by_segment
@@ -597,6 +594,16 @@ mod tests {
         ) -> icegate_queue::Result<icegate_queue::RecordBatchStream> {
             panic!("read_segment is not expected in plan runner tests");
         }
+
+        async fn read_row_group_entries(
+            &self,
+            _topic: &icegate_queue::Topic,
+            _segment_offsets: &[u64],
+            _fields: &[icegate_queue::ExtractField],
+            _cancel_token: &CancellationToken,
+        ) -> icegate_queue::Result<Vec<icegate_queue::RowGroupPlanEntry>> {
+            panic!("read_row_group_entries is not expected in plan runner tests");
+        }
     }
 
     /// How a dependency double answers the one call the test drives it through.
@@ -719,6 +726,16 @@ mod tests {
             _cancel_token: &CancellationToken,
         ) -> icegate_queue::Result<icegate_queue::RecordBatchStream> {
             panic!("read_segment is not expected in plan runner tests");
+        }
+
+        async fn read_row_group_entries(
+            &self,
+            _topic: &icegate_queue::Topic,
+            _segment_offsets: &[u64],
+            _fields: &[icegate_queue::ExtractField],
+            _cancel_token: &CancellationToken,
+        ) -> icegate_queue::Result<Vec<icegate_queue::RowGroupPlanEntry>> {
+            panic!("read_row_group_entries is not expected in plan runner tests");
         }
     }
 
@@ -1135,10 +1152,12 @@ mod tests {
         .expect("serialize metadata")
     }
 
-    /// Reconstruct the `(min_key, max_key)` of every shift task by inspecting
-    /// the `ShiftInput` payload each planned task carries.
+    /// Reconstruct the `(min_key, max_key)` of every shift task from the row groups its
+    /// `ShiftInput` payload names, looked up in `ranges_by_row_group` as the task would read them
+    /// from the segment footers.
     fn shift_task_bounds(
         definitions: &[TaskDefinition],
+        ranges_by_row_group: &HashMap<(u64, usize), crate::wal::RowGroupBoundaryRange>,
     ) -> Vec<(crate::wal::RowGroupBoundaryKey, crate::wal::RowGroupBoundaryKey)> {
         shift_task_payloads(definitions)
             .into_iter()
@@ -1148,8 +1167,11 @@ mod tests {
                 let mut max: Option<crate::wal::RowGroupBoundaryKey> = None;
                 for segment in &input.segments {
                     for rg in &segment.row_groups {
-                        let rg_min = rg.boundary_range.min_key.clone();
-                        let rg_max = rg.boundary_range.max_key.clone();
+                        let range = ranges_by_row_group
+                            .get(&(segment.segment_offset, rg.row_group_idx))
+                            .expect("a planned row group comes from the plan entries");
+                        let rg_min = range.min_key.clone();
+                        let rg_max = range.max_key.clone();
                         min = Some(min.map_or_else(
                             || rg_min.clone(),
                             |cur| {
@@ -1199,17 +1221,24 @@ mod tests {
         );
 
         let mut entries = Vec::new();
+        let mut ranges_by_row_group = HashMap::new();
         for svc in 0..6 {
             let service = format!("svc-{svc:02}");
             for idx in 0..10 {
                 let min_ts: i64 = i64::from(svc) * 1_000 + i64::from(idx) * 10;
                 let max_ts: i64 = min_ts + 9;
+                let row_group_idx = usize::try_from(svc * 10 + idx).expect("idx");
+                let boundary = timestamp_boundary(&service, min_ts, max_ts);
+                ranges_by_row_group.insert(
+                    (1, row_group_idx),
+                    crate::wal::deserialize_row_group_boundary_range(&boundary).expect("boundary range"),
+                );
                 entries.push(plan_entry_with_ts(
                     Some("tenant-a"),
                     1,
-                    usize::try_from(svc * 10 + idx).expect("idx"),
+                    row_group_idx,
                     1024 * 1024,
-                    Some(timestamp_boundary(&service, min_ts, max_ts)),
+                    Some(boundary),
                     Some((min_ts, max_ts)),
                 ));
             }
@@ -1234,7 +1263,7 @@ mod tests {
         // All output chunks must be pairwise disjoint:
         // for any pair `i < j`, `bounds[i].max < bounds[j].min` under the
         // composite sort key.
-        let bounds = shift_task_bounds(&shift_tasks);
+        let bounds = shift_task_bounds(&shift_tasks, &ranges_by_row_group);
         for i in 0..bounds.len() {
             for j in (i + 1)..bounds.len() {
                 let (_, ref a_max) = bounds[i];
