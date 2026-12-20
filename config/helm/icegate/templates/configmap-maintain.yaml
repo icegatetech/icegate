@@ -42,7 +42,7 @@ data:
         worker_count: {{ .Values.maintain.compaction.jobsmanager.workerCount }}
         poll_interval_ms: {{ .Values.maintain.compaction.jobsmanager.pollIntervalMs }}
         storage:
-          {{- with include "icegate.jobsStorageEndpointYaml" (dict "context" . "storage" .Values.maintain.compaction.jobsmanager.storage) }}
+          {{- with include "icegate.jobsStorageLocationYaml" (dict "context" . "storage" .Values.maintain.compaction.jobsmanager.storage) }}
           {{- . | nindent 10 }}
           {{- end }}
           bucket: {{ .Values.maintain.compaction.jobsmanager.storage.bucket | quote }}
@@ -69,7 +69,7 @@ data:
         worker_count: {{ .Values.maintain.gc.jobsmanager.workerCount }}
         poll_interval_ms: {{ .Values.maintain.gc.jobsmanager.pollIntervalMs }}
         storage:
-          {{- with include "icegate.jobsStorageEndpointYaml" (dict "context" . "storage" .Values.maintain.gc.jobsmanager.storage) }}
+          {{- with include "icegate.jobsStorageLocationYaml" (dict "context" . "storage" .Values.maintain.gc.jobsmanager.storage) }}
           {{- . | nindent 10 }}
           {{- end }}
           bucket: {{ .Values.maintain.gc.jobsmanager.storage.bucket | quote }}
@@ -98,7 +98,7 @@ data:
         worker_count: {{ .Values.maintain.walCleanup.jobsmanager.workerCount }}
         poll_interval_ms: {{ .Values.maintain.walCleanup.jobsmanager.pollIntervalMs }}
         storage:
-          {{- with include "icegate.jobsStorageEndpointYaml" (dict "context" . "storage" .Values.maintain.walCleanup.jobsmanager.storage) }}
+          {{- with include "icegate.jobsStorageLocationYaml" (dict "context" . "storage" .Values.maintain.walCleanup.jobsmanager.storage) }}
           {{- . | nindent 10 }}
           {{- end }}
           bucket: {{ .Values.maintain.walCleanup.jobsmanager.storage.bucket | quote }}
@@ -123,7 +123,7 @@ data:
         worker_count: {{ .Values.maintain.pricing.jobsmanager.workerCount }}
         poll_interval_ms: {{ .Values.maintain.pricing.jobsmanager.pollIntervalMs }}
         storage:
-          {{- with include "icegate.jobsStorageEndpointYaml" (dict "context" . "storage" .Values.maintain.pricing.jobsmanager.storage) }}
+          {{- with include "icegate.jobsStorageLocationYaml" (dict "context" . "storage" .Values.maintain.pricing.jobsmanager.storage) }}
           {{- . | nindent 10 }}
           {{- end }}
           bucket: {{ .Values.maintain.pricing.jobsmanager.storage.bucket | quote }}

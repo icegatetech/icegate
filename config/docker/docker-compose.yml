@@ -93,6 +93,8 @@ services:
     environment:
       AWS_ACCESS_KEY_ID: rustfsadmin
       AWS_SECRET_ACCESS_KEY: rustfsadmin
+      # Read by an `azure:` section only; empty for this RustFS stand.
+      AZURE_STORAGE_ACCOUNT_KEY: ${AZURE_STORAGE_ACCOUNT_KEY:-}
       AWS_REGION: us-east-1
       # No OTEL_* here: this binary installs a bare `tracing_subscriber::fmt`
       # (`icegate-catalog-s3/src/main.rs`) and exports no OTLP, unlike the
@@ -149,6 +151,8 @@ services:
     environment:
       AWS_ACCESS_KEY_ID: rustfsadmin
       AWS_SECRET_ACCESS_KEY: rustfsadmin
+      # Read by an Azure storage backend only; empty for this RustFS stand.
+      AZURE_STORAGE_ACCOUNT_KEY: ${AZURE_STORAGE_ACCOUNT_KEY:-}
       AWS_REGION: us-east-1
     logging: *fluentd-logging
 
@@ -171,6 +175,8 @@ services:
     environment:
       AWS_ACCESS_KEY_ID: rustfsadmin
       AWS_SECRET_ACCESS_KEY: rustfsadmin
+      # Read by an Azure storage backend only; empty for this RustFS stand.
+      AZURE_STORAGE_ACCOUNT_KEY: ${AZURE_STORAGE_ACCOUNT_KEY:-}
       AWS_REGION: us-east-1
       RUST_LOG: "info,icegate_maintain=debug,jobmanager=debug,icegate_common=debug,aws_sdk_s3=warn,aws_smithy_runtime=warn"
       # The OTLP endpoint lives in `maintain.yaml` (`tracing.otlp_endpoint`), which
@@ -226,6 +232,8 @@ services:
     environment:
       AWS_ACCESS_KEY_ID: rustfsadmin
       AWS_SECRET_ACCESS_KEY: rustfsadmin
+      # Read by an Azure storage backend only; empty for this RustFS stand.
+      AZURE_STORAGE_ACCOUNT_KEY: ${AZURE_STORAGE_ACCOUNT_KEY:-}
       AWS_REGION: us-east-1
       RUST_LOG: "info,icegate_console=debug,icegate_common=debug,aws_sdk_s3=warn,aws_smithy_runtime=warn"
       OTEL_SERVICE_NAME: icegate-console
@@ -284,6 +292,8 @@ services:
     environment:
       AWS_ACCESS_KEY_ID: rustfsadmin
       AWS_SECRET_ACCESS_KEY: rustfsadmin
+      # Read by an Azure storage backend only; empty for this RustFS stand.
+      AZURE_STORAGE_ACCOUNT_KEY: ${AZURE_STORAGE_ACCOUNT_KEY:-}
       AWS_REGION: us-east-1
       RUST_LOG: "info,icegate_query=debug,icegate_common=debug,datafusion_tracing=debug,opendal=debug,opendal::services::s3::backend=info,aws_sdk_s3=warn,aws_smithy_http=warn,aws_smithy_client=warn,aws_smithy_runtime=warn,aws_smithy_runtime_api=warn"
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
@@ -313,6 +323,8 @@ services:
     environment:
       AWS_ACCESS_KEY_ID: rustfsadmin
       AWS_SECRET_ACCESS_KEY: rustfsadmin
+      # Read by an Azure storage backend only; empty for this RustFS stand.
+      AZURE_STORAGE_ACCOUNT_KEY: ${AZURE_STORAGE_ACCOUNT_KEY:-}
       AWS_REGION: us-east-1
       RUST_LOG: "info,icegate_ingest=debug,jobmanager=debug,icegate_queue=debug,icegate_common=debug,otel::tracing=debug,tonic_tracing_opentelemetry=debug,aws_sdk_s3=warn,aws_smithy_http=warn,aws_smithy_client=warn,aws_smithy_runtime=warn,aws_smithy_runtime_api=warn"
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317

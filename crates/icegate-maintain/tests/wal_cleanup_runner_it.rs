@@ -81,6 +81,7 @@ fn cleanup_config(conn: &StorageConn) -> WalCleanupConfig {
                 request_timeout_secs: 5,
                 access_key_id: Some(conn.access_key.clone()),
                 secret_access_key: Some(conn.secret_key.clone()),
+                azure: None,
             },
         },
         ..WalCleanupConfig::default()

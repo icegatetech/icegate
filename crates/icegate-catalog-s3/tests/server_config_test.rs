@@ -6,7 +6,10 @@
 
 use std::path::PathBuf;
 
-use icegate_catalog_s3::{CatalogApiConfigError, CatalogPrefix, CatalogServerConfig, CatalogServerConfigError};
+use icegate_catalog_s3::{
+    CatalogApiConfigError, CatalogPrefix, CatalogServerAzureConfig, CatalogServerConfig, CatalogServerConfigError,
+    CatalogServerS3Config, CatalogServerStorageConfig,
+};
 use tempfile::TempDir;
 
 fn write_config(dir: &TempDir, filename: &str, contents: &str) -> PathBuf {
@@ -52,6 +55,101 @@ warehouse = \"warehouse\"
 codec = \"json\"
 ";
 
+fn s3_section(config: &CatalogServerConfig) -> &CatalogServerS3Config {
+    match &config.storage {
+        CatalogServerStorageConfig::S3(s3) => s3,
+        CatalogServerStorageConfig::Azure(azure) => panic!("expected an s3 section, got {azure:?}"),
+    }
+}
+
+fn azure_section(config: &CatalogServerConfig) -> &CatalogServerAzureConfig {
+    match &config.storage {
+        CatalogServerStorageConfig::Azure(azure) => azure,
+        CatalogServerStorageConfig::S3(s3) => panic!("expected an azure section, got {s3:?}"),
+    }
+}
+
+const AZURE_YAML: &str = "\
+http:
+  host: 127.0.0.1
+  port: 8181
+  default_page_size: 10
+  max_page_size: 100
+azure:
+  container: icegate
+  endpoint: http://127.0.0.1:10000/devstoreaccount1
+  account_name: devstoreaccount1
+  account_key: account-key
+  warehouse: catalog
+";
+
+const AZURE_TOML: &str = "\
+[http]
+host = \"127.0.0.1\"
+port = 8181
+default_page_size = 10
+max_page_size = 100
+
+[azure]
+container = \"icegate\"
+endpoint = \"http://127.0.0.1:10000/devstoreaccount1\"
+account_name = \"devstoreaccount1\"
+account_key = \"account-key\"
+warehouse = \"catalog\"
+";
+
+/// An `azure` section is the whole storage of a file: no `s3` keys are needed,
+/// the codec defaults as it does for `s3`, and both formats agree.
+#[test]
+fn from_file_loads_an_azure_section_from_yaml_and_toml() {
+    let dir = TempDir::new().expect("config fixture directory");
+    for (filename, contents) in [("azure.yaml", AZURE_YAML), ("azure.toml", AZURE_TOML)] {
+        let path = write_config(&dir, filename, contents);
+
+        let config =
+            CatalogServerConfig::from_file(&path).unwrap_or_else(|error| panic!("{filename} must load: {error}"));
+
+        let azure = azure_section(&config);
+        assert_eq!(azure.container, "icegate", "{filename}");
+        assert_eq!(azure.endpoint, "http://127.0.0.1:10000/devstoreaccount1", "{filename}");
+        assert_eq!(azure.account_name, "devstoreaccount1", "{filename}");
+        assert_eq!(azure.account_key, "account-key", "{filename}");
+        assert_eq!(azure.warehouse, "catalog", "{filename}");
+        assert_eq!(azure.codec, "json", "{filename}");
+        assert_eq!(
+            config.warehouse_uri().expect("warehouse uri"),
+            "abfss://icegate@devstoreaccount1.dfs.core.windows.net/catalog",
+            "{filename}",
+        );
+    }
+}
+
+/// The server opens one root, so a file must say which: two sections and none
+/// are both refused, each with its own error.
+#[test]
+fn from_file_rejects_a_file_with_both_or_neither_storage_section() {
+    let dir = TempDir::new().expect("config fixture directory");
+    let azure_block = AZURE_YAML.split_once("azure:\n").expect("azure block").1;
+    let both = format!("{VALID_YAML}azure:\n{azure_block}");
+    let neither = VALID_YAML.split_once("s3:\n").expect("s3 block").0;
+
+    let both_error = CatalogServerConfig::from_file(write_config(&dir, "both.yaml", &both))
+        .map(|_| ())
+        .expect_err("both sections must fail");
+    let neither_error = CatalogServerConfig::from_file(write_config(&dir, "neither.yaml", neither))
+        .map(|_| ())
+        .expect_err("no section must fail");
+
+    assert!(
+        matches!(both_error, CatalogServerConfigError::ConflictingStorageSections),
+        "{both_error}"
+    );
+    assert!(
+        matches!(neither_error, CatalogServerConfigError::MissingStorageSection),
+        "{neither_error}"
+    );
+}
+
 fn assert_full_config(config: &CatalogServerConfig, source: &str) {
     assert_eq!(config.http.host, "127.0.0.1", "{source}");
     assert_eq!(config.http.port, 8181, "{source}");
@@ -62,14 +160,22 @@ fn assert_full_config(config: &CatalogServerConfig, source: &str) {
     );
     assert_eq!(config.http.default_page_size, 10, "{source}");
     assert_eq!(config.http.max_page_size, 100, "{source}");
-    assert_eq!(config.s3.bucket, "catalog", "{source}");
-    assert_eq!(config.s3.region, "us-east-1", "{source}");
-    assert_eq!(config.s3.endpoint.as_deref(), Some("http://127.0.0.1:9000"), "{source}");
-    assert_eq!(config.s3.path_style_access, Some(true), "{source}");
-    assert_eq!(config.s3.access_key_id.as_deref(), Some("access"), "{source}");
-    assert_eq!(config.s3.secret_access_key.as_deref(), Some("secret"), "{source}");
-    assert_eq!(config.s3.warehouse, "warehouse", "{source}");
-    assert_eq!(config.s3.codec, "json", "{source}");
+    assert_eq!(s3_section(config).bucket, "catalog", "{source}");
+    assert_eq!(s3_section(config).region, "us-east-1", "{source}");
+    assert_eq!(
+        s3_section(config).endpoint.as_deref(),
+        Some("http://127.0.0.1:9000"),
+        "{source}"
+    );
+    assert_eq!(s3_section(config).path_style_access, Some(true), "{source}");
+    assert_eq!(s3_section(config).access_key_id.as_deref(), Some("access"), "{source}");
+    assert_eq!(
+        s3_section(config).secret_access_key.as_deref(),
+        Some("secret"),
+        "{source}"
+    );
+    assert_eq!(s3_section(config).warehouse, "warehouse", "{source}");
+    assert_eq!(s3_section(config).codec, "json", "{source}");
 }
 
 /// One configuration, three accepted spellings: `.yaml`, `.yml`, and `.toml`
@@ -121,7 +227,7 @@ s3:
         let config = CatalogServerConfig::from_file(&path)
             .unwrap_or_else(|error| panic!("path_style_access {expected:?} must load: {error}"));
 
-        assert_eq!(config.s3.path_style_access, expected);
+        assert_eq!(s3_section(&config).path_style_access, expected);
     }
 }
 

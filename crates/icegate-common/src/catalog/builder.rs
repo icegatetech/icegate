@@ -15,7 +15,7 @@ use iceberg_catalog_glue::GlueCatalogBuilder;
 use iceberg_catalog_rest::RestCatalogBuilder;
 use iceberg_catalog_s3tables::S3TablesCatalogBuilder;
 use icegate_catalog_s3::{
-    CatalogCodecKind, S3Catalog, S3CatalogConfig, format_warehouse_uri, resolve_path_style_access,
+    AzureBlobCatalogConfig, CatalogCodecKind, S3Catalog, S3CatalogConfig, resolve_path_style_access,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -23,7 +23,7 @@ use super::{CacheConfig, CatalogBackend, CatalogConfig};
 use crate::error::{CommonError, Result};
 use crate::storage::cache::{StorageCache, build_storage_cache};
 use crate::storage::icegate_storage::IceGateStorageFactory;
-use crate::storage::{OperatorRegistry, PrefetchConfig, StorageBackend, StorageLayersConfig};
+use crate::storage::{AZURE_ACCOUNT_KEY_ENV, OperatorRegistry, PrefetchConfig, StorageBackend, StorageLayersConfig};
 
 /// `OpenTelemetry` scope of the operators a catalog's `FileIO` reads through.
 const ICEBERG_STORAGE_SCOPE: &str = "iceberg-storage";
@@ -175,9 +175,11 @@ impl IoHandle {
     /// registry is built again and then retained for the lifetime of the
     /// process (see the `storage::layers` module).
     pub fn storage_factory(&self) -> Arc<dyn iceberg::io::StorageFactory> {
-        let factory = self
-            .factory
-            .get_or_init(|| Arc::new(IceGateStorageFactory::new(self.layers_for(ICEBERG_STORAGE_SCOPE))));
+        let factory = self.factory.get_or_init(|| {
+            Arc::new(
+                IceGateStorageFactory::new(self.layers_for(ICEBERG_STORAGE_SCOPE)).with_backend(self.backend.as_ref()),
+            )
+        });
         Arc::clone(factory) as Arc<dyn iceberg::io::StorageFactory>
     }
 
@@ -423,8 +425,13 @@ impl CatalogBuilder {
             secret_access_key,
             warehouse: warehouse.to_string(),
             codec,
+            azure: read_azure_catalog_config(
+                &config.properties,
+                std::env::var(AZURE_ACCOUNT_KEY_ENV).ok().filter(|key| !key.trim().is_empty()),
+            )?,
             ..S3CatalogConfig::default()
         };
+        validate_root_store(s3_config.azure.as_ref(), io_cache.backend.as_ref())?;
         let file_io = FileIOBuilder::new(io_cache.storage_factory())
             .with_props(build_file_io_props(&config.properties, &s3_config))
             .build();
@@ -453,6 +460,86 @@ impl CatalogBuilder {
     }
 }
 
+/// Read the Azure Blob root of an S3-protocol catalog from `catalog.properties`.
+///
+/// Returns `None` when `azure.endpoint` is unset or blank, so the root stays on S3.
+/// `environment_account_key` is the value of [`AZURE_ACCOUNT_KEY_ENV`], used
+/// when the properties leave the key out; the caller reads it, so this stays a
+/// pure function of its inputs.
+///
+/// # Errors
+///
+/// Returns `CommonError::Config` when `azure.endpoint` is set without
+/// `azure.account-name`, or without an account key in either place.
+fn read_azure_catalog_config(
+    properties: &HashMap<String, String>,
+    environment_account_key: Option<String>,
+) -> Result<Option<AzureBlobCatalogConfig>> {
+    // A blank value counts as absent, so a template that renders `key: ""` is refused here
+    // instead of failing later at the first request.
+    let read_property = |key: &str| properties.get(key).filter(|value| !value.trim().is_empty());
+    let Some(endpoint) = read_property("azure.endpoint") else {
+        return Ok(None);
+    };
+    let read_required = |key: &str| {
+        read_property(key)
+            .cloned()
+            .ok_or_else(|| CommonError::Config(format!("S3 catalog: `azure.endpoint` is set but `{key}` is missing")))
+    };
+    let account_key = match read_property("azure.account-key") {
+        Some(account_key) => account_key.clone(),
+        None => environment_account_key.ok_or_else(|| {
+            CommonError::Config(format!(
+                "S3 catalog: `azure.endpoint` is set but `azure.account-key` is missing and {AZURE_ACCOUNT_KEY_ENV} is unset"
+            ))
+        })?,
+    };
+    Ok(Some(AzureBlobCatalogConfig {
+        endpoint: endpoint.clone(),
+        account_name: read_required("azure.account-name")?,
+        account_key,
+    }))
+}
+
+/// Refuse a catalog root kept in a different store from the component's table files.
+///
+/// The catalog derives table locations from its own root, while the component reads them
+/// through its storage backend and ignores the host of an `abfss://` location, so a root and
+/// a backend naming different stores would leave the root apart from the tables it lists. A
+/// handle without a backend, as a catalog-only tool builds, has nothing to compare against.
+///
+/// # Errors
+///
+/// Returns `CommonError::Config` when exactly one of the root and the backend is on Azure, or
+/// when both are but name different accounts or endpoints.
+fn validate_root_store(root_account: Option<&AzureBlobCatalogConfig>, backend: Option<&StorageBackend>) -> Result<()> {
+    match (root_account, backend) {
+        (_, None)
+        | (None, Some(StorageBackend::S3(_) | StorageBackend::Memory | StorageBackend::FileSystem { .. })) => Ok(()),
+        (Some(root_account), Some(StorageBackend::Azure(storage_account))) => {
+            let is_same_account = root_account.account_name == storage_account.account_name
+                && root_account.endpoint.trim_end_matches('/') == storage_account.endpoint.trim_end_matches('/');
+            if is_same_account {
+                Ok(())
+            } else {
+                Err(CommonError::Config(format!(
+                    "S3 catalog: the root's Azure account `{}` at `{}` differs from the storage backend's `{}` at `{}`",
+                    root_account.account_name,
+                    root_account.endpoint,
+                    storage_account.account_name,
+                    storage_account.endpoint
+                )))
+            }
+        }
+        (Some(_), Some(StorageBackend::S3(_) | StorageBackend::Memory | StorageBackend::FileSystem { .. })) => Err(
+            CommonError::Config("S3 catalog: `azure.endpoint` is set but the storage backend is not azure".to_string()),
+        ),
+        (None, Some(StorageBackend::Azure(_))) => Err(CommonError::Config(
+            "S3 catalog: the storage backend is azure but catalog.properties sets no `azure.endpoint`".to_string(),
+        )),
+    }
+}
+
 /// Assemble the `FileIO` properties for tables the S3 catalog returns.
 ///
 /// Every key `s3_config` also owns is written from it rather than from
@@ -462,10 +549,7 @@ impl CatalogBuilder {
 /// `s3_config` was itself built from them.
 fn build_file_io_props(properties: &HashMap<String, String>, s3_config: &S3CatalogConfig) -> HashMap<String, String> {
     let mut file_io_props = properties.clone();
-    file_io_props.insert(
-        "warehouse".to_string(),
-        format_warehouse_uri(&s3_config.bucket, &s3_config.warehouse),
-    );
+    file_io_props.insert("warehouse".to_string(), s3_config.format_warehouse_uri());
     file_io_props.insert(
         "s3.path-style-access".to_string(),
         resolve_path_style_access(s3_config.path_style_access, s3_config.endpoint.as_deref()).to_string(),
@@ -631,6 +715,113 @@ mod tests {
             .expect_err("unparsable s3.path-style-access must fail");
 
         assert!(matches!(error, CommonError::Config(_)), "{error}");
+    }
+
+    #[test]
+    fn azure_catalog_root_is_absent_without_an_endpoint() {
+        let properties = HashMap::from([("bucket".to_string(), "warehouse".to_string())]);
+        assert!(matches!(read_azure_catalog_config(&properties, None), Ok(None)));
+    }
+
+    #[test]
+    fn azure_catalog_root_requires_the_account_key() {
+        let properties = HashMap::from([
+            (
+                "azure.endpoint".to_string(),
+                "http://127.0.0.1:10000/devstoreaccount1".to_string(),
+            ),
+            ("azure.account-name".to_string(), "devstoreaccount1".to_string()),
+        ]);
+        assert!(matches!(
+            read_azure_catalog_config(&properties, None),
+            Err(CommonError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn catalog_root_must_live_in_the_store_of_the_storage_backend() {
+        let root_account = AzureBlobCatalogConfig {
+            endpoint: "http://127.0.0.1:10000/devstoreaccount1/".to_string(),
+            account_name: "devstoreaccount1".to_string(),
+            account_key: "a2V5".to_string(),
+        };
+        let azure_backend = |account_name: &str| {
+            StorageBackend::Azure(crate::storage::AzureBlobConfig {
+                endpoint: "http://127.0.0.1:10000/devstoreaccount1".to_string(),
+                account_name: account_name.to_string(),
+                account_key: "a2V5".to_string(),
+            })
+        };
+        let non_azure_backend = StorageBackend::Memory;
+
+        assert!(validate_root_store(Some(&root_account), None).is_ok());
+        assert!(validate_root_store(None, Some(&non_azure_backend)).is_ok());
+        assert!(validate_root_store(Some(&root_account), Some(&azure_backend("devstoreaccount1"))).is_ok());
+
+        for (root, backend) in [
+            (Some(&root_account), non_azure_backend),
+            (None, azure_backend("devstoreaccount1")),
+            (Some(&root_account), azure_backend("otheraccount")),
+        ] {
+            assert!(
+                matches!(validate_root_store(root, Some(&backend)), Err(CommonError::Config(_))),
+                "{backend:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn azure_catalog_root_refuses_a_blank_account_name() {
+        let properties = HashMap::from([
+            (
+                "azure.endpoint".to_string(),
+                "http://127.0.0.1:10000/devstoreaccount1".to_string(),
+            ),
+            ("azure.account-name".to_string(), " ".to_string()),
+            ("azure.account-key".to_string(), "a2V5".to_string()),
+        ]);
+        assert!(matches!(
+            read_azure_catalog_config(&properties, None),
+            Err(CommonError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn azure_catalog_root_reads_every_account_property() {
+        let properties = HashMap::from([
+            (
+                "azure.endpoint".to_string(),
+                "http://127.0.0.1:10000/devstoreaccount1".to_string(),
+            ),
+            ("azure.account-name".to_string(), "devstoreaccount1".to_string()),
+            ("azure.account-key".to_string(), "a2V5".to_string()),
+        ]);
+        let azure = read_azure_catalog_config(&properties, None)
+            .expect("complete azure properties")
+            .expect("an azure root");
+        assert_eq!(azure.account_name, "devstoreaccount1");
+        assert_eq!(azure.account_key, "a2V5");
+    }
+
+    #[test]
+    fn azure_catalog_root_takes_the_environment_key_only_when_the_properties_omit_it() {
+        let mut properties = HashMap::from([
+            (
+                "azure.endpoint".to_string(),
+                "http://127.0.0.1:10000/devstoreaccount1".to_string(),
+            ),
+            ("azure.account-name".to_string(), "devstoreaccount1".to_string()),
+        ]);
+        let from_environment = read_azure_catalog_config(&properties, Some("ZW52".to_string()))
+            .expect("a key from the environment")
+            .expect("an azure root");
+        assert_eq!(from_environment.account_key, "ZW52");
+
+        properties.insert("azure.account-key".to_string(), "a2V5".to_string());
+        let from_properties = read_azure_catalog_config(&properties, Some("ZW52".to_string()))
+            .expect("a key in the properties")
+            .expect("an azure root");
+        assert_eq!(from_properties.account_key, "a2V5");
     }
 
     #[test]

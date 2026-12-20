@@ -305,6 +305,7 @@ fn compaction_config(conn: &StorageConn) -> CompactionConfig {
         request_timeout_secs: 30,
         access_key_id: Some(conn.access_key.clone()),
         secret_access_key: Some(conn.secret_key.clone()),
+        azure: None,
     };
 
     CompactionConfig {

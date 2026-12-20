@@ -71,15 +71,16 @@ icegate-query-grammar = { path = "crates/icegate-query-grammar" }
 # feature is workspace-wide, so it is enabled once here; which pool actually records is
 # decided per pool by whether it is given a sink (`JobsManagerBuilder::metrics`). A task's
 # trace id is recorded by IceGate's own start hook (`icegate_common::job_baggage`), so no
-# tracing feature is enabled.
-jobmanager = { git = "https://github.com/icegatetech/jobmanager", rev = "4248aec483a6e2f9cb2737d70b0f7046c23b5321", features = ["metrics-otel"] }
+# tracing feature is enabled. `storage-azure` is the job-state backend an Azure Blob
+# deployment selects through `jobsmanager.storage.azure`.
+jobmanager = { git = "https://github.com/icegatetech/jobmanager", rev = "4248aec483a6e2f9cb2737d70b0f7046c23b5321", features = ["metrics-otel", "storage-azure"] }
 
 # Arrow ecosystem (must match iceberg's version)
 arrow = { version = "58.4", default-features = false, features = ["prettyprint"] }
 arrow-flight = { version = "58.4", default-features = false, features = ["flight-sql"] }
 parquet = { version = "58.4", default-features = false, features = ["arrow", "object_store", "zstd"] }
-object_store = { version = "0.13", features = ["aws"] }
-opendal = { version = "0.57", features = ["services-s3", "services-fs", "layers-otel-trace", "layers-otel-metrics"]}
+object_store = { version = "0.13", features = ["aws", "azure"] }
+opendal = { version = "0.57", features = ["services-s3", "services-azblob", "services-fs", "layers-otel-trace", "layers-otel-metrics"]}
 # Pinned exactly. 0.56/0.57 want object_store ^0.13.1, which is what parquet 58.4
 # uses; 0.58.x moves to opendal 0.58, whose Layer trait was redesigned around
 # `Servicer`/`apply_service` and would require rewriting CacheLayer/PrefetchLayer.
@@ -207,6 +208,7 @@ zstd = "0.13"
 base64 = "0.22"
 percent-encoding = "2"
 sha2 = "0.10"
+hmac = "0.12"
 dashmap = "6.1"
 lru = "0.18"
 url = "2"
