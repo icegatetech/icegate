@@ -1,7 +1,8 @@
 //! Signal-agnostic helpers for composing OTLP partial-success responses.
 //!
-//! Transform-time drops (strict-conformance rejections) and WAL-side partial
-//! failures both contribute to the per-signal `rejected_*` count. The per-signal
+//! Transform-time drops (strict-conformance rejections) are the only source of
+//! the per-signal `rejected_*` count: a failed WAL write is a retryable error,
+//! never a partial success, which the OTLP protocol forbids a client to retry. The per-signal
 //! submodules ([`metrics`], [`traces`]) wrap these primitives with their own
 //! message constants and nouns so the HTTP and gRPC handlers stay in lockstep
 //! across signals. The WAL-write orchestration that consumes these helpers lives
@@ -36,18 +37,4 @@ pub fn finish_with_drops(request_metrics: &OtlpRequestRecorder, drops: usize) {
     } else {
         request_metrics.finish_ok();
     }
-}
-
-/// Compose a combined error message when both transform-time drops and a
-/// WAL-side partial failure contributed to rejections.
-///
-/// When `drops == 0` the WAL reason is returned verbatim so existing WAL-only
-/// failures keep their original wording. `drop_noun` names the rejected unit
-/// (e.g. `"span(s)"`, `"data point(s)"`) and `transform_msg` is the signal's
-/// strict-conformance message.
-pub fn compose_partial_reason(wal_reason: &str, drops: usize, drop_noun: &str, transform_msg: &str) -> String {
-    if drops == 0 {
-        return wal_reason.to_string();
-    }
-    format!("{wal_reason}; also {drops} {drop_noun} rejected at transform: {transform_msg}")
 }

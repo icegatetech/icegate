@@ -1,7 +1,7 @@
 //! Helpers for composing OTLP metrics partial-success responses.
 //!
-//! Transform-time drops (strict OTLP-conformance rejections) and WAL-side
-//! partial failures both contribute to `rejectedDataPoints`. The HTTP and gRPC
+//! Transform-time drops (strict OTLP-conformance rejections) make up
+//! `rejectedDataPoints`. The HTTP and gRPC
 //! handlers share these so the two protocols stay in lockstep; the WAL-write
 //! orchestration that consumes them lives in [`crate::wal`].
 
@@ -20,8 +20,6 @@ pub const INVALID_METRIC_MSG: &str = concat!(
 
 /// Noun used in metrics partial-success error messages.
 const COUNT_NOUN: &str = "data points";
-/// Noun used in the combined transform/WAL partial-success message.
-const DROP_NOUN: &str = "data point(s)";
 
 /// Narrow a `usize` drop count to `i64` for OTLP partial-success reporting.
 ///
@@ -36,14 +34,6 @@ pub fn rejected_data_points_from_drops(drops: usize) -> Result<Option<i64>, Inge
 /// drops, otherwise "ok".
 pub fn finish_metrics_with_drops(request_metrics: &OtlpRequestRecorder, drops: usize) {
     super::finish_with_drops(request_metrics, drops);
-}
-
-/// Compose a combined error message when both transform-time drops and a
-/// WAL-side partial failure contributed to rejections.
-///
-/// When `drops == 0` the WAL reason is returned verbatim.
-pub fn compose_partial_reason(wal_reason: &str, drops: usize) -> String {
-    super::compose_partial_reason(wal_reason, drops, DROP_NOUN, INVALID_METRIC_MSG)
 }
 
 /// Partial-success payload from transform-time drops alone: `Some((rejected,
@@ -64,18 +54,5 @@ mod tests {
     #[test]
     fn rejected_data_points_from_drops_small_value_passes_through() {
         assert_eq!(rejected_data_points_from_drops(5).expect("ok"), Some(5));
-    }
-
-    #[test]
-    fn compose_partial_reason_without_drops_returns_wal_verbatim() {
-        assert_eq!(compose_partial_reason("wal-err", 0), "wal-err".to_string());
-    }
-
-    #[test]
-    fn compose_partial_reason_with_drops_combines_causes() {
-        let msg = compose_partial_reason("wal-err", 3);
-        assert!(msg.starts_with("wal-err"));
-        assert!(msg.contains("3 data point(s)"));
-        assert!(msg.contains(INVALID_METRIC_MSG));
     }
 }

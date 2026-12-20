@@ -81,6 +81,15 @@ pub enum IngestError {
     #[error("WAL acknowledgement deadline exceeded")]
     AckTimeout,
 
+    /// The WAL writer could not persist the segment holding the request, so the
+    /// request was never acknowledged as durable. A client retry does not
+    /// duplicate it, unless the store applied a write it reported as failed,
+    /// which leaves the request at-least-once like [`Self::AckTimeout`].
+    /// Surfaces as a retryable 503 / `UNAVAILABLE`, never as a partial success:
+    /// the OTLP protocol forbids a client to retry a partial success.
+    #[error("WAL write failed: {0}")]
+    WalWrite(String),
+
     /// Other errors
     #[error("other error: {0}")]
     Other(#[from] Box<dyn Error + Send + Sync>),
@@ -131,6 +140,7 @@ impl IngestError {
             // newer than the cached table is resolved by reloading it.
             Self::QueueFull
             | Self::AckTimeout
+            | Self::WalWrite(_)
             | Self::SchemaTransition(SchemaTransitionError::ColumnNotInTable { .. }) => true,
             Self::SchemaTransition(
                 SchemaTransitionError::RequiredColumnMissing { .. } | SchemaTransitionError::ColumnTypeChanged { .. },
@@ -203,5 +213,6 @@ mod tests {
     fn backpressure_errors_are_retryable() {
         assert!(IngestError::QueueFull.is_retryable());
         assert!(IngestError::AckTimeout.is_retryable());
+        assert!(IngestError::WalWrite("segment conflict".to_string()).is_retryable());
     }
 }

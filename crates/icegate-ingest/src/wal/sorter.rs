@@ -239,7 +239,7 @@ mod tests {
     use super::{WalSorter, sort_logs, sort_metrics, sort_operations, sort_spans};
     use crate::error::IngestError;
     use crate::wal::{
-        RowGroupBoundaryKey, RowGroupBoundaryRange, RowGroupBoundaryValue, SortColumnsDescriptor, WalAckOutcome,
+        RowGroupBoundaryKey, RowGroupBoundaryRange, RowGroupBoundaryValue, SortColumnsDescriptor,
         deserialize_row_group_boundary_range, serialize_row_group_boundary_range, submit_sorted_rows_to_wal,
         test_utils::{
             boundary_component_string, boundary_component_timestamp_micros, logs_row_group_boundary_range_from_batch,
@@ -656,10 +656,7 @@ mod tests {
             .expect("prepare wal write")
             .expect("prepared wal write");
         let pending = submit_sorted_rows_to_wal(&tx, prepared).expect("submit wal write");
-        let summary = match pending.wait_for_ack().await.expect("wait for wal ack") {
-            WalAckOutcome::Success(summary) => summary,
-            WalAckOutcome::Partial(_) => panic!("unexpected partial wal write"),
-        };
+        let summary = pending.wait_for_ack().await.expect("wait for wal ack");
         writer.await.expect("writer task");
 
         assert_eq!(summary.offset, Some(7));
@@ -668,7 +665,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wait_for_ack_returns_partial_failure() {
+    async fn wait_for_ack_returns_a_retryable_error_when_the_wal_write_fails() {
         let batch = logs_batch();
         let (tx, mut rx) = channel(1);
 
@@ -676,10 +673,7 @@ mod tests {
             let request = rx.recv().await.expect("write request");
             request
                 .response_tx
-                .send(WriteResult::failed(
-                    "partial wal failure",
-                    Some("trace-ack".to_string()),
-                ))
+                .send(WriteResult::failed("segment conflict", Some("trace-ack".to_string())))
                 .expect("send ack");
         });
 
@@ -687,17 +681,15 @@ mod tests {
             .expect("prepare wal write")
             .expect("prepared wal write");
         let pending = submit_sorted_rows_to_wal(&tx, prepared).expect("submit wal write");
-        let outcome = pending.wait_for_ack().await.expect("wait for wal ack");
+        let error = pending
+            .wait_for_ack()
+            .await
+            .err()
+            .expect("a failed WAL write must not be acknowledged");
         writer.await.expect("writer task");
 
-        match outcome {
-            WalAckOutcome::Success(_) => panic!("unexpected successful wal write"),
-            WalAckOutcome::Partial(partial) => {
-                assert_eq!(partial.rejected_records, 5);
-                assert_eq!(partial.reason, "partial wal failure");
-                assert_eq!(partial.trace_context.as_deref(), Some("trace-ack"));
-            }
-        }
+        assert!(matches!(&error, IngestError::WalWrite(reason) if reason == "segment conflict"));
+        assert!(error.is_retryable());
     }
 
     #[test]
