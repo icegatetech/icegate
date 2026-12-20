@@ -53,6 +53,18 @@ impl PendingFlush {
         self.requests.iter().map(|request| request.row_groups.len()).sum()
     }
 
+    /// Drops the requests whose caller no longer waits for the result, and returns how many.
+    ///
+    /// A caller that stopped waiting has already answered its own client, typically with a
+    /// retryable error, so writing its rows would store them a second time when the client
+    /// retries. A caller that stops waiting after this point is not seen, and its rows are
+    /// still written.
+    pub fn drop_abandoned_requests(&mut self) -> usize {
+        let request_count = self.requests.len();
+        self.requests.retain(|request| !request.response_tx.is_closed());
+        request_count - self.requests.len()
+    }
+
     /// Returns all batches in flush order.
     #[must_use]
     pub fn row_groups(&self) -> Vec<PreparedWalRowGroup> {
@@ -371,5 +383,20 @@ mod tests {
 
         let pending = acc.take_pending_flush();
         assert_eq!(pending.request_count(), 1);
+    }
+
+    #[test]
+    fn drop_abandoned_requests_keeps_only_requests_still_awaited() {
+        let mut acc = TopicAccumulator::new();
+        let (abandoned_tx, abandoned_rx) = oneshot::channel();
+        let (awaited_tx, _awaited_rx) = oneshot::channel();
+        acc.add(vec![prepared_batch(2)], abandoned_tx, None);
+        acc.add(vec![prepared_batch(3)], awaited_tx, None);
+        drop(abandoned_rx);
+        let mut pending = acc.take_pending_flush();
+
+        assert_eq!(pending.drop_abandoned_requests(), 1);
+        assert_eq!(pending.request_count(), 1);
+        assert_eq!(pending.row_groups()[0].batch.num_rows(), 3);
     }
 }
