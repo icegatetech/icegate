@@ -372,17 +372,21 @@ impl QueueWriter {
             }
         };
 
+        if pending_flush.is_empty() {
+            debug!("No batches to flush");
+            return Ok(());
+        }
+        self.events.on_accumulator_state_update(topic.as_str(), 0, 0, 0);
+
         let abandoned_request_count = pending_flush.drop_abandoned_requests();
         if abandoned_request_count > 0 {
             warn!(
                 requests = abandoned_request_count,
                 "Dropped write requests whose callers stopped waiting for the result"
             );
-        }
-
-        if pending_flush.is_empty() {
-            debug!("No batches to flush");
-            return Ok(());
+            if pending_flush.is_empty() {
+                return Ok(());
+            }
         }
 
         let request_count = pending_flush.request_count();
@@ -392,7 +396,6 @@ impl QueueWriter {
             row_groups = total_row_groups,
             "Flushing topic batches"
         );
-        self.events.on_accumulator_state_update(topic.as_str(), 0, 0, 0);
 
         // Add span links for all trace contexts from batched requests
         icegate_common::add_span_links(pending_flush.trace_contexts());
@@ -1162,6 +1165,8 @@ mod tests {
     /// be written: the retry would store them twice. The request still waiting is written alone.
     #[tokio::test]
     async fn flush_skips_a_request_whose_caller_stopped_waiting() {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+
         let store = Arc::new(InMemory::new());
         let config = QueueConfig::new("queue")
             .with_max_row_group_size(12)
@@ -1195,18 +1200,14 @@ mod tests {
         handle.await.unwrap().unwrap();
 
         assert_eq!(result.offset(), Some(0));
-        let reader = ParquetQueueReader::new("queue", store, 12).unwrap();
-        let rows = reader
-            .read_segment(&"logs".to_string(), 0, &[0], &CancellationToken::new())
-            .await
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap()
-            .iter()
-            .map(RecordBatch::num_rows)
-            .sum::<usize>();
-        assert_eq!(rows, 4, "only the waiting request is written");
+        let path = Path::from("queue/logs/00000000000000000000.parquet");
+        let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
+        let segment = SerializedFileReader::new(bytes).unwrap();
+        assert_eq!(
+            segment.metadata().file_metadata().num_rows(),
+            4,
+            "only the waiting request is written"
+        );
     }
 
     #[tokio::test]
