@@ -1,10 +1,10 @@
 //! The OTLP listeners over TLS and over plaintext, started through the same `run` functions the
 //! binary spawns, so every request crosses a real socket into the router or the gRPC service.
 //!
-//! The tenant policy is `multi` and no request names a tenant, so the answer under test is the
-//! tenant refusal. It is produced behind the transport, by the router or the interceptor, which
-//! shows the request got through; and it needs no WAL write, so the write channel's receiver is
-//! dropped.
+//! The tenant policy is `multi`. A request that names no tenant gets the tenant refusal, produced
+//! behind the transport by the router or the interceptor, which shows the request got through. A
+//! request that names one is decoded and handed to the WAL, whose receiver is dropped, so its
+//! answer is the internal error of a closed write channel and no WAL write is needed.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{error::Error, fs, future::Future, net::Ipv4Addr, sync::Arc, time::Duration};
@@ -17,8 +17,9 @@ use icegate_ingest::{
     otlp_grpc::{self, OtlpGrpcConfig, OtlpGrpcService},
     otlp_http::{self, OtlpHttpConfig, OtlpHttpState},
 };
-use opentelemetry_proto::tonic::collector::logs::v1::{
-    ExportLogsServiceRequest, logs_service_client::LogsServiceClient,
+use opentelemetry_proto::tonic::{
+    collector::logs::v1::{ExportLogsServiceRequest, logs_service_client::LogsServiceClient},
+    logs::v1::{LogRecord, ResourceLogs, ScopeLogs},
 };
 use rcgen::{CertificateParams, KeyPair};
 use tempfile::TempDir;
@@ -38,7 +39,8 @@ use tokio_rustls::{
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tonic::{
-    Code,
+    Code, Request,
+    codec::CompressionEncoding,
     transport::{Certificate, Channel, ClientTlsConfig, Endpoint},
 };
 
@@ -267,6 +269,30 @@ async fn export_logs_without_tenant(channel: Channel) -> Code {
         .code()
 }
 
+/// Export one log record for tenant `demo` over `channel`, compressed with `encoding`, and return
+/// the code of the answer.
+async fn export_compressed_logs(channel: Channel, encoding: CompressionEncoding) -> Code {
+    let mut request = Request::new(ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![LogRecord::default()],
+                ..ScopeLogs::default()
+            }],
+            ..ResourceLogs::default()
+        }],
+    });
+    request.metadata_mut().insert(
+        icegate_common::TENANT_ID_HEADER,
+        "demo".parse().expect("tenant metadata value"),
+    );
+    LogsServiceClient::new(channel)
+        .send_compressed(encoding)
+        .export(request)
+        .await
+        .expect_err("the closed write channel fails the export")
+        .code()
+}
+
 fn build_grpc_endpoint(scheme: &str, port: u16) -> Endpoint {
     Endpoint::from_shared(format!("{scheme}://{}:{port}", Ipv4Addr::LOCALHOST))
         .expect("endpoint")
@@ -336,4 +362,22 @@ async fn otlp_grpc_answers_in_plaintext_without_a_certificate() {
     server.stop().await;
 
     assert_eq!(code, Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn otlp_grpc_decodes_gzip_and_zstd_requests() {
+    let server = start_grpc_server(None).await;
+
+    for encoding in [CompressionEncoding::Gzip, CompressionEncoding::Zstd] {
+        let channel = build_grpc_endpoint("http", server.port)
+            .connect()
+            .await
+            .expect("connect in plaintext");
+        let code = export_compressed_logs(channel, encoding).await;
+
+        // `Internal` comes from the closed write channel, after the body was decompressed and
+        // decoded; a server that refused the encoding would answer `Unimplemented`.
+        assert_eq!(code, Code::Internal, "{encoding:?}");
+    }
+    server.stop().await;
 }
