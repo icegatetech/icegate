@@ -5315,6 +5315,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "typetag",
  "uuid",
 ]
 

@@ -79,8 +79,8 @@ Set `storage.azure.endpoint` and `storage.azure.accountName`, and keep the accou
 in a Secret named by `azure.existingSecret`, under the key `azure-storage-account-key`.
 Every component then keeps its table files, WAL, catalog root and job state in that
 account. The bucket names in the values name blob containers, which must exist before
-the release starts. The catalog REST server (`catalogServer`) reads an S3 root only and
-cannot be enabled together with Azure storage.
+the release starts. The catalog REST server (`catalogServer`) then serves the catalog root
+in that account too, and announces its tables at `abfss://` locations.
 
 ## Using an external Iceberg REST catalog
 

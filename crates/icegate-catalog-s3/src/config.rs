@@ -18,6 +18,8 @@ use serde::Deserialize;
 #[cfg(feature = "rest")]
 use crate::api::{CatalogApiConfig, CatalogApiConfigError, CatalogPrefix};
 use crate::infra::retrier::RetrierConfig;
+#[cfg(feature = "rest")]
+use crate::storage::azure_table_io::{AzureBlobTableStorage, AzureBlobTableStorageFactory};
 use crate::storage::codec::{CatalogCodec, json::JsonCatalogCodec};
 
 /// Build the backoff curve for transient storage I/O (timeouts, throttling, 5xx).
@@ -303,13 +305,40 @@ impl Default for S3CatalogConfig {
 }
 
 /// Standalone `CatalogServer` process configuration.
+///
+/// A configuration file names exactly one storage section, `s3` or `azure`;
+/// a file with both or neither is refused while it is read, before any other
+/// setting is checked.
 #[cfg(feature = "rest")]
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct CatalogServerConfig {
     /// HTTP listener and pagination settings.
     pub http: CatalogServerHttpConfig,
-    /// S3 storage settings shared by catalog root and returned table `FileIO`s.
-    pub s3: CatalogServerS3Config,
+    /// Storage holding the catalog root, shared by the returned table `FileIO`s.
+    pub storage: CatalogServerStorageConfig,
+}
+
+/// Storage of the catalog root served by the standalone `CatalogServer`.
+#[cfg(feature = "rest")]
+#[derive(Debug, Clone)]
+pub enum CatalogServerStorageConfig {
+    /// The `s3` section: an S3 bucket.
+    S3(CatalogServerS3Config),
+    /// The `azure` section: a blob container of an Azure storage account.
+    Azure(CatalogServerAzureConfig),
+}
+
+/// The file as written, before its storage section is resolved: both sections
+/// are optional here so that a file naming two, or none, is refused with an
+/// error of its own rather than a generic parse failure.
+#[cfg(feature = "rest")]
+#[derive(Deserialize)]
+struct CatalogServerConfigFile {
+    http: CatalogServerHttpConfig,
+    #[serde(default)]
+    s3: Option<CatalogServerS3Config>,
+    #[serde(default)]
+    azure: Option<CatalogServerAzureConfig>,
 }
 
 /// HTTP settings for the standalone `CatalogServer`.
@@ -377,14 +406,207 @@ impl std::fmt::Debug for CatalogServerS3Config {
 }
 
 #[cfg(feature = "rest")]
+impl CatalogServerS3Config {
+    fn validate(&self) -> Result<(), CatalogServerConfigError> {
+        if !is_usable_bucket_name(&self.bucket) {
+            return Err(CatalogServerConfigError::InvalidBucket);
+        }
+        if self.region.trim().is_empty() {
+            return Err(CatalogServerConfigError::EmptyRegion);
+        }
+        match (&self.access_key_id, &self.secret_access_key) {
+            (Some(_), None) => return Err(CatalogServerConfigError::AccessKeyWithoutSecretKey),
+            (None, Some(_)) => return Err(CatalogServerConfigError::SecretKeyWithoutAccessKey),
+            _ => {}
+        }
+        // The codec is converted again by `build_catalog_config`; parsing it
+        // here keeps `validate` the single point that admits a file, so an
+        // unsupported codec cannot load and only fail on a later conversion.
+        self.codec.parse::<CatalogCodecKind>()?;
+        Ok(())
+    }
+
+    fn build_catalog_config(&self) -> Result<S3CatalogConfig, CatalogServerConfigError> {
+        Ok(S3CatalogConfig {
+            bucket: self.bucket.clone(),
+            region: self.region.clone(),
+            endpoint: self.endpoint.clone(),
+            path_style_access: self.path_style_access,
+            access_key_id: self.access_key_id.clone(),
+            secret_access_key: self.secret_access_key.clone(),
+            warehouse: self.warehouse.clone(),
+            codec: self.codec.parse()?,
+            ..S3CatalogConfig::default()
+        })
+    }
+
+    fn build_file_io(&self, warehouse_uri: String) -> FileIO {
+        let mut properties = HashMap::from([
+            ("warehouse".to_string(), warehouse_uri),
+            ("s3.region".to_string(), self.region.clone()),
+            (
+                "s3.path-style-access".to_string(),
+                resolve_path_style_access(self.path_style_access, self.endpoint.as_deref()).to_string(),
+            ),
+        ]);
+        if let Some(endpoint) = &self.endpoint {
+            properties.insert("s3.endpoint".to_string(), endpoint.clone());
+        }
+        if let (Some(access_key_id), Some(secret_access_key)) = (&self.access_key_id, &self.secret_access_key) {
+            properties.insert("s3.access-key-id".to_string(), access_key_id.clone());
+            properties.insert("s3.secret-access-key".to_string(), secret_access_key.clone());
+        }
+        // `configured_scheme` is gone from this variant as of the iceberg bump —
+        // the scheme is taken from the `warehouse` property instead, which is
+        // already an `s3://` URI here.
+        FileIOBuilder::new(Arc::new(OpenDalStorageFactory::S3 {
+            customized_credential_load: None,
+        }))
+        .with_props(properties)
+        .build()
+    }
+}
+
+/// Environment variable the account key of an `azure` section is read from
+/// when the file leaves the key out, so a deployment can keep it in a secret.
+#[cfg(feature = "rest")]
+pub const AZURE_ACCOUNT_KEY_ENV: &str = "AZURE_STORAGE_ACCOUNT_KEY";
+
+/// The account key [`AZURE_ACCOUNT_KEY_ENV`] holds, empty when it is unset;
+/// validation then refuses the section.
+#[cfg(feature = "rest")]
+fn read_azure_account_key_from_environment() -> String {
+    std::env::var(AZURE_ACCOUNT_KEY_ENV).unwrap_or_default()
+}
+
+/// Azure Blob Storage settings for the standalone `CatalogServer`.
+///
+/// Tables are announced at `abfss://` locations derived from these settings,
+/// see [`format_azure_warehouse_uri`].
+#[cfg(feature = "rest")]
+#[derive(Clone, Deserialize)]
+pub struct CatalogServerAzureConfig {
+    /// Blob container holding the catalog root and table metadata.
+    pub container: String,
+    /// Blob service endpoint of the account, see [`AzureBlobCatalogConfig::endpoint`].
+    pub endpoint: String,
+    /// Storage account name.
+    pub account_name: String,
+    /// Storage account key, read from [`AZURE_ACCOUNT_KEY_ENV`] when the file
+    /// leaves it out. Redacted in [`Debug`](std::fmt::Debug) output.
+    #[serde(default = "read_azure_account_key_from_environment")]
+    pub account_key: String,
+    /// Warehouse prefix inside the container.
+    pub warehouse: String,
+    /// Catalog root codec name.
+    #[serde(default = "default_catalog_codec")]
+    pub codec: String,
+}
+
+#[cfg(feature = "rest")]
+impl std::fmt::Debug for CatalogServerAzureConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CatalogServerAzureConfig")
+            .field("container", &self.container)
+            .field("endpoint", &self.endpoint)
+            .field("account_name", &self.account_name)
+            .field("account_key", &"<redacted>")
+            .field("warehouse", &self.warehouse)
+            .field("codec", &self.codec)
+            .finish()
+    }
+}
+
+#[cfg(feature = "rest")]
+impl CatalogServerAzureConfig {
+    fn validate(&self) -> Result<(), CatalogServerConfigError> {
+        if !is_usable_bucket_name(&self.container) {
+            return Err(CatalogServerConfigError::InvalidContainer);
+        }
+        if self.endpoint.trim().is_empty() {
+            return Err(CatalogServerConfigError::EmptyAzureEndpoint);
+        }
+        if self.account_name.trim().is_empty() {
+            return Err(CatalogServerConfigError::EmptyAzureAccountName);
+        }
+        if self.account_key.trim().is_empty() {
+            return Err(CatalogServerConfigError::EmptyAzureAccountKey);
+        }
+        self.codec.parse::<CatalogCodecKind>()?;
+        Ok(())
+    }
+
+    fn build_account_config(&self) -> AzureBlobCatalogConfig {
+        AzureBlobCatalogConfig {
+            endpoint: self.endpoint.clone(),
+            account_name: self.account_name.clone(),
+            account_key: self.account_key.clone(),
+        }
+    }
+
+    fn build_catalog_config(&self) -> Result<S3CatalogConfig, CatalogServerConfigError> {
+        Ok(S3CatalogConfig {
+            bucket: self.container.clone(),
+            warehouse: self.warehouse.clone(),
+            codec: self.codec.parse()?,
+            azure: Some(self.build_account_config()),
+            ..S3CatalogConfig::default()
+        })
+    }
+
+    fn build_file_io(&self, warehouse_uri: String) -> Result<FileIO, CatalogServerConfigError> {
+        let storage = AzureBlobTableStorage::new(&self.build_account_config(), &self.container)
+            .map_err(CatalogServerConfigError::Storage)?;
+        Ok(FileIOBuilder::new(Arc::new(AzureBlobTableStorageFactory::new(storage)))
+            .with_prop("warehouse", warehouse_uri)
+            .build())
+    }
+}
+
+#[cfg(feature = "rest")]
+impl CatalogServerStorageConfig {
+    fn validate(&self) -> Result<(), CatalogServerConfigError> {
+        match self {
+            Self::S3(s3) => s3.validate(),
+            Self::Azure(azure) => azure.validate(),
+        }
+    }
+
+    /// Convert to the catalog library configuration without validating it first.
+    fn build_catalog_config(&self) -> Result<S3CatalogConfig, CatalogServerConfigError> {
+        match self {
+            Self::S3(s3) => s3.build_catalog_config(),
+            Self::Azure(azure) => azure.build_catalog_config(),
+        }
+    }
+}
+
+/// Decide whether a bucket, or blob container, name is non-empty and free of
+/// whitespace.
+///
+/// That is the whole invariant, and deliberately not a naming syntax check:
+/// the store owns the full naming rules, and a partial copy of them here would
+/// only drift. What this guards is that one value is usable verbatim in all
+/// three of its destinations: the warehouse URI announced over REST, the
+/// [`S3CatalogConfig`] the storage layer addresses, and the table [`FileIO`].
+/// Whitespace is therefore rejected rather than trimmed: normalizing it for one
+/// consumer would leave the others addressing a different bucket and defer the
+/// failure to the first storage call.
+#[cfg(feature = "rest")]
+fn is_usable_bucket_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(char::is_whitespace)
+}
+
+#[cfg(feature = "rest")]
 fn default_catalog_codec() -> String {
     "json".to_string()
 }
 
 /// Rejected or unreadable standalone `CatalogServer` process configuration.
 ///
-/// Raised before a listener is bound or S3 is touched, so the `serve` command
-/// fails on a configuration error rather than a late runtime failure.
+/// Raised before a listener is bound or storage is touched, so the `serve`
+/// command fails on a configuration error rather than a late runtime failure.
 #[cfg(feature = "rest")]
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogServerConfigError {
@@ -409,6 +631,14 @@ pub enum CatalogServerConfigError {
     #[error("invalid catalog server config: {0}")]
     Parse(String),
 
+    /// The file has neither an `s3` nor an `azure` section.
+    #[error("catalog server config needs an s3 or an azure section")]
+    MissingStorageSection,
+
+    /// The file has both an `s3` and an `azure` section.
+    #[error("catalog server config must have only one of the s3 and azure sections")]
+    ConflictingStorageSections,
+
     /// The S3 bucket is empty or contains whitespace.
     #[error("catalog S3 bucket cannot be empty or contain whitespace")]
     InvalidBucket,
@@ -425,6 +655,22 @@ pub enum CatalogServerConfigError {
     #[error("catalog S3 secret_access_key is set but access_key_id is missing")]
     SecretKeyWithoutAccessKey,
 
+    /// The Azure blob container is empty or contains whitespace.
+    #[error("catalog Azure container cannot be empty or contain whitespace")]
+    InvalidContainer,
+
+    /// The Azure blob service endpoint is empty.
+    #[error("catalog Azure endpoint cannot be empty")]
+    EmptyAzureEndpoint,
+
+    /// The Azure storage account name is empty.
+    #[error("catalog Azure account_name cannot be empty")]
+    EmptyAzureAccountName,
+
+    /// The Azure account key is empty, in the file and in [`AZURE_ACCOUNT_KEY_ENV`] alike.
+    #[error("catalog Azure account_key cannot be empty")]
+    EmptyAzureAccountKey,
+
     /// The codec name does not identify a supported catalog codec.
     #[error(transparent)]
     Codec(#[from] UnsupportedCatalogCodecError),
@@ -436,11 +682,27 @@ pub enum CatalogServerConfigError {
     /// The settings cannot form a valid [`CatalogApiConfig`].
     #[error(transparent)]
     Api(#[from] CatalogApiConfigError),
+
+    /// The storage settings cannot form a storage client.
+    #[error("invalid catalog storage settings: {0}")]
+    Storage(#[source] crate::Error),
+}
+
+#[cfg(feature = "rest")]
+impl<'de> Deserialize<'de> for CatalogServerConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_sections(CatalogServerConfigFile::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
 }
 
 #[cfg(feature = "rest")]
 impl CatalogServerConfig {
     /// Load and validate `YAML` or `TOML` process configuration from `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogServerConfigError`] when the file cannot be read or
+    /// parsed, names both or neither storage section, or fails [`Self::validate`].
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self, CatalogServerConfigError> {
         let path = path.as_ref();
         let contents = std::fs::read_to_string(path).map_err(|source| CatalogServerConfigError::Read {
@@ -448,7 +710,9 @@ impl CatalogServerConfig {
             source,
         })?;
         let extension = path.extension().and_then(std::ffi::OsStr::to_str).unwrap_or_default();
-        let config: Self = match extension {
+        // Parsed as the raw file rather than as `Self` so that a missing or
+        // doubled storage section keeps its own error variant.
+        let file: CatalogServerConfigFile = match extension {
             "yaml" | "yml" => {
                 serde_yaml::from_str(&contents).map_err(|error| CatalogServerConfigError::Parse(error.to_string()))?
             }
@@ -459,63 +723,36 @@ impl CatalogServerConfig {
                 });
             }
         };
+        let config = Self::from_sections(file)?;
         config.validate()?;
         Ok(config)
     }
 
-    /// Validate process settings before binding a listener or accessing S3.
+    fn from_sections(file: CatalogServerConfigFile) -> Result<Self, CatalogServerConfigError> {
+        let storage = match (file.s3, file.azure) {
+            (Some(s3), None) => CatalogServerStorageConfig::S3(s3),
+            (None, Some(azure)) => CatalogServerStorageConfig::Azure(azure),
+            (Some(_), Some(_)) => return Err(CatalogServerConfigError::ConflictingStorageSections),
+            (None, None) => return Err(CatalogServerConfigError::MissingStorageSection),
+        };
+        Ok(Self {
+            http: file.http,
+            storage,
+        })
+    }
+
+    /// Validate process settings before binding a listener or accessing storage.
     ///
     /// REST behaviour is validated by building a [`CatalogApiConfig`], so a
     /// configuration file can never load settings the router would later reject.
-    pub fn validate(&self) -> Result<(), CatalogServerConfigError> {
-        self.validate_s3()?;
-        self.listen_address()?;
-        self.to_api_config()?;
-        Ok(())
-    }
-
-    /// Validate the S3 settings the catalog root, table `FileIO`, and announced
-    /// warehouse URI are all built from.
-    ///
-    /// Split out of [`Self::validate`] because that method validates REST
-    /// behaviour by building on the warehouse URI: reaching back into it from
-    /// [`Self::warehouse_uri`] would recurse.
-    fn validate_s3(&self) -> Result<(), CatalogServerConfigError> {
-        self.validate_bucket()?;
-        if self.s3.region.trim().is_empty() {
-            return Err(CatalogServerConfigError::EmptyRegion);
-        }
-        match (&self.s3.access_key_id, &self.s3.secret_access_key) {
-            (Some(_), None) => return Err(CatalogServerConfigError::AccessKeyWithoutSecretKey),
-            (None, Some(_)) => return Err(CatalogServerConfigError::SecretKeyWithoutAccessKey),
-            _ => {}
-        }
-        // The codec is converted again by `to_s3_catalog_config`; parsing it
-        // here keeps `validate` the single point that admits a file, so an
-        // unsupported codec cannot load and only fail on a later conversion.
-        self.s3.codec.parse::<CatalogCodecKind>()?;
-        Ok(())
-    }
-
-    /// Check that `s3.bucket` is non-empty and free of whitespace.
-    ///
-    /// That is the whole invariant, and deliberately not a bucket-name syntax
-    /// check: the storage layer owns the full S3 naming rules, and a partial
-    /// copy of them here would only drift. What this guards is that one value is
-    /// usable verbatim in all three of its destinations — the warehouse URI
-    /// announced over REST, the [`S3CatalogConfig`] the storage layer addresses,
-    /// and the table [`FileIO`]. Whitespace is therefore rejected rather than
-    /// trimmed: normalizing it for one consumer would leave the others
-    /// addressing a different bucket and defer the failure to the first S3 call.
     ///
     /// # Errors
     ///
-    /// Returns [`CatalogServerConfigError::InvalidBucket`] when the bucket is
-    /// empty or contains whitespace.
-    fn validate_bucket(&self) -> Result<(), CatalogServerConfigError> {
-        if self.s3.bucket.is_empty() || self.s3.bucket.contains(char::is_whitespace) {
-            return Err(CatalogServerConfigError::InvalidBucket);
-        }
+    /// Returns the first [`CatalogServerConfigError`] the settings violate.
+    pub fn validate(&self) -> Result<(), CatalogServerConfigError> {
+        self.storage.validate()?;
+        self.listen_address()?;
+        self.to_api_config()?;
         Ok(())
     }
 
@@ -549,63 +786,55 @@ impl CatalogServerConfig {
         )?)
     }
 
-    /// Convert the file configuration into the S3 catalog library configuration.
-    pub fn to_s3_catalog_config(&self) -> Result<S3CatalogConfig, CatalogServerConfigError> {
-        self.validate()?;
-        Ok(S3CatalogConfig {
-            bucket: self.s3.bucket.clone(),
-            region: self.s3.region.clone(),
-            endpoint: self.s3.endpoint.clone(),
-            path_style_access: self.s3.path_style_access,
-            access_key_id: self.s3.access_key_id.clone(),
-            secret_access_key: self.s3.secret_access_key.clone(),
-            warehouse: self.s3.warehouse.clone(),
-            codec: self.s3.codec.parse()?,
-            ..S3CatalogConfig::default()
-        })
-    }
-
-    /// Return the canonical warehouse URI announced by the REST configuration endpoint.
-    ///
-    /// Fallible because this type is public and its fields are public: a caller
-    /// can build one directly and never reach [`Self::from_file`], so the URI
-    /// must reject settings that cannot name a warehouse rather than announce
-    /// a bare `s3://`.
+    /// Convert the file configuration into the catalog library configuration.
     ///
     /// # Errors
     ///
-    /// Returns an error when [`Self::validate_bucket`] rejects the bucket.
-    pub fn warehouse_uri(&self) -> Result<String, CatalogServerConfigError> {
-        self.validate_bucket()?;
-        Ok(format_warehouse_uri(&self.s3.bucket, &self.s3.warehouse))
+    /// Returns an error when [`Self::validate`] rejects the settings.
+    pub fn to_s3_catalog_config(&self) -> Result<S3CatalogConfig, CatalogServerConfigError> {
+        self.validate()?;
+        self.storage.build_catalog_config()
     }
 
-    /// Build the production S3 `FileIO` used by tables loaded from this catalog.
+    /// Return the canonical warehouse URI announced by the REST configuration
+    /// endpoint: `s3://` for an `s3` section, `abfss://` for an `azure` one.
+    ///
+    /// The URI is the one the catalog library derives its table locations
+    /// from ([`S3CatalogConfig::format_warehouse_uri`]), so REST clients are
+    /// told the same warehouse the tables are stored under.
+    ///
+    /// Fallible because this type is public and its fields are public: a caller
+    /// can build one directly and never reach [`Self::from_file`], so the URI
+    /// must reject storage settings that cannot name a warehouse rather than
+    /// announce a bare `s3://`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the storage section is invalid.
+    pub fn warehouse_uri(&self) -> Result<String, CatalogServerConfigError> {
+        // Storage alone, not `validate`: that validates REST settings by
+        // building on this URI and would recurse.
+        self.storage.validate()?;
+        Ok(self.storage.build_catalog_config()?.format_warehouse_uri())
+    }
+
+    /// Build the `FileIO` installed in tables loaded from this catalog.
+    ///
+    /// An `s3` section reads table files over S3 with the section's own
+    /// addressing and credentials; an `azure` section through the account
+    /// client the catalog root uses, accepting the `abfss://` table locations.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when [`Self::validate`] rejects the settings or the
+    /// Azure settings cannot form a storage client.
     pub fn build_file_io(&self) -> Result<FileIO, CatalogServerConfigError> {
         self.validate()?;
-        let mut properties = HashMap::from([
-            ("warehouse".to_string(), self.warehouse_uri()?),
-            ("s3.region".to_string(), self.s3.region.clone()),
-            (
-                "s3.path-style-access".to_string(),
-                resolve_path_style_access(self.s3.path_style_access, self.s3.endpoint.as_deref()).to_string(),
-            ),
-        ]);
-        if let Some(endpoint) = &self.s3.endpoint {
-            properties.insert("s3.endpoint".to_string(), endpoint.clone());
+        let warehouse_uri = self.warehouse_uri()?;
+        match &self.storage {
+            CatalogServerStorageConfig::S3(s3) => Ok(s3.build_file_io(warehouse_uri)),
+            CatalogServerStorageConfig::Azure(azure) => azure.build_file_io(warehouse_uri),
         }
-        if let (Some(access_key_id), Some(secret_access_key)) = (&self.s3.access_key_id, &self.s3.secret_access_key) {
-            properties.insert("s3.access-key-id".to_string(), access_key_id.clone());
-            properties.insert("s3.secret-access-key".to_string(), secret_access_key.clone());
-        }
-        // `configured_scheme` is gone from this variant as of the iceberg bump —
-        // the scheme is taken from the `warehouse` property instead, which is
-        // already an `s3://` URI here.
-        Ok(FileIOBuilder::new(std::sync::Arc::new(OpenDalStorageFactory::S3 {
-            customized_credential_load: None,
-        }))
-        .with_props(properties)
-        .build())
     }
 }
 
@@ -715,7 +944,7 @@ s3:
                 default_page_size: 1,
                 max_page_size: 2,
             },
-            s3: CatalogServerS3Config {
+            storage: CatalogServerStorageConfig::S3(CatalogServerS3Config {
                 bucket: bucket.to_string(),
                 region: "us-east-1".to_string(),
                 endpoint: None,
@@ -724,7 +953,7 @@ s3:
                 secret_access_key: None,
                 warehouse: "/nested/prefix/".to_string(),
                 codec: "json".to_string(),
-            },
+            }),
         }
     }
 
@@ -814,8 +1043,197 @@ s3:
             "s3://catalog/nested/prefix"
         );
 
-        config.s3.warehouse = "/".to_string();
+        let CatalogServerStorageConfig::S3(s3) = &mut config.storage else {
+            panic!("an s3 section must load as S3 storage");
+        };
+        s3.warehouse = "/".to_string();
         assert_eq!(config.warehouse_uri().expect("warehouse uri"), "s3://catalog");
+    }
+
+    #[cfg(feature = "rest")]
+    fn server_config_with_azure(azure: CatalogServerAzureConfig) -> CatalogServerConfig {
+        CatalogServerConfig {
+            storage: CatalogServerStorageConfig::Azure(azure),
+            ..server_config_with_bucket("catalog")
+        }
+    }
+
+    #[cfg(feature = "rest")]
+    fn azure_section() -> CatalogServerAzureConfig {
+        CatalogServerAzureConfig {
+            container: "icegate".to_string(),
+            endpoint: "http://azurite:10000/devstoreaccount1".to_string(),
+            account_name: "devstoreaccount1".to_string(),
+            account_key: "c2VjcmV0LWtleQ==".to_string(),
+            warehouse: "/catalog/".to_string(),
+            codec: "json".to_string(),
+        }
+    }
+
+    /// The announced warehouse and the root the catalog library opens must name
+    /// one container of one account: tables are located under the announced
+    /// `abfss://` URI, and the library reads them back from the root.
+    #[cfg(feature = "rest")]
+    #[test]
+    fn an_azure_section_announces_an_abfss_warehouse_over_an_azure_root() {
+        let config = server_config_with_azure(azure_section());
+
+        let catalog_config = config.to_s3_catalog_config().expect("catalog config");
+
+        assert_eq!(
+            config.warehouse_uri().expect("warehouse uri"),
+            "abfss://icegate@devstoreaccount1.dfs.core.windows.net/catalog"
+        );
+        assert_eq!(catalog_config.bucket, "icegate");
+        assert_eq!(catalog_config.warehouse, "/catalog/");
+        assert_eq!(catalog_config.codec, CatalogCodecKind::Json);
+        let azure = catalog_config.azure.expect("an azure section must open an Azure root");
+        assert_eq!(azure.endpoint, "http://azurite:10000/devstoreaccount1");
+        assert_eq!(azure.account_name, "devstoreaccount1");
+        assert_eq!(azure.account_key, "c2VjcmV0LWtleQ==");
+    }
+
+    /// Same rule as the bucket of an `s3` section, for the same reason: the
+    /// container is used verbatim by the warehouse URI and by both clients.
+    #[cfg(feature = "rest")]
+    #[test]
+    fn a_container_that_is_empty_or_carries_whitespace_is_rejected_by_every_entry_point() {
+        for container in ["", "   ", " icegate", "icegate ", "ice gate", "ice\tgate"] {
+            let config = server_config_with_azure(CatalogServerAzureConfig {
+                container: container.to_string(),
+                ..azure_section()
+            });
+
+            for (entry_point, outcome) in [
+                ("warehouse_uri", config.warehouse_uri().map(|_| ())),
+                ("to_api_config", config.to_api_config().map(|_| ())),
+                ("to_s3_catalog_config", config.to_s3_catalog_config().map(|_| ())),
+                ("build_file_io", config.build_file_io().map(|_| ())),
+                ("validate", config.validate()),
+            ] {
+                assert!(
+                    matches!(outcome, Err(CatalogServerConfigError::InvalidContainer)),
+                    "{entry_point} accepted container {container:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "rest")]
+    #[test]
+    fn an_azure_section_without_an_endpoint_account_or_key_is_rejected() {
+        let cases: [(&str, CatalogServerAzureConfig, fn(&CatalogServerConfigError) -> bool); 4] = [
+            (
+                "empty endpoint",
+                CatalogServerAzureConfig {
+                    endpoint: " ".to_string(),
+                    ..azure_section()
+                },
+                |error| matches!(error, CatalogServerConfigError::EmptyAzureEndpoint),
+            ),
+            (
+                "empty account name",
+                CatalogServerAzureConfig {
+                    account_name: String::new(),
+                    ..azure_section()
+                },
+                |error| matches!(error, CatalogServerConfigError::EmptyAzureAccountName),
+            ),
+            (
+                "empty account key",
+                CatalogServerAzureConfig {
+                    account_key: String::new(),
+                    ..azure_section()
+                },
+                |error| matches!(error, CatalogServerConfigError::EmptyAzureAccountKey),
+            ),
+            (
+                "unsupported codec",
+                CatalogServerAzureConfig {
+                    codec: "bincode".to_string(),
+                    ..azure_section()
+                },
+                |error| matches!(error, CatalogServerConfigError::Codec(_)),
+            ),
+        ];
+
+        for (case, azure, error_matches) in cases {
+            let error = server_config_with_azure(azure)
+                .validate()
+                .expect_err(&format!("{case} must be rejected"));
+
+            assert!(error_matches(&error), "{case}: {error}");
+        }
+    }
+
+    #[cfg(feature = "rest")]
+    #[test]
+    fn debug_output_of_an_azure_section_redacts_the_account_key() {
+        let rendered = format!("{:?}", server_config_with_azure(azure_section()));
+
+        assert!(!rendered.contains("c2VjcmV0LWtleQ=="), "{rendered}");
+        assert!(rendered.contains("devstoreaccount1"), "{rendered}");
+    }
+
+    /// Two sections would leave it to the reader which storage the server
+    /// opens; none leaves it nothing to open. Both are refused with their own
+    /// variant before any setting is checked.
+    #[cfg(feature = "rest")]
+    #[test]
+    fn a_file_must_name_exactly_one_storage_section() {
+        let http = server_config_with_bucket("catalog").http;
+        let CatalogServerStorageConfig::S3(s3) = server_config_with_bucket("catalog").storage else {
+            panic!("the helper builds an S3 section");
+        };
+
+        let both = CatalogServerConfig::from_sections(CatalogServerConfigFile {
+            http: http.clone(),
+            s3: Some(s3),
+            azure: Some(azure_section()),
+        });
+        let neither = CatalogServerConfig::from_sections(CatalogServerConfigFile {
+            http,
+            s3: None,
+            azure: None,
+        });
+
+        assert!(matches!(
+            both,
+            Err(CatalogServerConfigError::ConflictingStorageSections)
+        ));
+        assert!(matches!(neither, Err(CatalogServerConfigError::MissingStorageSection)));
+    }
+
+    /// The account key signs every request, so a key the client cannot decode
+    /// must stop the server before it binds rather than fail each table read.
+    #[cfg(feature = "rest")]
+    #[test]
+    fn an_account_key_the_client_cannot_decode_fails_the_file_io() {
+        let config = server_config_with_azure(CatalogServerAzureConfig {
+            account_key: "not base64!".to_string(),
+            ..azure_section()
+        });
+
+        let error = config.build_file_io().map(|_| ()).expect_err("undecodable key must fail");
+
+        assert!(matches!(error, CatalogServerConfigError::Storage(_)), "{error}");
+    }
+
+    /// Building the table `FileIO` opens no connection, so the endpoint is
+    /// never reached: a foreign location is refused by the location rule.
+    #[cfg(feature = "rest")]
+    #[tokio::test]
+    async fn an_azure_file_io_refuses_a_location_outside_its_container_before_any_request() {
+        let file_io = server_config_with_azure(azure_section())
+            .build_file_io()
+            .expect("azure file io");
+
+        let error = file_io
+            .exists("abfss://other@devstoreaccount1.dfs.core.windows.net/catalog/a.json")
+            .await
+            .expect_err("a location in another container must be refused");
+
+        assert_eq!(error.kind(), iceberg::ErrorKind::DataInvalid);
     }
 
     /// The host names the address family the server listens on, so every form a

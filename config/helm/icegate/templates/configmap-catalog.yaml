@@ -1,9 +1,6 @@
 {{- if and .Values.catalogServer.enabled (ne .Values.catalog.backend "s3") -}}
 {{- fail "catalogServer.enabled requires catalog.backend=s3: the catalog REST server supports only the S3 catalog" -}}
 {{- end -}}
-{{- if and .Values.catalogServer.enabled (.Values.storage.azure | default dict).endpoint -}}
-{{- fail "catalogServer.enabled cannot be combined with storage.azure.endpoint: the catalog REST server reads its root from S3 only" -}}
-{{- end -}}
 {{- if .Values.catalogServer.enabled -}}
 apiVersion: v1
 kind: ConfigMap
@@ -22,6 +19,16 @@ data:
       {{- end }}
       default_page_size: {{ .Values.catalogServer.pagination.defaultPageSize }}
       max_page_size: {{ .Values.catalogServer.pagination.maxPageSize }}
+    {{- with (.Values.storage.azure | default dict).endpoint }}
+    {{- /* The account key is not rendered: the server reads it from
+           AZURE_STORAGE_ACCOUNT_KEY, which icegate.awsEnv sets from azure.existingSecret. */}}
+    azure:
+      container: {{ $.Values.catalog.s3.bucket | default $.Values.storage.s3.bucket | quote }}
+      endpoint: {{ . | quote }}
+      account_name: {{ required "storage.azure.accountName is required when storage.azure.endpoint is set" $.Values.storage.azure.accountName | quote }}
+      warehouse: {{ $.Values.catalog.s3.warehouse | quote }}
+      codec: {{ $.Values.catalog.s3.codec | default "json" | quote }}
+    {{- else }}
     s3:
       bucket: {{ .Values.catalog.s3.bucket | default .Values.storage.s3.bucket | quote }}
       region: {{ .Values.storage.s3.region | quote }}
@@ -33,4 +40,5 @@ data:
       {{- if not (kindIs "invalid" .Values.catalog.s3.pathStyleAccess) }}
       path_style_access: {{ .Values.catalog.s3.pathStyleAccess }}
       {{- end }}
+    {{- end }}
 {{- end }}

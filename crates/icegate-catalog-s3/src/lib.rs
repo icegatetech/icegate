@@ -17,12 +17,15 @@ mod tests;
 
 #[cfg(feature = "rest")]
 pub use api::{CatalogApiConfig, CatalogApiConfigError, CatalogPrefix, CatalogPrefixError};
+#[cfg(feature = "rest")]
+pub use config::{
+    AZURE_ACCOUNT_KEY_ENV, CatalogServerAzureConfig, CatalogServerConfig, CatalogServerConfigError,
+    CatalogServerHttpConfig, CatalogServerS3Config, CatalogServerStorageConfig,
+};
 pub use config::{
     AzureBlobCatalogConfig, CatalogCodecKind, S3CatalogConfig, UnsupportedCatalogCodecError,
     format_azure_warehouse_uri, format_warehouse_uri, resolve_path_style_access,
 };
-#[cfg(feature = "rest")]
-pub use config::{CatalogServerConfig, CatalogServerConfigError, CatalogServerHttpConfig, CatalogServerS3Config};
 pub use error::{Error, Result};
 pub use infra::retrier::{Retrier, RetrierConfig, RetryError};
 pub use services::S3Catalog;

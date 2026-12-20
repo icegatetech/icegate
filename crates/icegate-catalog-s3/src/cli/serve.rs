@@ -70,7 +70,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::config::{CatalogServerHttpConfig, CatalogServerS3Config};
+    use crate::config::{CatalogServerHttpConfig, CatalogServerS3Config, CatalogServerStorageConfig};
     use crate::tests::common::make_in_memory_catalog;
 
     fn server_config(port: u16) -> CatalogServerConfig {
@@ -82,7 +82,7 @@ mod tests {
                 default_page_size: 1,
                 max_page_size: 2,
             },
-            s3: CatalogServerS3Config {
+            storage: CatalogServerStorageConfig::S3(CatalogServerS3Config {
                 bucket: "catalog".to_string(),
                 region: "us-east-1".to_string(),
                 endpoint: None,
@@ -91,7 +91,7 @@ mod tests {
                 secret_access_key: None,
                 warehouse: "warehouse".to_string(),
                 codec: "json".to_string(),
-            },
+            }),
         }
     }
 

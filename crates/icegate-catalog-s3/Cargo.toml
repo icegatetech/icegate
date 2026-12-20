@@ -31,6 +31,7 @@ rest = [
     "dep:toml",
     "dep:tower-http",
     "dep:tracing-subscriber",
+    "dep:typetag",
 ]
 
 [dependencies]
@@ -60,6 +61,7 @@ sha2 = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 tower-http = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
+typetag = { workspace = true, optional = true }
 
 [[bin]]
 name = "catalog"
@@ -74,6 +76,10 @@ required-features = ["rest"]
 
 [[test]]
 name = "server_config_test"
+required-features = ["rest"]
+
+[[test]]
+name = "azure_server_it"
 required-features = ["rest"]
 
 [dev-dependencies]

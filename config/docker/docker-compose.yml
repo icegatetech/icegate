@@ -93,6 +93,8 @@ services:
     environment:
       AWS_ACCESS_KEY_ID: rustfsadmin
       AWS_SECRET_ACCESS_KEY: rustfsadmin
+      # Read by an `azure:` section only; empty for this RustFS stand.
+      AZURE_STORAGE_ACCOUNT_KEY: ${AZURE_STORAGE_ACCOUNT_KEY:-}
       AWS_REGION: us-east-1
       # No OTEL_* here: this binary installs a bare `tracing_subscriber::fmt`
       # (`icegate-catalog-s3/src/main.rs`) and exports no OTLP, unlike the

@@ -9,7 +9,8 @@ The crate supports two modes. In library mode, the default features provide the
 `iceberg::Catalog` implementation through `CatalogBuilder::create_s3_catalog`; the library path
 does not compile the server stack. In server mode, enable the `rest` feature to run the standalone
 `catalog` binary with `cargo run -p icegate-catalog-s3 --features rest --bin catalog -- serve
---config <path>`. The configuration file may be YAML or TOML.
+--config <path>`. The configuration file may be YAML or TOML, and keeps the catalog root either in
+an S3 bucket (`s3` section) or in an Azure Blob Storage container (`azure` section).
 
 ## Known limitations
 
