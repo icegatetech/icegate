@@ -25,13 +25,20 @@ pub(crate) struct ClaudeCode;
 
 impl OperationConvention for ClaudeCode {
     fn marker_keys(&self) -> &'static [&'static str] {
-        // Claude Code qualifies by span name (see `name_prefixes`), not by an
+        // Claude Code qualifies by span name (see `recognizes_span_name`), not by an
         // attribute marker, so it contributes nothing to the marker union.
         &[]
     }
 
-    fn name_prefixes(&self) -> &'static [&'static str] {
-        &["claude_code."]
+    fn recognizes_span_name(&self, span_name: &str) -> bool {
+        span_name.starts_with("claude_code.")
+    }
+
+    fn excludes_cache_from_input_tokens(&self, span_name: &str) -> bool {
+        // Pinned by `claude_code_llm_request_projects_tokens_and_chat`: the
+        // captured `input_tokens` is smaller than `cache_read_tokens`. The same
+        // flat key on another span promises nothing about the cache.
+        self.recognizes_span_name(span_name)
     }
 
     fn field_keys(&self, field: OperationField) -> &'static [&'static str] {
@@ -132,7 +139,9 @@ mod tests {
 
     #[test]
     fn qualifies_by_claude_code_name_prefix() {
-        assert_eq!(ClaudeCode.name_prefixes(), &["claude_code."]);
+        assert!(ClaudeCode.recognizes_span_name("claude_code.tool"));
+        assert!(!ClaudeCode.recognizes_span_name("claude_code"));
+        assert!(!ClaudeCode.recognizes_span_name("op"));
     }
 
     #[test]

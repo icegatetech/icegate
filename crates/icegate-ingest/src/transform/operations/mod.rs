@@ -8,6 +8,7 @@
 
 mod claude_code;
 mod convention;
+mod hermes_agent;
 mod openinference;
 mod otel;
 mod projection;
@@ -919,6 +920,45 @@ mod tests {
                 collect_field_ids(field, out);
             }
         }
+    }
+
+    #[test]
+    fn hermes_logical_call_and_its_request_project_one_chat_row() {
+        let mut wrapper = span_with(1, vec![kv_str("gen_ai.operation.name", "chat")]);
+        wrapper.name = "hermes.logical_llm_call".to_string();
+        let mut model_request = span_with(
+            2,
+            vec![
+                kv_str("gen_ai.operation.name", "chat"),
+                kv_int("gen_ai.usage.input_tokens", 12),
+                kv_int("gen_ai.usage.output_tokens", 3),
+            ],
+        );
+        model_request.name = "chat gpt-4o".to_string();
+        model_request.parent_span_id = wrapper.span_id.clone();
+
+        let request = request_with(vec![wrapper, model_request]);
+        let (batch, drops) = operations_to_record_batch(&request, &test_tenant("tenant-a")).expect("batch ok");
+        let batch = batch.expect("two operation spans -> batch");
+
+        assert_eq!(drops, 0);
+        let span_ids = batch
+            .column_by_name("span_id")
+            .expect("span_id column present")
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .expect("span_id is FixedSizeBinary");
+        let operations: Vec<(&[u8], Option<String>)> = (0..batch.num_rows())
+            .map(|row| span_ids.value(row))
+            .zip(read_string_column(&batch, "operation_name"))
+            .collect();
+        assert_eq!(
+            operations,
+            vec![
+                (&[1u8; 8][..], Some("chain".to_string())),
+                (&[2u8; 8][..], Some("chat".to_string())),
+            ]
+        );
     }
 
     #[test]

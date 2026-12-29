@@ -9,8 +9,8 @@ use crate::transform::attributes::extract_string_value;
 /// provider fallbacks), and classifies via verbatim `gen_ai.operation.name`.
 /// Also sources evaluation results: one per `gen_ai.evaluation.result` span
 /// event, plus one flat result when the span's own attributes carry
-/// `gen_ai.evaluation.name`. First in the registry, so OTEL wins on every
-/// shared key.
+/// `gen_ai.evaluation.name`. First in the registry among the adapters that
+/// source keys, so OTEL wins on every shared key.
 pub(crate) struct OtelGenAi;
 
 impl OperationConvention for OtelGenAi {

@@ -4,7 +4,7 @@ use super::convention::{EVALUATION_OPERATION_NAME, EvaluationArraySource, Operat
 use super::projection::{AttributeView, EvaluationField, EvaluationScope, OperationField};
 use crate::transform::attributes::extract_string_value;
 
-/// `OpenInference` (Arize) semantic-convention adapter. Second in the registry,
+/// `OpenInference` (Arize) semantic-convention adapter. Registered after OTEL,
 /// so OTEL wins on any key `OpenInference` also offers.
 ///
 /// Classifies via the `openinference.span.kind` normalization map (spec section
