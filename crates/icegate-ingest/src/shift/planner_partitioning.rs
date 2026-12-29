@@ -28,6 +28,17 @@ pub static CURRENT_PLANNER_PARTITION_SPEC: PlannerPartitionSpec = PlannerPartiti
     fields: CURRENT_PARTITION_FIELDS,
 };
 
+/// The extraction of a row group's merge-key boundary payload, which the plan clusters by and
+/// the shift task merges by.
+pub(super) fn build_boundary_range_field() -> ExtractField {
+    ExtractField {
+        name: PLAN_FIELD_BOUNDARY_RANGE.to_string(),
+        extractor: FieldExtractor::FileKeyValueRowGroupPayload {
+            key: WAL_ROW_GROUP_METADATA_KEY.to_string(),
+        },
+    }
+}
+
 /// Limited partition spec understood by the shift planner adapter.
 pub struct PlannerPartitionSpec {
     fields: &'static [PlannerPartitionField],
@@ -60,12 +71,7 @@ impl PlannerPartitionSpec {
                 }
             }
         }
-        fields.push(ExtractField {
-            name: PLAN_FIELD_BOUNDARY_RANGE.to_string(),
-            extractor: FieldExtractor::FileKeyValueRowGroupPayload {
-                key: WAL_ROW_GROUP_METADATA_KEY.to_string(),
-            },
-        });
+        fields.push(build_boundary_range_field());
         fields
     }
 

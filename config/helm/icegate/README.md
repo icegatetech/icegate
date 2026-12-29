@@ -257,6 +257,7 @@ an image pinned by digest (`icegate-ingest@sha256:...`) verifies the same way.
 | ingest.shift.jobsmanager.workerCount | int | `2` |  |
 | ingest.shift.read.lowerBoundInputBytesPerTask | int | `67108864` |  |
 | ingest.shift.read.maxRecordBatchesPerTask | int | `192` |  |
+| ingest.shift.read.metadataCacheMaxBytes | int | `67108864` |  |
 | ingest.shift.read.planSegmentReadParallelism | int | `8` |  |
 | ingest.shift.read.shiftSegmentReadParallelism | int | `8` |  |
 | ingest.shift.read.upperBoundInputBytesPerTask | int | `134217728` |  |

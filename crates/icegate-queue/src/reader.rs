@@ -14,7 +14,10 @@ use icegate_common::retrier::{Retrier, RetrierConfig};
 use lru::LruCache;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use parquet::{
-    arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder},
+    arrow::{
+        arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions},
+        async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder},
+    },
     errors::ParquetError,
     file::metadata::{ParquetMetaData, ParquetMetaDataReader},
 };
@@ -121,6 +124,21 @@ pub trait QueueReader: Send + Sync {
         cancel_token: &CancellationToken,
     ) -> Result<SegmentsPlan>;
 
+    /// Describe every row group of the given segments from their footers.
+    ///
+    /// Entries come in the order of `segment_offsets`, then by row group index, and carry the
+    /// same [`ExtractField`] extractions as [`Self::plan_segments`]. Nothing is listed: a segment
+    /// whose footer has to be read and is gone is an error, not a shorter answer. A footer an
+    /// implementation still holds in memory is described without checking that its segment
+    /// still exists.
+    async fn read_row_group_entries(
+        &self,
+        topic: &Topic,
+        segment_offsets: &[u64],
+        fields: &[ExtractField],
+        cancel_token: &CancellationToken,
+    ) -> Result<Vec<RowGroupPlanEntry>>;
+
     /// Open a streaming reader for a specific segment.
     async fn read_segment(
         &self,
@@ -151,8 +169,57 @@ pub struct ParquetQueueReader {
     retrier: Retrier,
 
     /// LRU cache for parsed Parquet metadata, keyed by segment file path.
-    /// `None` when caching is disabled (capacity = 0).
-    metadata_cache: Option<Arc<Mutex<LruCache<String, Arc<ParquetMetaData>>>>>,
+    /// `None` when caching is disabled.
+    metadata_cache: Option<Arc<Mutex<MetadataCache>>>,
+}
+
+/// Parsed footers bounded by an entry count, a memory budget, or both.
+struct MetadataCache {
+    entries: LruCache<String, Arc<ParquetMetaData>>,
+    /// `None` leaves the memory of the entries unbounded.
+    max_bytes: Option<usize>,
+    bytes: usize,
+}
+
+impl MetadataCache {
+    fn with_max_entries(max_entries: NonZeroUsize) -> Self {
+        Self {
+            entries: LruCache::new(max_entries),
+            max_bytes: None,
+            bytes: 0,
+        }
+    }
+
+    fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            entries: LruCache::unbounded(),
+            max_bytes: Some(max_bytes),
+            bytes: 0,
+        }
+    }
+
+    fn get(&mut self, path: &str) -> Option<Arc<ParquetMetaData>> {
+        self.entries.get(path).map(Arc::clone)
+    }
+
+    /// Keeps `metadata` unless it alone is over the memory budget, then evicts the least
+    /// recently used entries until the cache fits both bounds again.
+    fn put(&mut self, path: String, metadata: Arc<ParquetMetaData>) {
+        let size = metadata.memory_size();
+        if self.max_bytes.is_some_and(|max_bytes| size > max_bytes) {
+            return;
+        }
+        if let Some((_, replaced)) = self.entries.push(path, metadata) {
+            self.bytes = self.bytes.saturating_sub(replaced.memory_size());
+        }
+        self.bytes += size;
+        while self.max_bytes.is_some_and(|max_bytes| self.bytes > max_bytes) {
+            let Some((_, evicted)) = self.entries.pop_lru() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(evicted.memory_size());
+        }
+    }
 }
 
 impl ParquetQueueReader {
@@ -202,8 +269,8 @@ impl ParquetQueueReader {
                 "record_batch_size_rows must be greater than zero".to_string(),
             ));
         }
-        let metadata_cache =
-            NonZeroUsize::new(metadata_entries_cache_capacity).map(|cap| Arc::new(Mutex::new(LruCache::new(cap))));
+        let metadata_cache = NonZeroUsize::new(metadata_entries_cache_capacity)
+            .map(|cap| Arc::new(Mutex::new(MetadataCache::with_max_entries(cap))));
         Ok(Self {
             base_path: base_path.into(),
             store,
@@ -227,6 +294,17 @@ impl ParquetQueueReader {
         }
         self.plan_segment_read_parallelism = parallelism;
         Ok(self)
+    }
+
+    /// Caches parsed Parquet metadata up to `max_bytes` of memory, replacing any cache this
+    /// reader was built with.
+    ///
+    /// The budget counts the parsed footers, not the bytes read for them. A footer larger than
+    /// the whole budget is not cached, and `0` disables caching.
+    #[must_use]
+    pub fn with_metadata_cache_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.metadata_cache = (max_bytes > 0).then(|| Arc::new(Mutex::new(MetadataCache::with_max_bytes(max_bytes))));
+        self
     }
 
     /// Lists segments for a topic starting from a given offset.
@@ -484,15 +562,7 @@ impl ParquetQueueReader {
         fields: &[ExtractField],
         cancel_token: &CancellationToken,
     ) -> Result<SegmentsPlan> {
-        let mut seen_names = HashSet::with_capacity(fields.len());
-        for field in fields {
-            if !seen_names.insert(field.name.as_str()) {
-                return Err(QueueError::Config(format!(
-                    "duplicate ExtractField name: '{}'",
-                    field.name
-                )));
-            }
-        }
+        Self::verify_unique_field_names(fields)?;
 
         let listed = self.list_segments(topic, start_offset, cancel_token).await?;
         Self::verify_listing_continuity(topic, start_offset, &listed)?;
@@ -532,26 +602,59 @@ impl ParquetQueueReader {
             return Ok(Box::pin(futures::stream::empty()));
         }
 
-        let segment_id = SegmentId::new(topic, offset);
-        let path = self.segment_path(&segment_id);
-        let store = Arc::clone(&self.store);
-        let path_for_head = path.clone();
-        let object_meta = self
-            .retry(cancel_token, move || {
-                let store = Arc::clone(&store);
-                let path = path_for_head.clone();
-                async move { Ok(store.head(&path).await?) }
-            })
-            .await?;
-
-        let reader = ParquetObjectReader::new(Arc::clone(&self.store), path).with_file_size(object_meta.size);
-        let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
+        // A footer cached by the plan or by an earlier open is handed to the builder, which spares
+        // the store a HEAD and a footer read per open. The reader then fetches column chunks
+        // only, so it needs no file size.
+        let metadata = self.read_parquet_metadata(topic, offset, cancel_token).await?;
+        let reader_metadata = ArrowReaderMetadata::try_new(metadata, ArrowReaderOptions::new())?;
+        let path = self.segment_path(&SegmentId::new(topic, offset));
+        let reader = ParquetObjectReader::new(Arc::clone(&self.store), path);
+        let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, reader_metadata);
         let stream = builder
             .with_batch_size(self.record_batch_size_rows)
             .with_row_groups(record_batch_idxs.to_vec())
             .build()?;
 
         Ok(Box::pin(stream.map_err(QueueError::from)))
+    }
+
+    /// Describe every row group of the given segments from their footers.
+    ///
+    /// Footers go through the metadata cache, so a later [`Self::read_segment`] of the same
+    /// segment does not read its footer again while the entry is cached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueueError::Config`] on a duplicate [`ExtractField::name`], and the metadata or
+    /// object store error of a segment whose footer cannot be read, a missing one included. A
+    /// cached footer is not read, so a segment deleted after its footer was cached is still
+    /// described.
+    pub async fn read_row_group_entries(
+        &self,
+        topic: &Topic,
+        segment_offsets: &[u64],
+        fields: &[ExtractField],
+        cancel_token: &CancellationToken,
+    ) -> Result<Vec<RowGroupPlanEntry>> {
+        Self::verify_unique_field_names(fields)?;
+        let segments: Vec<SegmentId> = segment_offsets.iter().map(|offset| SegmentId::new(topic, *offset)).collect();
+        let (entries, _, _) = self.plan_record_batches(segments.as_slice(), fields, cancel_token).await?;
+        Ok(entries)
+    }
+
+    /// Refuse two extractions under one name: their values would overwrite each other in
+    /// [`RowGroupPlanEntry::extracted`].
+    fn verify_unique_field_names(fields: &[ExtractField]) -> Result<()> {
+        let mut seen_names = HashSet::with_capacity(fields.len());
+        for field in fields {
+            if !seen_names.insert(field.name.as_str()) {
+                return Err(QueueError::Config(format!(
+                    "duplicate ExtractField name: '{}'",
+                    field.name
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Read row-group metadata for each segment in parallel and assemble a
@@ -711,7 +814,7 @@ impl ParquetQueueReader {
         if let Some(cache) = &self.metadata_cache {
             let mut guard = cache.lock().await;
             if let Some(cached) = guard.get(&cache_key) {
-                return Ok(Arc::clone(cached));
+                return Ok(cached);
             }
         }
 
@@ -856,6 +959,16 @@ impl QueueReader for ParquetQueueReader {
         cancel_token: &CancellationToken,
     ) -> Result<SegmentsPlan> {
         Self::plan_segments(self, topic, start_offset, fields, cancel_token).await
+    }
+
+    async fn read_row_group_entries(
+        &self,
+        topic: &Topic,
+        segment_offsets: &[u64],
+        fields: &[ExtractField],
+        cancel_token: &CancellationToken,
+    ) -> Result<Vec<RowGroupPlanEntry>> {
+        Self::read_row_group_entries(self, topic, segment_offsets, fields, cancel_token).await
     }
 
     async fn read_segment(
@@ -1051,5 +1164,343 @@ mod tests {
             .unwrap();
 
         assert!(run.is_empty());
+    }
+
+    /// Counts the HEAD and ranged GET requests a reader sends, so a test can tell a footer read
+    /// from one served by the metadata cache.
+    #[derive(Debug, Default)]
+    struct CountingStore {
+        inner: object_store::memory::InMemory,
+        heads: std::sync::atomic::AtomicUsize,
+        ranged_gets: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingStore {
+        fn request_counts(&self) -> (usize, usize) {
+            (
+                self.heads.load(std::sync::atomic::Ordering::SeqCst),
+                self.ranged_gets.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        }
+    }
+
+    impl std::fmt::Display for CountingStore {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "CountingStore({})", self.inner)
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for CountingStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if options.head {
+                self.heads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            } else if options.range.is_some() {
+                self.ranged_gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// One `tenant_id` batch per tenant, each written as its own row group.
+    fn tenant_batches(tenants: &[&str]) -> Vec<RecordBatch> {
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![arrow::datatypes::Field::new(
+            "tenant_id",
+            arrow::datatypes::DataType::Utf8,
+            false,
+        )]));
+        tenants
+            .iter()
+            .map(|tenant| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(arrow::array::StringArray::from(vec![*tenant, *tenant]))],
+                )
+                .expect("tenant batch")
+            })
+            .collect()
+    }
+
+    /// Write `batches` as the segment at `offset`, one row group per batch.
+    async fn put_segment(store: &dyn ObjectStore, offset: u64, batches: &[RecordBatch]) {
+        let schema = batches.first().expect("a segment holds a batch").schema();
+        let mut payload = Vec::new();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(&mut payload, schema, None).expect("parquet writer");
+        for batch in batches {
+            writer.write(batch).expect("write batch");
+            writer.flush().expect("close the row group");
+        }
+        writer.close().expect("close the parquet file");
+        let path = Path::from(format!("{TOPIC}/{offset:0>20}.parquet"));
+        store.put(&path, payload.into()).await.expect("put segment");
+    }
+
+    fn tenant_field() -> ExtractField {
+        ExtractField {
+            name: "tenant_id".to_string(),
+            extractor: crate::extract::FieldExtractor::ColumnStatsUtf8Singleton {
+                column_name: "tenant_id".to_string(),
+            },
+        }
+    }
+
+    /// A shift task names its segments in no particular order and needs every row group of each,
+    /// in that order, with the values its footer yields.
+    #[tokio::test]
+    async fn read_row_group_entries_describes_every_row_group_in_the_requested_order() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        put_segment(store.as_ref(), 0, &tenant_batches(&["a"])).await;
+        put_segment(store.as_ref(), 1, &tenant_batches(&["b", "c"])).await;
+        let reader = ParquetQueueReader::new("", store, 16).expect("reader");
+
+        let entries = reader
+            .read_row_group_entries(
+                &TOPIC.to_string(),
+                &[1, 0],
+                &[tenant_field()],
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("entries of both segments");
+
+        let described = entries
+            .iter()
+            .map(|entry| {
+                let Some(ExtractedValue::Utf8(tenant)) = entry.extracted.get("tenant_id") else {
+                    panic!("tenant_id must be extracted for {entry:?}");
+                };
+                assert!(entry.row_group_bytes > 0, "{entry:?}");
+                (entry.wal_offset, entry.row_group_idx, tenant.as_str())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(described, [(1, 0, "b"), (1, 1, "c"), (0, 0, "a")]);
+    }
+
+    /// Nothing is listed, so a segment that is gone must fail the read rather than shorten it.
+    #[tokio::test]
+    async fn read_row_group_entries_fails_for_a_segment_that_is_gone() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        put_segment(store.as_ref(), 0, &tenant_batches(&["a"])).await;
+        let reader = ParquetQueueReader::new("", store, 16).expect("reader");
+
+        let result = reader
+            .read_row_group_entries(
+                &TOPIC.to_string(),
+                &[0, 1],
+                &[tenant_field()],
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert!(result.is_err(), "a missing segment must fail the read: {result:?}");
+    }
+
+    /// A cached footer is not read again, so it does not prove that its segment still exists:
+    /// the deleted segment is still described. The cold-cache case above is what fails.
+    #[tokio::test]
+    async fn read_row_group_entries_describes_a_deleted_segment_from_its_cached_footer() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        put_segment(store.as_ref(), 0, &tenant_batches(&["a"])).await;
+        let reader = ParquetQueueReader::new("", Arc::clone(&store), 16)
+            .expect("reader")
+            .with_metadata_cache_max_bytes(1024 * 1024);
+        let topic = TOPIC.to_string();
+        let cancel = CancellationToken::new();
+        reader
+            .read_row_group_entries(&topic, &[0], &[tenant_field()], &cancel)
+            .await
+            .expect("footer read");
+        store
+            .delete(&Path::from(format!("{TOPIC}/{:0>20}.parquet", 0)))
+            .await
+            .expect("delete segment");
+
+        let entries = reader
+            .read_row_group_entries(&topic, &[0], &[tenant_field()], &cancel)
+            .await
+            .expect("described from the cached footer");
+
+        assert_eq!(entries.len(), 1);
+    }
+
+    /// Memory of the parsed footer of the segment at `offset`, as the metadata cache counts it.
+    async fn footer_memory_size(store: &Arc<CountingStore>, offset: u64) -> usize {
+        ParquetQueueReader::new("", Arc::clone(store) as Arc<dyn ObjectStore>, 16)
+            .expect("reader")
+            .read_parquet_metadata(&TOPIC.to_string(), offset, &CancellationToken::new())
+            .await
+            .expect("footer")
+            .memory_size()
+    }
+
+    /// The budget holds one footer, so caching the second evicts the first: the first is read
+    /// from the store again and the second is not.
+    #[tokio::test]
+    async fn metadata_cache_evicts_the_least_recent_footer_past_its_memory_budget() {
+        let store = Arc::new(CountingStore::default());
+        put_segment(store.as_ref(), 0, &tenant_batches(&["a"])).await;
+        put_segment(store.as_ref(), 1, &tenant_batches(&["b"])).await;
+        let budget = footer_memory_size(&store, 0).await.max(footer_memory_size(&store, 1).await);
+        let reader = ParquetQueueReader::new("", Arc::clone(&store) as Arc<dyn ObjectStore>, 16)
+            .expect("reader")
+            .with_metadata_cache_max_bytes(budget);
+        let topic = TOPIC.to_string();
+        let cancel = CancellationToken::new();
+        for offset in [0, 1] {
+            reader
+                .read_row_group_entries(&topic, &[offset], &[tenant_field()], &cancel)
+                .await
+                .expect("footer read");
+        }
+
+        let (heads_before, _) = store.request_counts();
+        reader
+            .read_row_group_entries(&topic, &[1], &[tenant_field()], &cancel)
+            .await
+            .expect("cached footer");
+        let (heads_after_recent, _) = store.request_counts();
+        reader
+            .read_row_group_entries(&topic, &[0], &[tenant_field()], &cancel)
+            .await
+            .expect("evicted footer");
+        let (heads_after_evicted, _) = store.request_counts();
+
+        assert_eq!(heads_after_recent - heads_before, 0, "the recent footer stays cached");
+        assert_eq!(
+            heads_after_evicted - heads_after_recent,
+            1,
+            "the evicted footer is read again"
+        );
+    }
+
+    /// A footer larger than the whole budget is not cached, so every use reads it again.
+    #[tokio::test]
+    async fn metadata_cache_skips_a_footer_larger_than_its_memory_budget() {
+        let store = Arc::new(CountingStore::default());
+        put_segment(store.as_ref(), 0, &tenant_batches(&["a"])).await;
+        let budget = footer_memory_size(&store, 0).await - 1;
+        let reader = ParquetQueueReader::new("", Arc::clone(&store) as Arc<dyn ObjectStore>, 16)
+            .expect("reader")
+            .with_metadata_cache_max_bytes(budget);
+        let topic = TOPIC.to_string();
+        let cancel = CancellationToken::new();
+
+        let (heads_before, _) = store.request_counts();
+        for _ in 0..2 {
+            reader
+                .read_row_group_entries(&topic, &[0], &[tenant_field()], &cancel)
+                .await
+                .expect("footer read");
+        }
+        let (heads_after, _) = store.request_counts();
+
+        assert_eq!(
+            heads_after - heads_before,
+            2,
+            "an oversized footer is read on every use"
+        );
+    }
+
+    /// Opening a row group whose footer is cached must send the store no HEAD and no footer read:
+    /// only the column chunk is fetched. Without the cache the same open sends both, which is what
+    /// shows the fixture reaches the condition.
+    #[tokio::test]
+    async fn read_segment_opens_a_row_group_from_a_cached_footer() {
+        let batches = tenant_batches(&["a", "b"]);
+        let topic = TOPIC.to_string();
+        let cancel = CancellationToken::new();
+
+        let cached_store = Arc::new(CountingStore::default());
+        put_segment(cached_store.as_ref(), 0, &batches).await;
+        let cached_reader = ParquetQueueReader::with_metadata_entries_cache_capacity(
+            "",
+            Arc::clone(&cached_store) as Arc<dyn ObjectStore>,
+            16,
+            4,
+        )
+        .expect("reader");
+        cached_reader
+            .read_row_group_entries(&topic, &[0], &[tenant_field()], &cancel)
+            .await
+            .expect("footer read");
+        let (heads_before, gets_before) = cached_store.request_counts();
+        let read = cached_reader
+            .read_segment(&topic, 0, &[1], &cancel)
+            .await
+            .expect("open row group")
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("read row group");
+        let (heads_after, gets_after) = cached_store.request_counts();
+
+        assert_eq!(read, [batches[1].clone()]);
+        assert_eq!(heads_after - heads_before, 0, "a cached footer needs no HEAD");
+        assert_eq!(gets_after - gets_before, 1, "only the column chunk is fetched");
+
+        let uncached_store = Arc::new(CountingStore::default());
+        put_segment(uncached_store.as_ref(), 0, &batches).await;
+        let uncached_reader =
+            ParquetQueueReader::new("", Arc::clone(&uncached_store) as Arc<dyn ObjectStore>, 16).expect("reader");
+        uncached_reader
+            .read_segment(&topic, 0, &[1], &cancel)
+            .await
+            .expect("open row group")
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("read row group");
+        let (uncached_heads, uncached_gets) = uncached_store.request_counts();
+        assert_eq!(uncached_heads, 1, "an uncached footer is located with a HEAD");
+        assert_eq!(
+            uncached_gets, 2,
+            "an uncached open reads the footer and the column chunk"
+        );
     }
 }

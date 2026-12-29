@@ -58,6 +58,7 @@ data:
         upper_bound_input_bytes_per_task: {{ .Values.ingest.shift.read.upperBoundInputBytesPerTask | int }}
         plan_segment_read_parallelism: {{ .Values.ingest.shift.read.planSegmentReadParallelism }}
         shift_segment_read_parallelism: {{ .Values.ingest.shift.read.shiftSegmentReadParallelism }}
+        metadata_cache_max_bytes: {{ .Values.ingest.shift.read.metadataCacheMaxBytes | int }}
       write:
         row_group_size: {{ .Values.ingest.shift.write.rowGroupSize }}
         data_page_size_limit_bytes: {{ .Values.ingest.shift.write.dataPageSizeLimitBytes | int }}

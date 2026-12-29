@@ -563,6 +563,7 @@ ingest:
       upperBoundInputBytesPerTask: 134217728  # 128 MiB — hard per-task cap
       planSegmentReadParallelism: 8
       shiftSegmentReadParallelism: 8
+      metadataCacheMaxBytes: 67108864  # 64 MiB of parsed WAL footers
     write:
       rowGroupSize: 20000
       dataPageSizeLimitBytes: 2097152

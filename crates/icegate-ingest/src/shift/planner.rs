@@ -93,15 +93,7 @@ fn plan_entry_to_row_group(
         mut extracted,
     } = entry;
 
-    let metadata = take_required_string(
-        &mut extracted,
-        PLAN_FIELD_BOUNDARY_RANGE,
-        wal_offset,
-        row_group_idx,
-        RequiredFieldKind::BoundaryPayload,
-    )?;
-    let boundary_range =
-        deserialize_row_group_boundary_range(&metadata).map_err(|e| IngestError::Shift(e.to_string()))?;
+    let boundary_range = take_boundary_range(&mut extracted, wal_offset, row_group_idx)?;
     let partition = row_group_partition(fields, &mut extracted, wal_offset, row_group_idx, interner)?;
 
     Ok(PlanRowGroup {
@@ -111,6 +103,27 @@ fn plan_entry_to_row_group(
         boundary_range,
         partition,
     })
+}
+
+/// Take the merge-key boundary range of one row group out of the values its footer yielded.
+///
+/// # Errors
+///
+/// Returns [`IngestError::Shift`] when the footer carries no boundary payload for the row group
+/// or the payload does not decode.
+pub(super) fn take_boundary_range(
+    extracted: &mut HashMap<String, ExtractedValue>,
+    wal_offset: u64,
+    row_group_idx: usize,
+) -> Result<RowGroupBoundaryRange> {
+    let payload = take_required_string(
+        extracted,
+        PLAN_FIELD_BOUNDARY_RANGE,
+        wal_offset,
+        row_group_idx,
+        RequiredFieldKind::BoundaryPayload,
+    )?;
+    deserialize_row_group_boundary_range(&payload).map_err(|e| IngestError::Shift(e.to_string()))
 }
 
 fn row_group_partition(

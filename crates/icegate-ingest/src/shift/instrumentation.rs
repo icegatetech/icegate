@@ -6,7 +6,7 @@ use std::{
 
 use async_trait::async_trait;
 use icegate_common::{job_baggage::TaskIdentity, merge::MergePosition};
-use icegate_queue::{ExtractField, QueueReader, RecordBatchStream, SegmentsPlan, Topic};
+use icegate_queue::{ExtractField, QueueReader, RecordBatchStream, RowGroupPlanEntry, SegmentsPlan, Topic};
 use jobmanager::{Error, TaskContext};
 use tokio_util::sync::CancellationToken;
 
@@ -370,6 +370,18 @@ where
             OperationOutcome::from_result(&result).as_str(),
         );
         result
+    }
+
+    async fn read_row_group_entries(
+        &self,
+        topic: &Topic,
+        segment_offsets: &[u64],
+        fields: &[ExtractField],
+        cancel_token: &CancellationToken,
+    ) -> icegate_queue::Result<Vec<RowGroupPlanEntry>> {
+        self.inner
+            .read_row_group_entries(topic, segment_offsets, fields, cancel_token)
+            .await
     }
 
     async fn read_segment(

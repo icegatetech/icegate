@@ -6,7 +6,7 @@ use std::sync::{
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use icegate_common::{
-    merge::SchemaTransitionMergeSource,
+    merge::{MergeInput, SchemaTransitionMergeSource},
     retrier::{Retrier, RetrierConfig},
     schema_transition::SchemaTransitionError,
 };
@@ -19,6 +19,7 @@ use super::{
     SegmentToRead, ShiftInput, ShiftOutput,
     executor::{TaskStatus, parse_task_input},
     iceberg_storage::{Storage, WriteTarget},
+    planner_partitioning::build_boundary_range_field,
     row_groups_merger::{
         NoopRowGroupsMergerObserver, RowGroupsMerger, RowGroupsMergerObserver, SortedBatchMergerConfig, WalMergeSource,
         wal_inputs_from_segments,
@@ -289,6 +290,7 @@ where
         segments: &[SegmentToRead],
         cancel_token: &CancellationToken,
     ) -> Result<crate::shift::iceberg_storage::WrittenDataFiles, ShiftWriteError> {
+        let merge_inputs = self.read_merge_inputs(segments, cancel_token).await?;
         // Since we use streaming and merging via k-way, in case of problems, we need to completely restart the flow along with reading.
         let attempt = AtomicUsize::new(0);
         let result = self
@@ -296,8 +298,9 @@ where
             .retry::<_, _, Result<crate::shift::iceberg_storage::WrittenDataFiles, ShiftWriteError>, ShiftWriteError>(
                 || {
                     let current_attempt = attempt.fetch_add(1, Ordering::SeqCst) + 1;
+                    let merge_inputs = merge_inputs.clone();
                     async move {
-                        match self.write_row_groups_once(segments, cancel_token).await {
+                        match self.write_row_groups_once(merge_inputs, cancel_token).await {
                             Ok(result) => Ok((false, Ok(result))),
                             Err(err) => {
                                 let retryable =
@@ -324,9 +327,38 @@ where
         }
     }
 
-    async fn write_row_groups_once(
+    /// Describe the planned row groups to the merger from their segments' footers.
+    ///
+    /// The queue only carries row group indices, so the size and merge-key range of each row group
+    /// are read here, once per task: every write attempt reuses them.
+    async fn read_merge_inputs(
         &self,
         segments: &[SegmentToRead],
+        cancel_token: &CancellationToken,
+    ) -> Result<Vec<MergeInput>, ShiftWriteError> {
+        let segment_offsets: Vec<u64> = segments.iter().map(|segment| segment.segment_offset).collect();
+        let entries = self
+            .queue_reader
+            .read_row_group_entries(
+                &self.topic,
+                &segment_offsets,
+                &[build_boundary_range_field()],
+                cancel_token,
+            )
+            .await
+            .map_err(|err| {
+                ShiftWriteError::queue_read(if cancel_token.is_cancelled() {
+                    crate::error::IngestError::Cancelled
+                } else {
+                    crate::error::IngestError::from(err)
+                })
+            })?;
+        wal_inputs_from_segments(segments, entries).map_err(ShiftWriteError::queue_read)
+    }
+
+    async fn write_row_groups_once(
+        &self,
+        merge_inputs: Vec<MergeInput>,
         cancel_token: &CancellationToken,
     ) -> Result<crate::shift::iceberg_storage::WrittenDataFiles, ShiftWriteError> {
         let target = self
@@ -344,7 +376,7 @@ where
         ));
         let mut merger = RowGroupsMerger::new(
             source,
-            wal_inputs_from_segments(segments),
+            merge_inputs,
             SortedBatchMergerConfig {
                 row_group_size: self.output_batch_size,
                 read_parallelism: self.segment_read_parallelism,
@@ -575,6 +607,7 @@ mod tests {
     use crate::{
         error::{IngestError, Result},
         infra::metrics::ShiftMetrics,
+        shift::planner::PLAN_FIELD_BOUNDARY_RANGE,
         shift::{
             IcebergStorage, PlannedRowGroup, SegmentToRead, ShiftInput, ShiftOutput,
             executor::TaskStatus,
@@ -588,7 +621,7 @@ mod tests {
         },
         transform::{operations_to_record_batch, test_support::test_tenant},
         wal::{
-            SortColumnsDescriptor, deserialize_row_group_boundary_range, logs_row_group_boundary_range_from_batch,
+            SortColumnsDescriptor, logs_row_group_boundary_range_from_batch, serialize_row_group_boundary_range,
             sort_operations,
         },
     };
@@ -752,6 +785,16 @@ mod tests {
             panic!("plan_segments is not expected in shift runner tests");
         }
 
+        async fn read_row_group_entries(
+            &self,
+            _topic: &icegate_queue::Topic,
+            segment_offsets: &[u64],
+            _fields: &[icegate_queue::ExtractField],
+            _cancel_token: &CancellationToken,
+        ) -> icegate_queue::Result<Vec<icegate_queue::RowGroupPlanEntry>> {
+            Ok(describe_logs_row_groups(&self.batches_by_offset, segment_offsets))
+        }
+
         async fn read_segment(
             &self,
             _topic: &icegate_queue::Topic,
@@ -804,6 +847,48 @@ mod tests {
         }
     }
 
+    /// Describes the row groups of `footer_batches_by_offset` in its footers, yet every read of
+    /// them comes back empty.
+    struct EmptyReadQueueReader {
+        footer_batches_by_offset: HashMap<u64, Vec<arrow::record_batch::RecordBatch>>,
+    }
+
+    #[async_trait]
+    impl icegate_queue::QueueReader for EmptyReadQueueReader {
+        async fn plan_segments(
+            &self,
+            _topic: &icegate_queue::Topic,
+            _start_offset: u64,
+            _fields: &[icegate_queue::ExtractField],
+            _cancel_token: &CancellationToken,
+        ) -> icegate_queue::Result<icegate_queue::SegmentsPlan> {
+            panic!("plan_segments is not expected in shift runner tests");
+        }
+
+        async fn read_row_group_entries(
+            &self,
+            _topic: &icegate_queue::Topic,
+            segment_offsets: &[u64],
+            _fields: &[icegate_queue::ExtractField],
+            _cancel_token: &CancellationToken,
+        ) -> icegate_queue::Result<Vec<icegate_queue::RowGroupPlanEntry>> {
+            Ok(describe_logs_row_groups(
+                &self.footer_batches_by_offset,
+                segment_offsets,
+            ))
+        }
+
+        async fn read_segment(
+            &self,
+            _topic: &icegate_queue::Topic,
+            _offset: u64,
+            _record_batch_idxs: &[usize],
+            _cancel_token: &CancellationToken,
+        ) -> icegate_queue::Result<icegate_queue::RecordBatchStream> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+    }
+
     struct StreamFailingQueueReader {
         batches_by_offset: HashMap<u64, Vec<arrow::record_batch::RecordBatch>>,
         fail_after_batch_offset: Option<(u64, usize)>,
@@ -819,6 +904,16 @@ mod tests {
             _cancel_token: &CancellationToken,
         ) -> icegate_queue::Result<icegate_queue::SegmentsPlan> {
             panic!("plan_segments is not expected in shift runner tests");
+        }
+
+        async fn read_row_group_entries(
+            &self,
+            _topic: &icegate_queue::Topic,
+            segment_offsets: &[u64],
+            _fields: &[icegate_queue::ExtractField],
+            _cancel_token: &CancellationToken,
+        ) -> icegate_queue::Result<Vec<icegate_queue::RowGroupPlanEntry>> {
+            Ok(describe_logs_row_groups(&self.batches_by_offset, segment_offsets))
         }
 
         async fn read_segment(
@@ -1151,19 +1246,42 @@ mod tests {
             .collect()
     }
 
-    fn planned_row_groups(
-        batches: &[arrow::record_batch::RecordBatch],
-        row_group_idxs: &[usize],
-    ) -> Vec<PlannedRowGroup> {
+    fn planned_row_groups(row_group_idxs: &[usize]) -> Vec<PlannedRowGroup> {
         row_group_idxs
             .iter()
-            .map(|row_group_idx| {
-                let batch = batches.get(*row_group_idx).expect("row group batch");
-                PlannedRowGroup {
-                    row_group_idx: *row_group_idx,
-                    row_group_bytes: 1,
-                    boundary_range: logs_row_group_boundary_range_from_batch(batch).expect("boundary range"),
-                }
+            .map(|row_group_idx| PlannedRowGroup {
+                row_group_idx: *row_group_idx,
+            })
+            .collect()
+    }
+
+    /// The footer entries of `segment_offsets` as the WAL writer would record them: each row group
+    /// carries the logs merge-key range of its batch.
+    fn describe_logs_row_groups(
+        batches_by_offset: &HashMap<u64, Vec<arrow::record_batch::RecordBatch>>,
+        segment_offsets: &[u64],
+    ) -> Vec<icegate_queue::RowGroupPlanEntry> {
+        segment_offsets
+            .iter()
+            .flat_map(|offset| {
+                batches_by_offset
+                    .get(offset)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(|(row_group_idx, batch)| {
+                        let boundary_range = logs_row_group_boundary_range_from_batch(batch).expect("boundary range");
+                        let payload = serialize_row_group_boundary_range(&boundary_range).expect("boundary payload");
+                        icegate_queue::RowGroupPlanEntry {
+                            wal_offset: *offset,
+                            row_group_idx,
+                            row_group_bytes: 1,
+                            extracted: HashMap::from([(
+                                PLAN_FIELD_BOUNDARY_RANGE.to_string(),
+                                icegate_queue::ExtractedValue::Utf8(payload),
+                            )]),
+                        }
+                    })
             })
             .collect()
     }
@@ -1198,22 +1316,19 @@ mod tests {
         .expect("non-zero output_batch_size must be accepted")
         .with_segment_read_parallelism(3)
         .expect("non-zero segment read parallelism must be accepted");
-        let segment_1 = vec![test_batch(1)];
-        let segment_2 = vec![test_batch(2)];
-        let segment_3 = vec![test_batch(3)];
         let input = ShiftInput {
             segments: vec![
                 SegmentToRead {
                     segment_offset: 1,
-                    row_groups: planned_row_groups(&segment_1, &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
                 SegmentToRead {
                     segment_offset: 2,
-                    row_groups: planned_row_groups(&segment_2, &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
                 SegmentToRead {
                     segment_offset: 3,
-                    row_groups: planned_row_groups(&segment_3, &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
             ],
         };
@@ -1257,14 +1372,10 @@ mod tests {
             SortColumnsDescriptor::logs().expect("logs descriptor"),
         )
         .expect("non-zero output_batch_size must be accepted");
-        let segment_1 = vec![
-            logs_batch_for_shift(vec![(Some("svc-3"), Some(30), 1), (Some("svc-4"), Some(20), 2)]),
-            logs_batch_for_shift(vec![(Some("svc-2"), Some(40), 3), (Some("svc-5"), Some(10), 4)]),
-        ];
         let input = ShiftInput {
             segments: vec![SegmentToRead {
                 segment_offset: 1,
-                row_groups: planned_row_groups(&segment_1, &[0, 1]),
+                row_groups: planned_row_groups(&[0, 1]),
             }],
         };
         let cancel = CancellationToken::new();
@@ -1307,14 +1418,10 @@ mod tests {
             SortColumnsDescriptor::logs().expect("logs descriptor"),
         )
         .expect("non-zero output_batch_size must be accepted");
-        let segment_1 = vec![
-            logs_batch_for_shift(vec![(Some("svc-3"), Some(30), 1), (Some("svc-4"), Some(20), 2)]),
-            logs_batch_for_shift(vec![(Some("svc-2"), Some(40), 3), (Some("svc-5"), Some(10), 4)]),
-        ];
         let input = ShiftInput {
             segments: vec![SegmentToRead {
                 segment_offset: 1,
-                row_groups: planned_row_groups(&segment_1, &[0, 1]),
+                row_groups: planned_row_groups(&[0, 1]),
             }],
         };
         let cancel = CancellationToken::new();
@@ -1367,11 +1474,10 @@ mod tests {
             SortColumnsDescriptor::logs().expect("logs descriptor"),
         )
         .expect("non-zero output_batch_size must be accepted");
-        let segment = vec![test_batch(1)];
         let input = ShiftInput {
             segments: vec![SegmentToRead {
                 segment_offset: 1,
-                row_groups: planned_row_groups(&segment, &[0]),
+                row_groups: planned_row_groups(&[0]),
             }],
         };
 
@@ -1414,11 +1520,10 @@ mod tests {
             SortColumnsDescriptor::logs().expect("logs descriptor"),
         )
         .expect("non-zero output_batch_size must be accepted");
-        let segment = vec![test_batch(1)];
         let input = ShiftInput {
             segments: vec![SegmentToRead {
                 segment_offset: 1,
-                row_groups: planned_row_groups(&segment, &[0]),
+                row_groups: planned_row_groups(&[0]),
             }],
         };
 
@@ -1472,7 +1577,7 @@ mod tests {
         ShiftInput {
             segments: vec![SegmentToRead {
                 segment_offset: 1,
-                row_groups: planned_row_groups(batches, &row_group_idxs),
+                row_groups: planned_row_groups(&row_group_idxs),
             }],
         }
     }
@@ -1665,14 +1770,7 @@ mod tests {
         let planned_row_groups = row_groups
             .iter()
             .enumerate()
-            .map(|(row_group_idx, row_group)| PlannedRowGroup {
-                row_group_idx,
-                row_group_bytes: 1,
-                boundary_range: deserialize_row_group_boundary_range(
-                    row_group.metadata.as_deref().expect("row group metadata"),
-                )
-                .expect("boundary range"),
-            })
+            .map(|(row_group_idx, _)| PlannedRowGroup { row_group_idx })
             .collect::<Vec<_>>();
         let queue_reader = write_wal_segments(
             &object_storage,
@@ -1841,22 +1939,19 @@ mod tests {
         .expect("non-zero output_batch_size must be accepted")
         .with_segment_read_parallelism(3)
         .expect("non-zero segment read parallelism must be accepted");
-        let segment_1 = vec![test_batch(1)];
-        let segment_2 = vec![test_batch(2)];
-        let segment_3 = vec![test_batch(3)];
         let input = ShiftInput {
             segments: vec![
                 SegmentToRead {
                     segment_offset: 1,
-                    row_groups: planned_row_groups(&segment_1, &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
                 SegmentToRead {
                     segment_offset: 2,
-                    row_groups: planned_row_groups(&segment_2, &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
                 SegmentToRead {
                     segment_offset: 3,
-                    row_groups: planned_row_groups(&segment_3, &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
             ],
         };
@@ -1893,16 +1988,8 @@ mod tests {
     /// so the write attempt itself is expected.
     #[tokio::test]
     async fn shift_segments_fails_when_the_merge_produced_no_rows() {
-        let planned_segment = vec![test_batch(1)];
-        let queue_reader = Arc::new(FakeQueueReader {
-            batches_by_offset: HashMap::new(),
-            delay_by_offset: HashMap::new(),
-            fail_offset: None,
-            started_reads: None,
-            active_reads: None,
-            max_active_reads: None,
-            concurrency_gate: None,
-            release_gate: None,
+        let queue_reader = Arc::new(EmptyReadQueueReader {
+            footer_batches_by_offset: HashMap::from([(1, vec![test_batch(1)])]),
         });
         let storage = Arc::new(FakeStorage::fail_then_succeed(0, Vec::new()));
         let runner = ShiftTaskRunnerImpl::new(
@@ -1916,7 +2003,7 @@ mod tests {
         let input = ShiftInput {
             segments: vec![SegmentToRead {
                 segment_offset: 1,
-                row_groups: planned_row_groups(&planned_segment, &[0]),
+                row_groups: planned_row_groups(&[0]),
             }],
         };
 
@@ -1956,7 +2043,7 @@ mod tests {
         let input = ShiftInput {
             segments: vec![SegmentToRead {
                 segment_offset: 1,
-                row_groups: planned_row_groups(&planned_segment, &[0]),
+                row_groups: planned_row_groups(&[0]),
             }],
         };
 
@@ -2000,7 +2087,7 @@ mod tests {
         let input = ShiftInput {
             segments: vec![SegmentToRead {
                 segment_offset: 1,
-                row_groups: planned_row_groups(&planned_segment, &[0]),
+                row_groups: planned_row_groups(&[0]),
             }],
         };
 
@@ -2019,7 +2106,11 @@ mod tests {
     #[tokio::test]
     async fn shift_segments_fails_fast_on_a_queue_read_error_and_skips_the_storage_write() {
         let queue_reader = Arc::new(FakeQueueReader {
-            batches_by_offset: HashMap::from([(1, vec![test_batch(1)]), (3, vec![test_batch(3)])]),
+            batches_by_offset: HashMap::from([
+                (1, vec![test_batch(1)]),
+                (2, vec![test_batch(2)]),
+                (3, vec![test_batch(3)]),
+            ]),
             delay_by_offset: HashMap::from([(1, Duration::from_millis(40)), (2, Duration::from_millis(5))]),
             fail_offset: Some(2),
             started_reads: None,
@@ -2039,22 +2130,19 @@ mod tests {
         .expect("non-zero output_batch_size must be accepted")
         .with_segment_read_parallelism(3)
         .expect("non-zero segment read parallelism must be accepted");
-        let segment_1 = vec![test_batch(1)];
-        let segment_2 = vec![test_batch(2)];
-        let segment_3 = vec![test_batch(3)];
         let input = ShiftInput {
             segments: vec![
                 SegmentToRead {
                     segment_offset: 1,
-                    row_groups: planned_row_groups(&segment_1, &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
                 SegmentToRead {
                     segment_offset: 2,
-                    row_groups: planned_row_groups(&segment_2, &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
                 SegmentToRead {
                     segment_offset: 3,
-                    row_groups: planned_row_groups(&segment_3, &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
             ],
         };
@@ -2064,6 +2152,11 @@ mod tests {
             panic!("queue read must fail");
         };
         assert_eq!(err.reason(), ShiftTaskFailureReason::QueueRead);
+        let error = err.into_error().to_string();
+        assert!(
+            error.contains("read failed for segment 2"),
+            "the failure must come from opening segment 2: {error}"
+        );
         assert_eq!(
             storage.write_calls.load(Ordering::SeqCst),
             0,
@@ -2093,15 +2186,10 @@ mod tests {
             SortColumnsDescriptor::logs().expect("logs descriptor"),
         )
         .expect("non-zero output_batch_size must be accepted");
-        let segment_1 = vec![
-            ordered_single_row_batch("svc", 30, 1),
-            ordered_single_row_batch("svc", 20, 2),
-            ordered_single_row_batch("svc", 10, 3),
-        ];
         let input = ShiftInput {
             segments: vec![SegmentToRead {
                 segment_offset: 1,
-                row_groups: planned_row_groups(&segment_1, &[0, 1, 2]),
+                row_groups: planned_row_groups(&[0, 1, 2]),
             }],
         };
         let cancel = CancellationToken::new();
@@ -2183,27 +2271,27 @@ mod tests {
             segments: vec![
                 SegmentToRead {
                     segment_offset: 1,
-                    row_groups: planned_row_groups(&segments[0], &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
                 SegmentToRead {
                     segment_offset: 2,
-                    row_groups: planned_row_groups(&segments[1], &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
                 SegmentToRead {
                     segment_offset: 3,
-                    row_groups: planned_row_groups(&segments[2], &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
                 SegmentToRead {
                     segment_offset: 4,
-                    row_groups: planned_row_groups(&segments[3], &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
                 SegmentToRead {
                     segment_offset: 5,
-                    row_groups: planned_row_groups(&segments[4], &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
                 SegmentToRead {
                     segment_offset: 6,
-                    row_groups: planned_row_groups(&segments[5], &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
             ],
         };
@@ -2266,15 +2354,15 @@ mod tests {
             segments: vec![
                 SegmentToRead {
                     segment_offset: 1,
-                    row_groups: planned_row_groups(&segments[0], &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
                 SegmentToRead {
                     segment_offset: 2,
-                    row_groups: planned_row_groups(&segments[1], &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
                 SegmentToRead {
                     segment_offset: 3,
-                    row_groups: planned_row_groups(&segments[2], &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
             ],
         };
@@ -2422,24 +2510,23 @@ mod tests {
         .expect("non-zero output_batch_size must be accepted")
         .with_segment_read_parallelism(2)
         .expect("non-zero segment read parallelism must be accepted");
-        let segments = (1..=4).map(test_batch).map(|batch| vec![batch]).collect::<Vec<_>>();
         let input = ShiftInput {
             segments: vec![
                 SegmentToRead {
                     segment_offset: 1,
-                    row_groups: planned_row_groups(&segments[0], &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
                 SegmentToRead {
                     segment_offset: 2,
-                    row_groups: planned_row_groups(&segments[1], &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
                 SegmentToRead {
                     segment_offset: 3,
-                    row_groups: planned_row_groups(&segments[2], &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
                 SegmentToRead {
                     segment_offset: 4,
-                    row_groups: planned_row_groups(&segments[3], &[0]),
+                    row_groups: planned_row_groups(&[0]),
                 },
             ],
         };

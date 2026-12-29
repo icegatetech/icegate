@@ -27,6 +27,9 @@ pub struct ShiftReadConfig {
     pub plan_segment_read_parallelism: usize,
     /// Maximum number of WAL segments to read in parallel in shift stage.
     pub shift_segment_read_parallelism: usize,
+    /// Memory budget, in bytes, for parsed WAL footers kept between the footer read of a shift
+    /// task and the row groups it opens. `0` reads every footer again from storage.
+    pub metadata_cache_max_bytes: usize,
 }
 
 impl Default for ShiftReadConfig {
@@ -37,6 +40,7 @@ impl Default for ShiftReadConfig {
             upper_bound_input_mb_per_task: 128,
             plan_segment_read_parallelism: 8,
             shift_segment_read_parallelism: 8,
+            metadata_cache_max_bytes: 64 * 1024 * 1024,
         }
     }
 }

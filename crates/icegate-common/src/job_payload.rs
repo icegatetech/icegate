@@ -5,8 +5,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::merge::sort_key::RowGroupBoundaryRange;
-
 /// Task code for the shift plan task.
 pub const SHIFT_PLAN_TASK_CODE: &str = "plan";
 /// Task code for shifting segments into Iceberg.
@@ -21,14 +19,15 @@ pub const COMPACT_FILES_TASK_CODE: &str = "compact_files";
 pub const COMPACT_MANIFEST_TASK_CODE: &str = "compact_manifest";
 
 /// Planned row group to read from WAL.
+///
+/// Only the index is queued: the shift task reads the row group's size and merge-key range from
+/// the segment footer, so the job state does not grow with them. A payload queued with the
+/// `row_group_bytes` and `boundary_range` keys an earlier plan task wrote still decodes: the keys
+/// are ignored.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PlannedRowGroup {
     /// Row group index inside the WAL segment.
     pub row_group_idx: usize,
-    /// Compressed row group size in bytes.
-    pub row_group_bytes: u64,
-    /// Inclusive merge-key boundary range for this row group.
-    pub boundary_range: RowGroupBoundaryRange,
 }
 
 /// Segment metadata used for shift input. Segments are WAL files.
@@ -110,13 +109,11 @@ pub struct ManifestCompactInput {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::sync::Arc;
 
     use serde::Serialize;
 
     use super::*;
     use crate::WAL_SIGNALS;
-    use crate::merge::sort_key::{RowGroupBoundaryComponent, RowGroupBoundaryKey, RowGroupBoundaryValue};
 
     fn keys_of<T: Serialize>(value: &T) -> Vec<String> {
         let json = serde_json::to_value(value).expect("payload serializes");
@@ -124,32 +121,12 @@ mod tests {
         keys.into_iter().collect()
     }
 
-    fn boundary_range() -> RowGroupBoundaryRange {
-        let key = RowGroupBoundaryKey::new(vec![RowGroupBoundaryComponent {
-            value: Some(RowGroupBoundaryValue::String("t".to_string())),
-            descending: false,
-            nulls_first: false,
-        }]);
-        RowGroupBoundaryRange {
-            names: Arc::from(vec!["tenant_id".to_string()]),
-            min_key: key.clone(),
-            max_key: key,
-        }
-    }
-
     /// The payloads are stored in the job queue, so a renamed or added key breaks every task
     /// already queued.
     #[test]
     fn payload_field_names_are_unchanged() {
-        let row_group = PlannedRowGroup {
-            row_group_idx: 0,
-            row_group_bytes: 1,
-            boundary_range: boundary_range(),
-        };
-        assert_eq!(
-            keys_of(&row_group),
-            ["boundary_range", "row_group_bytes", "row_group_idx"]
-        );
+        let row_group = PlannedRowGroup { row_group_idx: 0 };
+        assert_eq!(keys_of(&row_group), ["row_group_idx"]);
 
         let segment = SegmentToRead {
             segment_offset: 1,
@@ -201,6 +178,27 @@ mod tests {
 
         assert!(queued.segments.is_empty());
         assert_eq!(keys_of(&ShiftInput { segments: vec![] }), ["segments"]);
+    }
+
+    /// A shift input queued while the plan still wrote each row group's size and merge-key range
+    /// must still decode to the same row groups.
+    #[test]
+    fn shift_input_with_row_group_size_and_range_keeps_its_row_groups() {
+        let queued: ShiftInput = serde_json::from_str(
+            r#"{"segments":[{"segment_offset":7,"row_groups":[{"row_group_idx":2,"row_group_bytes":512,"boundary_range":{"names":["tenant_id"],"min_key":[],"max_key":[]}}]}]}"#,
+        )
+        .expect("a shift input queued with row group sizes and ranges");
+
+        let segment = queued.segments.first().expect("the queued segment");
+        assert_eq!(segment.segment_offset, 7);
+        assert_eq!(
+            segment
+                .row_groups
+                .iter()
+                .map(|row_group| row_group.row_group_idx)
+                .collect::<Vec<_>>(),
+            [2]
+        );
     }
 
     /// A payload queued before `trace_context` existed must still decode.
