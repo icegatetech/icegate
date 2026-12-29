@@ -53,8 +53,8 @@ tikv-jemallocator = { workspace = true }
 axum = { workspace = true }
 tower-http = { workspace = true }
 
-# gRPC server
-tonic = { workspace = true }
+# gRPC server. `gzip` and `zstd` let the OTLP services accept requests in either encoding.
+tonic = { workspace = true, features = ["gzip", "zstd"] }
 prost = { workspace = true }
 opentelemetry-proto = { workspace = true }
 opentelemetry = { workspace = true }

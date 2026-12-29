@@ -8,7 +8,7 @@ use opentelemetry_proto::tonic::collector::{
     logs::v1::logs_service_server::LogsServiceServer, metrics::v1::metrics_service_server::MetricsServiceServer,
     trace::v1::trace_service_server::TraceServiceServer,
 };
-use tonic::{service::interceptor::InterceptedService, transport::Server};
+use tonic::{codec::CompressionEncoding, service::interceptor::InterceptedService, transport::Server};
 
 use super::{
     OtlpGrpcConfig,
@@ -19,7 +19,8 @@ use super::{
 /// Run the OTLP gRPC server.
 ///
 /// Starts a tonic gRPC server that handles `OpenTelemetry` Protocol requests
-/// for logs, traces, and metrics ingestion.
+/// for logs, traces, and metrics ingestion. Request bodies may be uncompressed or compressed
+/// with gzip or zstd; responses are sent uncompressed.
 ///
 /// Binds `config.host:config.port` and serves over TLS, offering ALPN `h2`, when `runtime`
 /// carries a certificate, and plaintext otherwise. Returns once the runtime's token is
@@ -65,21 +66,27 @@ pub async fn run(
     Server::builder()
         .add_service(InterceptedService::new(
             InterceptedService::new(
-                LogsServiceServer::new(service.clone()),
+                LogsServiceServer::new(service.clone())
+                    .accept_compressed(CompressionEncoding::Gzip)
+                    .accept_compressed(CompressionEncoding::Zstd),
                 make_tenant_interceptor(SIGNAL_LOGS),
             ),
             shed.clone(),
         ))
         .add_service(InterceptedService::new(
             InterceptedService::new(
-                TraceServiceServer::new(service.clone()),
+                TraceServiceServer::new(service.clone())
+                    .accept_compressed(CompressionEncoding::Gzip)
+                    .accept_compressed(CompressionEncoding::Zstd),
                 make_tenant_interceptor(SIGNAL_TRACES),
             ),
             shed.clone(),
         ))
         .add_service(InterceptedService::new(
             InterceptedService::new(
-                MetricsServiceServer::new(service),
+                MetricsServiceServer::new(service)
+                    .accept_compressed(CompressionEncoding::Gzip)
+                    .accept_compressed(CompressionEncoding::Zstd),
                 make_tenant_interceptor(SIGNAL_METRICS),
             ),
             shed,
