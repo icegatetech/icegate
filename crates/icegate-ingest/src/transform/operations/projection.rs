@@ -327,7 +327,8 @@ pub(crate) struct OperationRow {
     pub(crate) time_to_first_chunk_ms: Option<i64>,
     /// Response finish reasons; NULL list when absent.
     pub(crate) finish_reasons: Option<Vec<String>>,
-    /// Prompt/input token count.
+    /// Prompt/input token count. Includes the cached tokens, except where a
+    /// source other than Claude Code states a count without them.
     pub(crate) input_tokens: Option<i64>,
     /// Completion/output token count.
     pub(crate) output_tokens: Option<i64>,
@@ -516,12 +517,18 @@ fn resolve_i64(view: &AttributeView, field: OperationField, context: &'static st
             return extract_i64(Some(value), context);
         }
     }
+    Ok(resolve_blob_i64(view, field))
+}
+
+/// Resolve `field` as `i64` out of a JSON blob attribute alone
+/// ([`resolve_blob_value`]); a value that is not an integer yields `None`.
+fn resolve_blob_i64(view: &AttributeView, field: OperationField) -> Option<i64> {
     // JSON has a single number type, so an SDK that holds `max_tokens` as a
     // float serializes it as `40.0`, which `as_i64` rejects. Accept an integral
     // number in range rather than leaving the column NULL; a real fraction is
     // still not an integer and stays NULL. This mirrors `resolve_f64`, which
     // accepts an integral number for the same reason.
-    Ok(resolve_blob_value(view, field).and_then(|value| value.as_i64().or_else(|| blob_number_as_i64(&value))))
+    resolve_blob_value(view, field).and_then(|value| value.as_i64().or_else(|| blob_number_as_i64(&value)))
 }
 
 /// Convert an integral JSON float to `i64`, or `None` when it has a fractional
@@ -736,20 +743,79 @@ fn resolve_json_incl_events(
     Ok(resolve_json_from_events(events, field))
 }
 
-/// Resolve `input_tokens`-style counts via strict `i64` parse.
+/// Returns `count` unless it is negative: a negative token count would skew
+/// downstream usage aggregation, so it drops the row instead of being stored.
 ///
 /// # Errors
 ///
-/// Returns `IngestError::Validation` when a present value fails strict parsing.
-fn resolve_token(view: &AttributeView, field: OperationField, context: &'static str) -> Result<Option<i64>> {
-    // Token counts are non-negative by contract; a negative value would skew
-    // downstream usage aggregation, so drop the row instead of persisting it.
-    match resolve_i64(view, field, context)? {
-        Some(value) if value < 0 => Err(crate::error::IngestError::Validation(format!(
-            "{context} must be non-negative: {value}"
-        ))),
-        other => Ok(other),
+/// Returns `IngestError::Validation` when `count` is negative.
+fn validate_token_count(count: i64, context: &'static str) -> Result<i64> {
+    if count < 0 {
+        return Err(crate::error::IngestError::Validation(format!(
+            "{context} must be non-negative: {count}"
+        )));
     }
+    Ok(count)
+}
+
+/// Resolve a token count stored as the source states it, via strict `i64` parse.
+///
+/// # Errors
+///
+/// Returns `IngestError::Validation` when a present value fails strict parsing or
+/// is negative.
+fn resolve_token(view: &AttributeView, field: OperationField, context: &'static str) -> Result<Option<i64>> {
+    resolve_i64(view, field, context)?
+        .map(|count| validate_token_count(count, context))
+        .transpose()
+}
+
+/// Resolve `input_tokens` from the first present attribute key in registry
+/// order.
+///
+/// The two cache counts are added when the convention that owns the key declares
+/// [`OperationConvention::excludes_cache_from_input_tokens`] for `span_name`;
+/// any other count is stored as the source states it. So is a count read out of
+/// a JSON attribute ([`OperationConvention::json_blob_field_keys`]), the source
+/// used when no attribute key is present: the cache counts are not added to it.
+///
+/// # Errors
+///
+/// Returns `IngestError::Validation` when the present value fails strict
+/// parsing, is negative, or overflows `i64` together with the cache counts, or
+/// if the precedence slice is unavailable (see [`field_precedence`]).
+fn resolve_input_tokens(
+    view: &AttributeView,
+    span_name: &str,
+    cache_creation_input_tokens: Option<i64>,
+    cache_read_input_tokens: Option<i64>,
+) -> Result<Option<i64>> {
+    let Some((key, value)) = field_precedence(OperationField::InputTokens)?
+        .iter()
+        .find_map(|&key| view.get(key).map(|value| (key, value)))
+    else {
+        return resolve_blob_i64(view, OperationField::InputTokens)
+            .map(|count| validate_token_count(count, "input_tokens"))
+            .transpose();
+    };
+    let Some(stated_count) = extract_i64(Some(value), "input_tokens")? else {
+        return Ok(None);
+    };
+    let stated_count = validate_token_count(stated_count, "input_tokens")?;
+    let excludes_cache = CONVENTIONS
+        .iter()
+        .find(|convention| convention.field_keys(OperationField::InputTokens).contains(&key))
+        .is_some_and(|convention| convention.excludes_cache_from_input_tokens(span_name));
+    if !excludes_cache {
+        return Ok(Some(stated_count));
+    }
+    stated_count
+        .checked_add(cache_creation_input_tokens.unwrap_or(0))
+        .and_then(|sum| sum.checked_add(cache_read_input_tokens.unwrap_or(0)))
+        .map(Some)
+        .ok_or_else(|| {
+            crate::error::IngestError::Validation("input_tokens with cached tokens overflows i64".to_string())
+        })
 }
 
 /// Resolve `time_to_first_chunk_ms`, normalizing the source to milliseconds.
@@ -1178,9 +1244,8 @@ pub(crate) fn project_operation_row(
     // span has nothing else to qualify it — but it is kept apart from the
     // operation markers because it cannot say what kind of operation the span
     // is; see the `operation_name` fallback below.
-    let qualified_by_operation_marker = CONVENTIONS.iter().any(|conv| {
-        conv.marker_keys().iter().any(|key| view.has(key))
-            || conv.name_prefixes().iter().any(|prefix| span.name.starts_with(prefix))
+    let qualified_by_operation_marker = CONVENTIONS.iter().any(|convention| {
+        convention.marker_keys().iter().any(|key| view.has(key)) || convention.recognizes_span_name(&span.name)
     });
     if !qualified_by_operation_marker && !carries_evaluation(&view, span) {
         return Ok(None);
@@ -1200,7 +1265,7 @@ pub(crate) fn project_operation_row(
     // unknown kind, so it stays `other`.
     let operation_name = CONVENTIONS
         .iter()
-        .find_map(|conv| conv.classify_operation(&span.name, &view))
+        .find_map(|convention| convention.classify_operation(&span.name, &view))
         .unwrap_or_else(|| {
             if qualified_by_operation_marker {
                 "other".to_string()
@@ -1252,6 +1317,15 @@ pub(crate) fn project_operation_row(
 
     let time_to_first_chunk_ms = resolve_time_to_first_chunk_ms(&view)?;
 
+    let cache_creation_input_tokens = resolve_token(
+        &view,
+        OperationField::CacheCreationInputTokens,
+        "cache_creation_input_tokens",
+    )?;
+    let cache_read_input_tokens =
+        resolve_token(&view, OperationField::CacheReadInputTokens, "cache_read_input_tokens")?;
+    let input_tokens = resolve_input_tokens(&view, &span.name, cache_creation_input_tokens, cache_read_input_tokens)?;
+
     let row = OperationRow {
         tenant_id: tenant_id.as_ref().to_string(),
         trace_id,
@@ -1284,16 +1358,12 @@ pub(crate) fn project_operation_row(
         stop_sequences: resolve_str_list(&view, OperationField::StopSequences, "stop_sequences")?,
         time_to_first_chunk_ms,
         finish_reasons: resolve_str_list(&view, OperationField::FinishReasons, "finish_reasons")?,
-        input_tokens: resolve_token(&view, OperationField::InputTokens, "input_tokens")?,
+        input_tokens,
         output_tokens: resolve_token(&view, OperationField::OutputTokens, "output_tokens")?,
         total_tokens: resolve_token(&view, OperationField::TotalTokens, "total_tokens")?,
         reasoning_tokens: resolve_token(&view, OperationField::ReasoningTokens, "reasoning_tokens")?,
-        cache_creation_input_tokens: resolve_token(
-            &view,
-            OperationField::CacheCreationInputTokens,
-            "cache_creation_input_tokens",
-        )?,
-        cache_read_input_tokens: resolve_token(&view, OperationField::CacheReadInputTokens, "cache_read_input_tokens")?,
+        cache_creation_input_tokens,
+        cache_read_input_tokens,
         conversation_id: resolve_str(&view, OperationField::ConversationId)?,
         user_id: resolve_str(&view, OperationField::UserId)?,
         tool_name: resolve_str(&view, OperationField::ToolName)?,
@@ -2428,6 +2498,8 @@ mod tests {
         // Real captured `claude_code.llm_request` attributes (values stringified,
         // as Claude Code emits them). Tokens must land (previously NULL), ttft_ms
         // must stay milliseconds, and provider/model/ids resolve via OTEL/OI.
+        // `input_tokens` is smaller than `cache_read_tokens`, so the stated count
+        // leaves the cache out and the column adds both cache counts to it.
         let span = claude_span(
             "claude_code.llm_request",
             vec![
@@ -2456,7 +2528,7 @@ mod tests {
         assert_eq!(row.request_model.as_deref(), Some("claude-opus-4-8[1m]"));
         assert_eq!(row.provider_name.as_deref(), Some("anthropic"));
         assert_eq!(row.response_id.as_deref(), Some("req_011Ccznc3e9DSqCxko4AaReK"));
-        assert_eq!(row.input_tokens, Some(94));
+        assert_eq!(row.input_tokens, Some(156_412));
         assert_eq!(row.output_tokens, Some(83));
         assert_eq!(row.cache_creation_input_tokens, Some(10_062));
         assert_eq!(row.cache_read_input_tokens, Some(146_256));
@@ -3001,6 +3073,160 @@ mod tests {
         // contract as every other adapter: a negative count drops the row (D6).
         let span = claude_span("claude_code.llm_request", vec![kv_str("input_tokens", "-5")]);
         assert!(project_row(&span, None, &test_tenant("t"), None, 1).is_err());
+    }
+
+    /// Project a span that must produce a row and return its `input_tokens`.
+    fn project_input_tokens(span: &Span) -> Option<i64> {
+        project_row(span, None, &test_tenant("t"), None, 1)
+            .expect("projection ok")
+            .expect("span -> row")
+            .input_tokens
+    }
+
+    #[test]
+    fn claude_code_span_stores_the_gen_ai_input_count_as_stated() {
+        let span = claude_span(
+            "claude_code.llm_request",
+            vec![
+                kv_int("gen_ai.usage.input_tokens", 156_412),
+                kv_int("input_tokens", 94),
+                kv_int("cache_creation_tokens", 10_062),
+                kv_int("cache_read_tokens", 146_256),
+            ],
+        );
+
+        assert_eq!(project_input_tokens(&span), Some(156_412));
+    }
+
+    #[test]
+    fn input_tokens_sources_are_read_in_registry_order_and_only_claude_codes_gets_the_cache() {
+        let sources = [
+            ("gen_ai.usage.input_tokens", 1),
+            ("llm.token_count.prompt", 2),
+            ("gen_ai.usage.prompt_tokens", 3),
+            ("input_tokens", 4),
+        ];
+        // Stored count once the sources before the index are removed.
+        let cases = [(0, 1), (1, 2), (2, 3), (3, 14)];
+
+        for (removed_count, stored_count) in cases {
+            let mut attributes = vec![kv_int("cache_read_tokens", 10)];
+            attributes.extend(sources[removed_count..].iter().map(|&(key, count)| kv_int(key, count)));
+            let span = claude_span("claude_code.llm_request", attributes);
+
+            assert_eq!(
+                project_input_tokens(&span),
+                Some(stored_count),
+                "first {removed_count} sources removed"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_code_input_tokens_adds_only_the_cache_counts_present() {
+        let cases = [
+            (vec![kv_int("cache_creation_tokens", 30)], 35),
+            (vec![kv_int("cache_read_tokens", 200)], 205),
+            (Vec::new(), 5),
+        ];
+
+        for (cache_attributes, stored_count) in cases {
+            let mut attributes = vec![kv_int("input_tokens", 5)];
+            attributes.extend(cache_attributes);
+            let span = claude_span("claude_code.llm_request", attributes);
+
+            assert_eq!(
+                project_input_tokens(&span),
+                Some(stored_count),
+                "expected {stored_count}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_code_cache_counts_without_an_input_count_leave_input_tokens_null() {
+        let span = claude_span(
+            "claude_code.llm_request",
+            vec![
+                kv_int("cache_creation_tokens", 10_062),
+                kv_int("cache_read_tokens", 146_256),
+            ],
+        );
+
+        assert_eq!(project_input_tokens(&span), None);
+    }
+
+    #[test]
+    fn flat_input_count_outside_claude_code_is_stored_as_stated() {
+        let span = span_with(vec![
+            kv_str("gen_ai.operation.name", "chat"),
+            kv_int("input_tokens", 94),
+            kv_int("cache_read_tokens", 100),
+        ]);
+
+        assert_eq!(project_input_tokens(&span), Some(94));
+    }
+
+    #[test]
+    fn claude_code_input_tokens_sum_reaching_i64_max_is_stored_and_beyond_it_drops_row() {
+        let span_with_cache_read = |cache_read: i64| {
+            claude_span(
+                "claude_code.llm_request",
+                vec![
+                    kv_int("input_tokens", i64::MAX - 1),
+                    kv_int("cache_read_tokens", cache_read),
+                ],
+            )
+        };
+
+        assert_eq!(project_input_tokens(&span_with_cache_read(1)), Some(i64::MAX));
+        let error = project_row(&span_with_cache_read(2), None, &test_tenant("t"), None, 1)
+            .expect_err("overflow drops the row");
+        assert!(matches!(error, IngestError::Validation(_)));
+    }
+
+    #[test]
+    fn claude_code_negative_cache_read_tokens_drops_row() {
+        let span = claude_span(
+            "claude_code.llm_request",
+            vec![kv_int("input_tokens", 5), kv_int("cache_read_tokens", -1)],
+        );
+
+        let error = project_row(&span, None, &test_tenant("t"), None, 1).expect_err("negative count drops the row");
+        assert!(matches!(error, IngestError::Validation(_)));
+    }
+
+    #[test]
+    fn hermes_logical_llm_call_is_a_chain_whatever_its_operation_attributes_say() {
+        let span = claude_span(
+            "hermes.logical_llm_call",
+            vec![
+                kv_str("gen_ai.operation.name", "chat"),
+                kv_str("openinference.span.kind", "CHAIN"),
+                kv_str("gen_ai.request.model", "gpt-4o"),
+                kv_str("gen_ai.provider.name", "openai"),
+            ],
+        );
+
+        let row = project_row(&span, None, &test_tenant("t"), None, 1)
+            .expect("projection ok")
+            .expect("wrapper span -> row");
+
+        assert_eq!(row.operation_name, "chain");
+        assert_eq!(row.request_model.as_deref(), Some("gpt-4o"));
+        assert_eq!(row.provider_name.as_deref(), Some("openai"));
+    }
+
+    #[test]
+    fn hermes_logical_llm_call_without_attributes_qualifies_by_its_exact_name() {
+        let project_named_span = |name: &str| {
+            let span = claude_span(name, Vec::new());
+            project_row(&span, None, &test_tenant("t"), None, 1).expect("projection ok")
+        };
+
+        let row = project_named_span("hermes.logical_llm_call").expect("wrapper span -> row");
+        assert_eq!(row.operation_name, "chain");
+        assert_eq!(project_named_span("hermes.logical_llm_call.retry"), None);
     }
 
     #[test]

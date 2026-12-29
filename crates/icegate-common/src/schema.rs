@@ -462,7 +462,8 @@ pub fn spans_schema() -> Result<Schema> {
 /// carrying at least one LLM/GenAI marker attribute, or an evaluation result,
 /// is projected into exactly one `operations` row (1:1 by `span_id`), with
 /// `gen_ai.*` / `OpenInference` / `Traceloop` semantic-convention attributes
-/// normalized into typed columns.
+/// normalized into typed columns. A span that a convention recognizes by its
+/// name is an operation too.
 ///
 /// # Field IDs
 /// The scalar fields take the lowest ids in declaration order; the three

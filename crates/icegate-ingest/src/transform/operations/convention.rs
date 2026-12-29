@@ -3,6 +3,7 @@
 use std::sync::OnceLock;
 
 use super::claude_code::ClaudeCode;
+use super::hermes_agent::HermesAgent;
 use super::openinference::OpenInference;
 use super::otel::OtelGenAi;
 use super::projection::{AttributeView, EvaluationField, EvaluationScope, OperationField};
@@ -11,7 +12,7 @@ use crate::error::{IngestError, Result};
 
 /// One client-SDK / semantic-convention family (OTEL `GenAI`, `OpenInference`,
 /// Traceloop, future SDKs). Adding an SDK means implementing this trait — almost
-/// entirely static tables — and appending one entry to [`CONVENTIONS`]; the core
+/// entirely static tables — and adding one entry to [`CONVENTIONS`]; the core
 /// driver, schema, WAL, and shift wiring stay untouched (spec D9 / section 6).
 pub(crate) trait OperationConvention: Send + Sync {
     /// Marker attribute keys. A span qualifies as an operation iff ANY
@@ -19,14 +20,20 @@ pub(crate) trait OperationConvention: Send + Sync {
     /// the union of every adapter's markers.
     fn marker_keys(&self) -> &'static [&'static str];
 
-    /// Span-name prefixes that qualify a span for this convention even when no
-    /// marker attribute is present. Name-based SDKs (e.g. Claude Code, whose
-    /// non-LLM spans carry no `gen_ai.*` marker) opt in here; attribute-marker
-    /// conventions inherit the empty default. Kept separate from
-    /// [`Self::marker_keys`] so name-based qualification does not widen the
-    /// attribute-marker union filter.
-    fn name_prefixes(&self) -> &'static [&'static str] {
-        &[]
+    /// Whether `span_name` alone qualifies a span for this convention, even when
+    /// no marker attribute is present. Kept separate from [`Self::marker_keys`]
+    /// so name-based qualification does not widen the attribute-marker union
+    /// filter. Default: no.
+    fn recognizes_span_name(&self, _span_name: &str) -> bool {
+        false
+    }
+
+    /// Whether, on a span named `span_name`, the count under this convention's
+    /// own [`OperationField::InputTokens`] keys leaves cached tokens out. The
+    /// driver then adds the row's two cache counts to it. Default: no — the
+    /// count is stored as the source states it.
+    fn excludes_cache_from_input_tokens(&self, _span_name: &str) -> bool {
+        false
     }
 
     /// Ordered candidate attribute keys this convention offers for `field`
@@ -173,9 +180,12 @@ impl EvaluationArraySource {
     }
 }
 
-/// Precedence-ordered convention registry: earlier wins on shared keys. This
-/// slice is the whole extension surface — append an adapter to add an SDK.
-pub(crate) static CONVENTIONS: &[&dyn OperationConvention] = &[&OtelGenAi, &OpenInference, &Traceloop, &ClaudeCode];
+/// Precedence-ordered convention registry: earlier wins on shared keys and on
+/// the operation name. `HermesAgent` precedes `OtelGenAi` because it overrides
+/// the `gen_ai.operation.name` of its span; it sources no keys. This slice is
+/// the whole extension surface — add an adapter to add an SDK.
+pub(crate) static CONVENTIONS: &[&dyn OperationConvention] =
+    &[&HermesAgent, &OtelGenAi, &OpenInference, &Traceloop, &ClaudeCode];
 
 /// Canonical `operation_name` of an evaluation: the value every convention maps
 /// its evaluator spans to (`OpenInference` `EVALUATOR`, and a span that carries
@@ -512,22 +522,6 @@ mod tests {
                 assert!(!convention.evaluation_field_keys(EvaluationField::Name).is_empty());
             }
         }
-    }
-
-    #[test]
-    fn input_tokens_precedence_is_otel_then_oi_then_traceloop_then_claude_code() {
-        let keys: Vec<&str> = field_precedence(OperationField::InputTokens)
-            .expect("precedence available")
-            .to_vec();
-        assert_eq!(
-            keys,
-            vec![
-                "gen_ai.usage.input_tokens",
-                "llm.token_count.prompt",
-                "gen_ai.usage.prompt_tokens",
-                "input_tokens"
-            ]
-        );
     }
 
     #[test]

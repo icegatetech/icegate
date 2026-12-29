@@ -380,12 +380,21 @@ COMMENT ON TABLE iceberg.triplecloud.metrics IS
 A typed columnar projection icegate maintains over the LLM/GenAI-flavoured subset of `spans`.
 Every span carrying at least one LLM/GenAI marker attribute (the union of the OTEL GenAI,
 OpenInference, and Traceloop conventions) is projected into exactly one `operations` row
-(1:1 by `span_id`), with semantic-convention attributes normalized into typed columns.
+(1:1 by `span_id`), with semantic-convention attributes normalized into typed columns. A span
+that a convention recognizes by its name is an operation too: Claude Code spans, prefixed
+`claude_code.`, and the Hermes Agent span `hermes.logical_llm_call`. The
+`hermes.logical_llm_call` row is `chain` even when no `chat` row exists under it, for example
+when the sender exports no `chat` span. Such a call is absent from `operation_name = 'chat'`.
 
 Spans whose typed attributes fail strict parsing (non-numeric `temperature`, non-bool
 `stream`, token overflow, etc.) are dropped from `operations` at ingest and counted; the
 underlying span still lands in `spans`. The `operations` write is best-effort and never
 fails the traces OTLP response.
+
+`input_tokens` includes `cache_read_input_tokens` and `cache_creation_input_tokens` for rows
+written since v1.10. A Claude Code count that leaves the cache out is completed with both at
+ingest. A count from any other source is stored as sent, so it includes the cache only if the
+sender included it.
 
 #### Evaluation results
 
@@ -472,7 +481,7 @@ CREATE TABLE iceberg.triplecloud.operations (
     time_to_first_chunk_ms BIGINT,         -- source seconds x1000
 
     -- Tokens (non-negative or NULL; never zero-as-missing)
-    input_tokens BIGINT,
+    input_tokens BIGINT,                   -- input tokens, cache included; see the note on input_tokens above
     output_tokens BIGINT,
     total_tokens BIGINT,
     reasoning_tokens BIGINT,
@@ -699,9 +708,22 @@ ALTER TABLE iceberg.triplecloud.logs EXECUTE expire_snapshots(retention_threshol
 
 ---
 
-**Version:** 1.9
-**Last Updated:** 2026-11-04
+**Version:** 1.10
+**Last Updated:** 2026-12-29
 **Schema Source:** `crates/icegate-common/src/schema.rs`
+
+**Notable Changes in v1.10:**
+- The `operations` row of a `hermes.logical_llm_call` span now has `operation_name` = `chain`.
+- `input_tokens` of a Claude Code span without `gen_ai.usage.input_tokens` now includes the
+  cached tokens.
+- The table schema is unchanged; rows written before are not rewritten.
+- Rows of Claude Code spans written before v1.10 may hold `input_tokens` without the cached
+  tokens: `input_tokens - cache_creation_input_tokens - cache_read_input_tokens` is then too
+  small or negative, and a sum across the upgrade mixes both meanings. To recognize such a
+  row, join `spans` on `tenant_id`, `trace_id` and `span_id`: the span name starts with
+  `claude_code.`, `span_attributes` has `input_tokens` and no `gen_ai.usage.input_tokens`, a
+  cache count of the row is above 0, and the row's `input_tokens` is not the sum of that
+  attribute and both cache counts of the row. A NULL cache count is 0 in both expressions.
 
 **Notable Changes in v1.9:**
 - `operations` gains `environment` (`VARCHAR`, nullable, appended last at id 79).
