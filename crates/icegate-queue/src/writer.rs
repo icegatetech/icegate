@@ -363,7 +363,7 @@ impl QueueWriter {
     #[tracing::instrument(skip(self), fields(topic = %topic))]
     async fn flush_topic(&self, topic: &Topic) -> Result<()> {
         let flush_start = Instant::now();
-        let pending_flush = {
+        let mut pending_flush = {
             let mut accumulators = self.accumulators.write().await;
             if let Some(accumulator) = accumulators.get_mut(topic) {
                 accumulator.take_pending_flush()
@@ -376,6 +376,18 @@ impl QueueWriter {
             debug!("No batches to flush");
             return Ok(());
         }
+        self.events.on_accumulator_state_update(topic.as_str(), 0, 0, 0);
+
+        let abandoned_request_count = pending_flush.drop_abandoned_requests();
+        if abandoned_request_count > 0 {
+            warn!(
+                requests = abandoned_request_count,
+                "Dropped write requests whose callers stopped waiting for the result"
+            );
+            if pending_flush.is_empty() {
+                return Ok(());
+            }
+        }
 
         let request_count = pending_flush.request_count();
         let total_row_groups = pending_flush.row_group_count();
@@ -384,7 +396,6 @@ impl QueueWriter {
             row_groups = total_row_groups,
             "Flushing topic batches"
         );
-        self.events.on_accumulator_state_update(topic.as_str(), 0, 0, 0);
 
         // Add span links for all trace contexts from batched requests
         icegate_common::add_span_links(pending_flush.trace_contexts());
@@ -1148,6 +1159,55 @@ mod tests {
 
         drop(tx);
         handle.await.unwrap().unwrap();
+    }
+
+    /// A caller that stopped waiting has already told its client to retry, so its rows must not
+    /// be written: the retry would store them twice. The request still waiting is written alone.
+    #[tokio::test]
+    async fn flush_skips_a_request_whose_caller_stopped_waiting() {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+
+        let store = Arc::new(InMemory::new());
+        let config = QueueConfig::new("queue")
+            .with_max_row_group_size(12)
+            .with_flush_interval_ms(60_000);
+        let writer = QueueWriter::new(config, store.clone());
+        let (tx, rx) = channel(10);
+        let handle = writer.start(rx).await.unwrap();
+
+        let (abandoned_response_tx, abandoned_response_rx) = oneshot::channel();
+        drop(abandoned_response_rx);
+        tx.send(WriteRequest {
+            topic: "logs".to_string(),
+            row_groups: vec![prepared_batch(), prepared_batch()],
+            response_tx: abandoned_response_tx,
+            trace_context: None,
+        })
+        .await
+        .unwrap();
+        let (waiting_response_tx, waiting_response_rx) = oneshot::channel();
+        tx.send(WriteRequest {
+            topic: "logs".to_string(),
+            row_groups: vec![prepared_batch()],
+            response_tx: waiting_response_tx,
+            trace_context: None,
+        })
+        .await
+        .unwrap();
+
+        let result = waiting_response_rx.await.unwrap();
+        drop(tx);
+        handle.await.unwrap().unwrap();
+
+        assert_eq!(result.offset(), Some(0));
+        let path = Path::from("queue/logs/00000000000000000000.parquet");
+        let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
+        let segment = SerializedFileReader::new(bytes).unwrap();
+        assert_eq!(
+            segment.metadata().file_metadata().num_rows(),
+            4,
+            "only the waiting request is written"
+        );
     }
 
     #[tokio::test]
