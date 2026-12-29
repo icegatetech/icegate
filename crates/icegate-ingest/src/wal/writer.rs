@@ -29,24 +29,6 @@ pub struct WalWriteSummary {
     pub trace_context: Option<String>,
 }
 
-/// Partial WAL write result for one ingest request.
-pub struct WalPartialWrite {
-    /// Number of records rejected by the WAL writer.
-    pub rejected_records: usize,
-    /// Reason reported by the WAL writer.
-    pub reason: String,
-    /// Trace context returned by the WAL writer, if present.
-    pub trace_context: Option<String>,
-}
-
-/// Final outcome after waiting for WAL acknowledgement.
-pub enum WalAckOutcome {
-    /// WAL fully accepted the request.
-    Success(WalWriteSummary),
-    /// WAL reported a partial failure for the request.
-    Partial(WalPartialWrite),
-}
-
 /// Prepared WAL request ready to be submitted into the queue.
 pub(crate) struct PreparedWalWrite {
     pub(crate) write_request: icegate_queue::WriteRequest,
@@ -88,9 +70,11 @@ impl PendingWalWrite {
     ///
     /// Returns [`IngestError::AckTimeout`] (retryable) when the durable ack does
     /// not arrive within the deadline, so a stuck WAL sheds load gracefully
-    /// instead of hanging until the client times out. A slow-but-successful ack
-    /// (over [`WAL_ACK_WARN_THRESHOLD`]) is logged at `warn!`.
-    pub async fn wait_for_ack(self) -> Result<WalAckOutcome> {
+    /// instead of hanging until the client times out, and
+    /// [`IngestError::WalWrite`] (retryable) when the writer failed to persist
+    /// the segment holding the request. A slow-but-successful ack (over
+    /// [`WAL_ACK_WARN_THRESHOLD`]) is logged at `warn!`.
+    pub async fn wait_for_ack(self) -> Result<WalWriteSummary> {
         let ack_start = Instant::now();
         let received = match timeout(WAL_ACK_TIMEOUT, self.response_rx).await {
             Ok(received) => received,
@@ -119,16 +103,18 @@ impl PendingWalWrite {
                 offset,
                 records,
                 trace_context,
-            } => Ok(WalAckOutcome::Success(WalWriteSummary {
+            } => Ok(WalWriteSummary {
                 offset: Some(offset),
                 records,
                 trace_context,
-            })),
-            WriteResult::Failed { reason, trace_context } => Ok(WalAckOutcome::Partial(WalPartialWrite {
-                rejected_records: self.records,
-                reason,
-                trace_context,
-            })),
+            }),
+            WriteResult::Failed { reason, trace_context } => {
+                if let Some(ctx) = trace_context.as_deref() {
+                    icegate_common::add_span_link(ctx);
+                }
+                tracing::warn!(records = self.records, reason = %reason, "WAL write failed (retryable)");
+                Err(IngestError::WalWrite(reason))
+            }
         }
     }
 }

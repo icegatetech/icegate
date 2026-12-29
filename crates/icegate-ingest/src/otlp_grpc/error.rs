@@ -45,10 +45,12 @@ impl From<GrpcError> for Status {
             IngestError::Cancelled => (Code::Cancelled, err.0.to_string()),
 
             // Retryable load-shedding: `RESOURCE_EXHAUSTED` when the WAL channel is
-            // full (request not enqueued), `UNAVAILABLE` when retries are exhausted
-            // or the durability ack exceeds its deadline (GH-158).
+            // full (request not enqueued), `UNAVAILABLE` when retries are exhausted,
+            // the durability ack exceeds its deadline (GH-158) or the WAL write fails.
             IngestError::QueueFull => (Code::ResourceExhausted, err.0.to_string()),
-            IngestError::MaxAttemptsReached | IngestError::AckTimeout => (Code::Unavailable, err.0.to_string()),
+            IngestError::MaxAttemptsReached | IngestError::AckTimeout | IngestError::WalWrite(_) => {
+                (Code::Unavailable, err.0.to_string())
+            }
         };
 
         Self::new(code, message)
@@ -74,6 +76,14 @@ mod tests {
     fn ack_timeout_maps_to_unavailable() {
         assert_eq!(
             Status::from(GrpcError(IngestError::AckTimeout)).code(),
+            Code::Unavailable
+        );
+    }
+
+    #[test]
+    fn wal_write_failure_maps_to_unavailable() {
+        assert_eq!(
+            Status::from(GrpcError(IngestError::WalWrite("segment conflict".to_string()))).code(),
             Code::Unavailable
         );
     }

@@ -7,7 +7,9 @@ mod sorter;
 pub(crate) mod test_utils;
 mod writer;
 
-pub(crate) use batch::{write_logs_batch_to_wal, write_metrics_batch_to_wal, write_traces_with_operations_to_wal};
+pub(crate) use batch::{
+    OperationsMetricsLabels, write_logs_batch_to_wal, write_metrics_batch_to_wal, write_traces_with_operations_to_wal,
+};
 pub(crate) use boundary::RowGroupBoundaryRange;
 // `RowGroupBoundaryKey` / `RowGroupBoundaryValue` are only named from `#[cfg(test)]`
 // code in `sorter` and `shift`; their runtime use goes through `RowGroupBoundaryRange`.
@@ -23,5 +25,4 @@ pub(crate) use sorter::sort_operations;
 pub(crate) use sorter::sort_spans;
 #[cfg(test)]
 pub(crate) use test_utils::logs_row_group_boundary_range_from_batch;
-pub(crate) use writer::WalAckOutcome;
 pub(crate) use writer::submit_sorted_rows_to_wal;
