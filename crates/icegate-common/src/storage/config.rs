@@ -27,6 +27,47 @@ pub enum StorageBackend {
     },
     /// Amazon S3 storage
     S3(S3Config),
+    /// Azure Blob Storage.
+    ///
+    /// Paths keep the `s3://<bucket>/<key>` form everywhere else in `IceGate`;
+    /// the bucket of a path names the blob container it is stored in.
+    Azure(AzureBlobConfig),
+}
+
+/// Azure Blob Storage configuration, authenticated with a shared account key.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AzureBlobConfig {
+    /// Blob service endpoint of the account, for example
+    /// `https://<account>.blob.core.windows.net`, or an Azurite address that
+    /// includes the account path.
+    pub endpoint: String,
+    /// Storage account name.
+    pub account_name: String,
+    /// Storage account key. Read from [`AZURE_ACCOUNT_KEY_ENV`] when the
+    /// config leaves it out, so a deployment can keep it in a secret.
+    /// Redacted in [`Debug`] output.
+    #[serde(default = "read_account_key_from_environment")]
+    pub account_key: String,
+}
+
+/// Environment variable an Azure account key is read from when the config
+/// leaves the key out.
+pub const AZURE_ACCOUNT_KEY_ENV: &str = "AZURE_STORAGE_ACCOUNT_KEY";
+
+/// The account key [`AZURE_ACCOUNT_KEY_ENV`] holds, empty when it is unset;
+/// validation then refuses the config.
+fn read_account_key_from_environment() -> String {
+    std::env::var(AZURE_ACCOUNT_KEY_ENV).unwrap_or_default()
+}
+
+impl std::fmt::Debug for AzureBlobConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AzureBlobConfig")
+            .field("endpoint", &self.endpoint)
+            .field("account_name", &self.account_name)
+            .field("account_key", &REDACTED)
+            .finish()
+    }
 }
 
 /// S3 storage configuration
@@ -84,6 +125,17 @@ impl StorageConfig {
                 }
                 if s3_config.region.trim().is_empty() {
                     return Err(CommonError::Config("S3 region cannot be empty".into()));
+                }
+            }
+            StorageBackend::Azure(azure_config) => {
+                if azure_config.endpoint.trim().is_empty() {
+                    return Err(CommonError::Config("Azure endpoint cannot be empty".into()));
+                }
+                if azure_config.account_name.trim().is_empty() {
+                    return Err(CommonError::Config("Azure account name cannot be empty".into()));
+                }
+                if azure_config.account_key.trim().is_empty() {
+                    return Err(CommonError::Config("Azure account key cannot be empty".into()));
                 }
             }
             StorageBackend::Memory => {

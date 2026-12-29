@@ -79,6 +79,15 @@ storage:
     region: us-east-1
     ## Optional S3-compatible endpoint (e.g. RustFS). Omit for real AWS S3.
     endpoint: ""
+  ## Azure Blob Storage. When `endpoint` is set every component keeps its table
+  ## files, WAL, catalog root and job state in this account instead of S3, and
+  ## each bucket name in these values (storage.s3.bucket, the queue basePath,
+  ## the job storage buckets) names a blob container. The account key is read
+  ## from azure.existingSecret.
+  azure:
+    ## Blob service endpoint, e.g. https://<account>.blob.core.windows.net
+    endpoint: ""
+    accountName: ""
 
 ## Queue (WAL) configuration (shared by query and ingest)
 queue:
@@ -104,6 +113,12 @@ queue:
     recordsPerFlushMultiplier: 1
     maxBytesPerFlush: 67108864
     flushIntervalMs: 200
+
+## Azure credentials, used when storage.azure.endpoint is set
+azure:
+  ## Name of an existing Secret holding the storage account key under the
+  ## azure-storage-account-key key, rendered into the pods as AZURE_STORAGE_ACCOUNT_KEY.
+  existingSecret: ""
 
 ## AWS credentials
 aws:

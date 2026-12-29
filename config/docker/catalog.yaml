@@ -4,6 +4,16 @@
 # because a REST reader pointed at a different root would serve an empty
 # catalog rather than fail. Credentials are inline for the same reason they are
 # inline in query.yaml: the catalog's S3 client is a separate path from storage.
+#
+# Azure Blob Storage instead of S3: replace the `s3:` section with
+#   azure:
+#     container: warehouse
+#     endpoint: http://azurite:10000/devstoreaccount1
+#     account_name: devstoreaccount1
+#     warehouse: catalog
+# with the account key in AZURE_STORAGE_ACCOUNT_KEY, the same container and
+# warehouse the other components' catalog uses. A file has exactly one of the
+# two sections.
 http:
   host: 0.0.0.0
   port: 8181

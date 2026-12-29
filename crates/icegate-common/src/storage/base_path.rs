@@ -23,6 +23,22 @@ pub fn strip_s3_scheme(base_path: &str) -> Option<&str> {
     S3_SCHEMES.iter().find_map(|scheme| base_path.strip_prefix(scheme))
 }
 
+/// URI scheme of Azure Data Lake Storage Gen2 locations.
+pub(super) const AZURE_SCHEME: &str = "abfss://";
+
+/// Split an `abfss://<container>@<account host>/<key>` location into its
+/// container and key.
+///
+/// The host is dropped on purpose: the configured storage backend, not the
+/// location, chooses the account endpoint, so one location resolves against
+/// Azure and against an emulator alike.
+pub(super) fn split_azure_location(location: &str) -> Option<(&str, &str)> {
+    let without_scheme = location.strip_prefix(AZURE_SCHEME)?;
+    let (authority, key) = without_scheme.split_once('/').unwrap_or((without_scheme, ""));
+    let (container, _host) = authority.split_once('@')?;
+    (!container.is_empty()).then_some((container, key))
+}
+
 /// Whether `base_path` names a local filesystem location.
 pub(super) fn is_local_base_path(base_path: &str) -> bool {
     base_path.starts_with(LOCAL_SCHEME) || base_path.starts_with('/')
@@ -40,5 +56,38 @@ pub(super) fn is_local_base_path(base_path: &str) -> bool {
 /// ever was.
 #[must_use]
 pub fn is_persistent_base_path(base_path: &str) -> bool {
-    strip_s3_scheme(base_path).is_some() || is_local_base_path(base_path)
+    strip_s3_scheme(base_path).is_some() || split_azure_location(base_path).is_some() || is_local_base_path(base_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_azure_location_splits_into_container_and_key() {
+        assert_eq!(
+            split_azure_location("abfss://warehouse@account.dfs.core.windows.net/catalog/tables/t"),
+            Some(("warehouse", "catalog/tables/t"))
+        );
+    }
+
+    #[test]
+    fn an_azure_container_root_has_an_empty_key() {
+        assert_eq!(
+            split_azure_location("abfss://warehouse@account.dfs.core.windows.net"),
+            Some(("warehouse", ""))
+        );
+    }
+
+    #[test]
+    fn locations_without_a_container_are_not_azure_locations() {
+        assert_eq!(split_azure_location("abfss://account.dfs.core.windows.net/key"), None);
+        assert_eq!(split_azure_location("abfss://@account.dfs.core.windows.net/key"), None);
+        assert_eq!(split_azure_location("s3://warehouse/key"), None);
+    }
+
+    #[test]
+    fn an_azure_location_is_persistent() {
+        assert!(is_persistent_base_path("abfss://queue@account.dfs.core.windows.net/"));
+    }
 }

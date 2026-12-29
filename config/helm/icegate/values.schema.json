@@ -60,7 +60,24 @@
       "additionalProperties": true,
       "description": "Object storage configuration, shared by all components.",
       "properties": {
-        "s3": { "type": ["object", "null"], "additionalProperties": true, "description": "S3 or S3-compatible storage settings." }
+        "s3": { "type": ["object", "null"], "additionalProperties": true, "description": "S3 or S3-compatible storage settings." },
+        "azure": {
+          "type": ["object", "null"],
+          "additionalProperties": true,
+          "description": "Azure Blob Storage settings; used instead of S3 when endpoint is set.",
+          "properties": {
+            "endpoint": { "type": ["string", "null"], "description": "Blob service endpoint of the account." },
+            "accountName": { "type": ["string", "null"], "description": "Storage account name." }
+          }
+        }
+      }
+    },
+    "azure": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "description": "Azure credentials.",
+      "properties": {
+        "existingSecret": { "type": ["string", "null"], "description": "Name of an existing Secret holding the storage account key." }
       }
     },
     "queue": {

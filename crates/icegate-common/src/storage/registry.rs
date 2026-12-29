@@ -29,11 +29,11 @@ use object_store_opendal::OpendalStore;
 use opendal::Operator;
 use opendal::services::S3Config;
 
-use super::base_path::{is_local_base_path, strip_s3_scheme};
+use super::base_path::{AZURE_SCHEME, is_local_base_path, split_azure_location, strip_s3_scheme};
 use super::builder::{ObjectStoreWithPath, create_local_store, create_memory_store};
 use super::config::StorageBackend;
 use super::credentials::{StaticCredentials, discard_blank_value};
-use super::icegate_s3::build_s3_operator;
+use super::icegate_s3::{build_azblob_operator, build_s3_operator};
 use super::layers::{StorageLayers, StorageLayersConfig};
 use crate::error::{CommonError, Result};
 
@@ -195,23 +195,26 @@ impl OperatorRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`CommonError::Config`] if the AWS credentials are only
+    /// Returns [`CommonError::Config`] for an `abfss://` path the backend cannot serve (see
+    /// [`Self::split_azure_location`]) or if the AWS credentials are only
     /// partially configured, [`CommonError::Iceberg`] if `OpenDAL` rejects the
     /// S3 configuration (the rejection reaches the caller through
     /// `from_opendal_error`), and [`CommonError::ObjectStore`] if a local store
     /// cannot be opened.
     pub fn resolve_object_store(&self, base_path: &str) -> Result<ObjectStoreWithPath> {
-        let Some(bucket_and_prefix) = strip_s3_scheme(base_path) else {
+        let (bucket, prefix) = if let Some(container_and_key) = self.split_azure_location(base_path)? {
+            container_and_key
+        } else if let Some(bucket_and_prefix) = strip_s3_scheme(base_path) {
+            bucket_and_prefix
+                .split_once('/')
+                .map_or_else(|| (bucket_and_prefix, ""), |(bucket, prefix)| (bucket, prefix))
+        } else {
             return if is_local_base_path(base_path) {
                 create_local_store(base_path)
             } else {
                 Ok(create_memory_store(base_path))
             };
         };
-
-        let (bucket, prefix) = bucket_and_prefix
-            .split_once('/')
-            .map_or_else(|| (bucket_and_prefix, ""), |(bucket, prefix)| (bucket, prefix));
 
         let config = S3ConfigKey::new(self.s3_config()?);
         // Scoped so the cache entry is released before the caller gets the
@@ -238,6 +241,30 @@ impl OperatorRegistry {
         Ok(self.resolve_cached_operator(config, bucket)?.operator.clone())
     }
 
+    /// Split an `abfss://` `location` into its container and key; `None` for any other
+    /// scheme.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommonError::Config`] for an `abfss://` location when the backend is not
+    /// Azure, since its container would otherwise be read as a bucket of another store, and
+    /// for one that names no container.
+    pub(crate) fn split_azure_location<'a>(&self, location: &'a str) -> Result<Option<(&'a str, &'a str)>> {
+        if !location.starts_with(AZURE_SCHEME) {
+            return Ok(None);
+        }
+        if !matches!(self.backend, Some(StorageBackend::Azure(_))) {
+            return Err(CommonError::Config(format!(
+                "`{location}` is an Azure Blob location, but the storage backend is not azure"
+            )));
+        }
+        split_azure_location(location).map(Some).ok_or_else(|| {
+            CommonError::Config(format!(
+                "`{location}` names no container: expected abfss://<container>@<host>/<key>"
+            ))
+        })
+    }
+
     /// Return the cache entry for `(config, bucket)`, building it on first use.
     ///
     /// Building happens while the entry is held, which costs a few microseconds
@@ -262,8 +289,15 @@ impl OperatorRegistry {
     }
 
     /// Build an operator for `bucket` with the full layer stack, and report it.
+    ///
+    /// With an Azure backend the bucket names the blob container and `config`
+    /// is not used: the account key of the backend signs every request.
     fn build_operator(&self, config: &S3Config, bucket: &str) -> iceberg::Result<CachedOperator> {
-        let operator = self.layers.wrap_operator(build_s3_operator(config, bucket)?);
+        let bare_operator = match &self.backend {
+            Some(StorageBackend::Azure(azure_config)) => build_azblob_operator(azure_config, bucket)?,
+            _ => build_s3_operator(config, bucket)?,
+        };
+        let operator = self.layers.wrap_operator(bare_operator);
 
         // Counted here rather than read off the map: the entry that triggered
         // this build is held, and asking the map for its length would wait on
@@ -298,6 +332,12 @@ impl OperatorRegistry {
     /// Returns [`CommonError::Config`] when only one half of the key pair, or a
     /// session token without a key pair, is configured.
     fn s3_config(&self) -> Result<S3Config> {
+        // An Azure operator signs with the backend's account key and never
+        // reads this config, which then only keys the operator cache; the
+        // ambient AWS environment must not be able to fail its resolution.
+        if matches!(self.backend, Some(StorageBackend::Azure(_))) {
+            return Ok(S3Config::default());
+        }
         let (endpoint, region, configured_key_id, configured_secret_key) = match &self.backend {
             Some(StorageBackend::S3(s3)) => (
                 s3.endpoint.clone(),
@@ -701,6 +741,16 @@ mod tests {
         let (_, memory_prefix) = registry.resolve_object_store("memory://table").expect("memory store");
 
         assert_eq!(memory_prefix, "memory://table");
+        assert_eq!(registry.operator_count(), 0);
+    }
+
+    #[test]
+    fn an_azure_location_is_refused_unless_the_backend_is_azure() {
+        let registry = OperatorRegistry::new(&StorageLayersConfig::default(), None);
+
+        let result = registry.resolve_object_store("abfss://warehouse@account.dfs.core.windows.net/wal");
+
+        assert!(matches!(result, Err(CommonError::Config(_))));
         assert_eq!(registry.operator_count(), 0);
     }
 }

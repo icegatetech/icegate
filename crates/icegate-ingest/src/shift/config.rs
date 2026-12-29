@@ -1,6 +1,6 @@
 //! Shift configuration.
 
-use icegate_common::jobs_storage::JobsStorageConfig;
+use icegate_common::jobs_storage::{JobStateStoreConfig, JobsStorageConfig};
 use jobmanager::S3Config;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -124,6 +124,18 @@ impl ShiftJobsManagerConfig {
     pub fn to_s3_config(&self) -> Result<S3Config, IngestError> {
         self.storage
             .to_s3_config()
+            .map_err(|error| IngestError::Config(format!("shift.jobsmanager.storage: {error}")))
+    }
+
+    /// Convert the job-state storage to the jobmanager store it selects: Azure Blob when the
+    /// block names an `azure` account, S3 otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::to_s3_config`] for an S3 store.
+    pub fn to_store_config(&self) -> Result<JobStateStoreConfig, IngestError> {
+        self.storage
+            .to_store_config()
             .map_err(|error| IngestError::Config(format!("shift.jobsmanager.storage: {error}")))
     }
 }

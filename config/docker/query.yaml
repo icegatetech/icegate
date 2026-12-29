@@ -35,6 +35,17 @@ queue:
   common:
     base_path: s3://queue/
 
+# Azure Blob Storage instead of S3: set the backend to
+#   backend: !azure
+#     endpoint: http://azurite:10000/devstoreaccount1
+#     account_name: devstoreaccount1
+# with the account key in AZURE_STORAGE_ACCOUNT_KEY, add azure.endpoint and
+# azure.account-name to catalog.properties, and give every jobsmanager
+# storage block an `azure:` entry with the same endpoint and account_name.
+# Bucket names then name blob containers.
+# OpenSearch system indices need an s3:// location: set
+# opensearch.system_indices.location to an S3 bucket (with AWS_* credentials)
+# or disable the OpenSearch listener.
 storage:
   backend: !s3
     bucket: warehouse

@@ -135,6 +135,9 @@ authproxy-test:
 # onto AWS. Both halves are asserted: a chart that started emitting a default
 # would silently take that choice away, and a guard that stopped emitting an
 # explicit value would silently ignore the operator.
+#
+# With Azure storage the server must read the Azure root, whose key comes from
+# the Secret through the environment and never lands in the ConfigMap.
 # TODO(low): move to scripts
 helm-catalog-test:
 	@rendered=$$(helm template icegate config/helm/icegate --set catalogServer.enabled=true --set catalog.backend=s3) || exit 1; \
@@ -163,6 +166,15 @@ helm-catalog-test:
 		echo "an explicit pathStyleAccess must reach the catalog server config"; \
 		exit 1; \
 	}
+	@azure_render=$$(helm template icegate config/helm/icegate --set catalogServer.enabled=true --set catalog.backend=s3 --set storage.azure.endpoint=https://acct.blob.core.windows.net --set storage.azure.accountName=acct --show-only templates/configmap-catalog.yaml) || exit 1; \
+	printf '%s\n' "$$azure_render" | grep -F 'container: "warehouse"' > /dev/null || { \
+		echo "Azure storage must render the catalog server's azure section"; \
+		exit 1; \
+	}; \
+	if printf '%s\n' "$$azure_render" | grep -E "^ +s3:|account_key" > /dev/null; then \
+		echo "Azure storage must render neither an s3 section nor the account key"; \
+		exit 1; \
+	fi
 
 # The console is off by default, so the default render never covers its
 # templates. Enabling it must produce a complete deployable unit.

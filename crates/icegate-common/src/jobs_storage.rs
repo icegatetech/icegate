@@ -9,7 +9,7 @@ use std::fmt;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::storage::REDACTED;
+use crate::storage::{AzureBlobConfig, REDACTED};
 
 /// Job state serialization format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -44,7 +44,8 @@ pub struct JobsStorageError {
     requirement: &'static str,
 }
 
-/// Job-state storage (S3) of one service.
+/// Job-state storage of one service: an S3 bucket, or an Azure Blob container when `azure` is
+/// set.
 ///
 /// Every service points its own `prefix` at the same bucket, so one service's job state
 /// never collides with another's. There is deliberately no [`Default`]: the prefix default
@@ -73,6 +74,9 @@ pub struct JobsStorageConfig {
     pub access_key_id: Option<String>,
     /// Static secret access key for S3. Set together with `access_key_id`; see there.
     pub secret_access_key: Option<String>,
+    /// Azure Blob account holding job state. When set, `bucket` names the blob container and
+    /// the S3-only settings (`endpoint`, `region`, the key pair) are not read.
+    pub azure: Option<AzureBlobConfig>,
 }
 
 // Manual `Debug` so an accidental log of a config holding the storage can never leak the
@@ -89,6 +93,7 @@ impl fmt::Debug for JobsStorageConfig {
             .field("request_timeout_secs", &self.request_timeout_secs)
             .field("access_key_id", &self.access_key_id)
             .field("secret_access_key", &self.secret_access_key.as_ref().map(|_| REDACTED))
+            .field("azure", &self.azure)
             .finish()
     }
 }
@@ -134,6 +139,7 @@ declare_jobs_storage_fields!(
     request_timeout_secs: u64,
     access_key_id: String,
     secret_access_key: String,
+    azure: AzureBlobConfig,
 );
 
 impl JobsStorageConfig {
@@ -151,6 +157,7 @@ impl JobsStorageConfig {
             request_timeout_secs: 5,
             access_key_id: None,
             secret_access_key: None,
+            azure: None,
         }
     }
 
@@ -205,6 +212,7 @@ impl JobsStorageConfig {
             request_timeout_secs: fields.request_timeout_secs.unwrap_or(defaults.request_timeout_secs),
             access_key_id: fields.access_key_id,
             secret_access_key: fields.secret_access_key,
+            azure: fields.azure,
         }
     }
 
@@ -233,8 +241,19 @@ impl JobsStorageConfig {
         if self.prefix.trim().is_empty() {
             return Err(invalid("prefix", "cannot be empty"));
         }
-        if self.region.trim().is_empty() {
+        // The region signs S3 requests only; an Azure container has none.
+        if self.azure.is_none() && self.region.trim().is_empty() {
             return Err(invalid("region", "cannot be empty"));
+        }
+        if let Some(azure) = &self.azure {
+            let azure_fields = [
+                ("azure.endpoint", &azure.endpoint),
+                ("azure.account_name", &azure.account_name),
+                ("azure.account_key", &azure.account_key),
+            ];
+            if let Some((field, _)) = azure_fields.into_iter().find(|(_, value)| value.trim().is_empty()) {
+                return Err(invalid(field, "cannot be empty"));
+            }
         }
         if self.request_timeout_secs == 0 {
             return Err(invalid("request_timeout_secs", "must be greater than zero"));
@@ -277,6 +296,29 @@ impl JobsStorageConfig {
             .with_request_timeout(std::time::Duration::from_secs(self.request_timeout_secs)))
     }
 
+    /// Convert to the jobmanager store this block selects: Azure Blob when `azure` is set,
+    /// S3 otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::to_s3_config`] for an S3 store; an Azure store cannot fail here.
+    #[cfg(feature = "jobs")]
+    pub fn to_store_config(&self) -> Result<JobStateStoreConfig, crate::storage::StaticCredentialsError> {
+        let Some(azure) = self.azure.as_ref() else {
+            return Ok(JobStateStoreConfig::S3(Box::new(self.to_s3_config()?)));
+        };
+        let azure_config = jobmanager::AzureConfig::new(
+            azure.endpoint.as_str(),
+            azure.account_name.as_str(),
+            azure.account_key.as_str(),
+            self.bucket.as_str(),
+        )
+        .with_state_prefix(self.prefix.as_str())
+        .with_job_state_codec(self.job_state_codec.into())
+        .with_request_timeout(std::time::Duration::from_secs(self.request_timeout_secs));
+        Ok(JobStateStoreConfig::Azure(Box::new(azure_config)))
+    }
+
     /// The endpoint to connect to, or `None` when the SDK should resolve the regional AWS one.
     ///
     /// A blank value counts as absent: a deployment that renders `endpoint: ""` for "no endpoint"
@@ -287,11 +329,67 @@ impl JobsStorageConfig {
     }
 }
 
+/// The jobmanager store that holds one service's job state.
+// Boxed because the two configs differ widely in size; `Box` keeps the enum small.
+#[cfg(feature = "jobs")]
+pub enum JobStateStoreConfig {
+    /// An S3-compatible bucket.
+    S3(Box<jobmanager::S3Config>),
+    /// An Azure Blob Storage container.
+    Azure(Box<jobmanager::AzureConfig>),
+}
+
+// The jobmanager configs implement no `Debug` and carry credentials, so only the store kind
+// is named.
+#[cfg(feature = "jobs")]
+impl fmt::Debug for JobStateStoreConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::S3(_) => formatter.write_str("JobStateStoreConfig::S3"),
+            Self::Azure(_) => formatter.write_str("JobStateStoreConfig::Azure"),
+        }
+    }
+}
+
+#[cfg(feature = "jobs")]
+impl JobStateStoreConfig {
+    /// Point a pool's `builder` at this store.
+    #[must_use]
+    pub fn attach_to(self, builder: jobmanager::JobsManagerBuilder) -> jobmanager::JobsManagerBuilder {
+        match self {
+            Self::S3(s3_config) => builder.s3(*s3_config),
+            Self::Azure(azure_config) => builder.azure(*azure_config),
+        }
+    }
+
+    /// Replace the retry policy of the store's requests.
+    #[must_use]
+    pub fn with_retrier_config(self, retrier_config: jobmanager::RetrierConfig) -> Self {
+        match self {
+            Self::S3(s3_config) => Self::S3(Box::new(s3_config.with_retrier_config(retrier_config))),
+            Self::Azure(azure_config) => Self::Azure(Box::new(azure_config.with_retrier_config(retrier_config))),
+        }
+    }
+
+    /// Open a read-only reader of the job state in this store.
+    ///
+    /// # Errors
+    ///
+    /// Returns the jobmanager error when the store cannot be reached.
+    pub async fn connect_reader(self) -> jobmanager::Result<jobmanager::JobStateReader> {
+        match self {
+            Self::S3(s3_config) => jobmanager::JobStateReader::s3(*s3_config).await,
+            Self::Azure(azure_config) => jobmanager::JobStateReader::azure(*azure_config).await,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde::Deserialize;
 
     use super::{JobStateCodec, JobsStorageConfig};
+    use crate::storage::AzureBlobConfig;
 
     /// A service config holding the storage the way the services do.
     #[derive(Deserialize)]
@@ -504,6 +602,39 @@ mod tests {
                 },
                 "gc.jobsmanager.storage.request_timeout_secs must be greater than zero",
             ),
+            (
+                JobsStorageConfig {
+                    azure: Some(AzureBlobConfig {
+                        endpoint: "http://azurite:10000/devstoreaccount1".to_string(),
+                        account_name: "devstoreaccount1".to_string(),
+                        account_key: " ".to_string(),
+                    }),
+                    ..valid_storage()
+                },
+                "gc.jobsmanager.storage.azure.account_key cannot be empty",
+            ),
+            (
+                JobsStorageConfig {
+                    azure: Some(AzureBlobConfig {
+                        endpoint: " ".to_string(),
+                        account_name: "devstoreaccount1".to_string(),
+                        account_key: "key".to_string(),
+                    }),
+                    ..valid_storage()
+                },
+                "gc.jobsmanager.storage.azure.endpoint cannot be empty",
+            ),
+            (
+                JobsStorageConfig {
+                    azure: Some(AzureBlobConfig {
+                        endpoint: "http://azurite:10000/devstoreaccount1".to_string(),
+                        account_name: String::new(),
+                        account_key: "key".to_string(),
+                    }),
+                    ..valid_storage()
+                },
+                "gc.jobsmanager.storage.azure.account_name cannot be empty",
+            ),
         ];
 
         for (storage, message) in cases {
@@ -578,5 +709,49 @@ mod tests {
                 "half a key pair ({access_key_id:?}, {secret_access_key:?})"
             );
         }
+    }
+
+    /// The block an Azure deployment writes: no region, the account under `azure`.
+    const AZURE_BLOCK: &str = "storage:\n  bucket: jobs\n  region: \"\"\n  azure:\n    endpoint: http://127.0.0.1:10000/devstoreaccount1\n    account_name: devstoreaccount1\n    account_key: a2V5\n";
+
+    #[test]
+    fn an_azure_block_reads_the_account_and_needs_no_region() {
+        let storage = read(AZURE_BLOCK);
+
+        let azure = storage.azure.as_ref().expect("azure account");
+        assert_eq!(azure.endpoint, "http://127.0.0.1:10000/devstoreaccount1");
+        assert_eq!(azure.account_name, "devstoreaccount1");
+        assert_eq!(azure.account_key, "a2V5");
+        assert_eq!(storage.validate("gc.jobsmanager.storage"), Ok(()));
+    }
+
+    #[test]
+    fn an_s3_block_without_a_region_is_rejected() {
+        let storage = JobsStorageConfig {
+            region: String::new(),
+            ..valid_storage()
+        };
+        assert!(storage.validate("gc.jobsmanager.storage").is_err());
+    }
+
+    #[test]
+    fn the_debug_output_of_an_azure_block_hides_the_account_key() {
+        let rendered = format!("{:?}", read(AZURE_BLOCK));
+        assert!(!rendered.contains("a2V5"), "account key leaked: {rendered}");
+    }
+
+    #[cfg(feature = "jobs")]
+    #[test]
+    fn the_store_is_azure_exactly_when_an_account_is_configured() {
+        use super::JobStateStoreConfig;
+
+        assert!(matches!(
+            read(AZURE_BLOCK).to_store_config(),
+            Ok(JobStateStoreConfig::Azure(_))
+        ));
+        assert!(matches!(
+            valid_storage().to_store_config(),
+            Ok(JobStateStoreConfig::S3(_))
+        ));
     }
 }

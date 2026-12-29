@@ -8,6 +8,8 @@ use iceberg::spec::TableMetadata;
 use crate::domain::CatalogRoot;
 use crate::error::Result;
 
+#[cfg(feature = "rest")]
+pub(crate) mod azure_table_io;
 pub(crate) mod cached;
 pub(crate) mod codec;
 pub(crate) mod s3;
