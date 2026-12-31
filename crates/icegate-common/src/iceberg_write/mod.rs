@@ -1109,4 +1109,171 @@ mod tests {
         let mut parquet_reader = ArrowFileReader::new(file_metadata, reader);
         parquet_reader.get_metadata(None).await.expect("parquet footer")
     }
+
+    fn extract_map_key_value_field_ids(schema: &ArrowSchema, column_name: &str) -> (String, String) {
+        use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+
+        let field = schema.field_with_name(column_name).expect("map column present");
+        let DataType::Map(entries_field, _) = field.data_type() else {
+            panic!("{column_name} must be a Map");
+        };
+        let DataType::Struct(kv_fields) = entries_field.data_type() else {
+            panic!("{column_name} entries must be a Struct");
+        };
+        let key_id = kv_fields[0]
+            .metadata()
+            .get(PARQUET_FIELD_ID_META_KEY)
+            .expect("key PARQUET:field_id")
+            .clone();
+        let value_id = kv_fields[1]
+            .metadata()
+            .get(PARQUET_FIELD_ID_META_KEY)
+            .expect("value PARQUET:field_id")
+            .clone();
+        (key_id, value_id)
+    }
+
+    fn extract_parquet_leaf_field_id(schema_desc: &parquet::schema::types::SchemaDescriptor, path: &[&str]) -> i32 {
+        schema_desc
+            .columns()
+            .iter()
+            .find(|col| col.path().parts() == path)
+            .unwrap_or_else(|| panic!("parquet leaf {path:?} not found"))
+            .self_type()
+            .get_basic_info()
+            .id()
+    }
+
+    /// Cross-component regression: a `spans` batch built from the static
+    /// `spans_schema()` carries pre-order nested field IDs that differ from
+    /// the IDs `create_table` assigns on the table's current schema. Passing
+    /// the batch through [`crate::schema_transition::SchemaTransition`] must
+    /// let [`write_record_batches_to_parquet`] persist the table's target
+    /// nested Parquet field IDs and round-trip per-row map entries cleanly.
+    #[tokio::test]
+    async fn spans_write_roundtrips_static_batch_retagged_by_schema_transition() {
+        use arrow::array::{Array, MapArray, MapBuilder, MapFieldNames};
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        use crate::{schema::COL_RESOURCE_ATTRIBUTES, schema_transition::SchemaTransition};
+
+        let table = create_spans_table().await;
+        let file_io = table.file_io().clone();
+        let table_arrow_schema =
+            Arc::new(schema_to_arrow_schema(table.metadata().current_schema()).expect("table arrow schema"));
+
+        let static_schema = spans_schema().expect("static spans schema");
+        let base_batch = spans_batch(&static_schema, 4);
+
+        // Prove the fixture actually hits reassigned nested key/value field IDs.
+        let source_kv_ids = extract_map_key_value_field_ids(base_batch.schema().as_ref(), COL_RESOURCE_ATTRIBUTES);
+        let target_kv_ids = extract_map_key_value_field_ids(table_arrow_schema.as_ref(), COL_RESOURCE_ATTRIBUTES);
+        assert_ne!(
+            source_kv_ids.0, target_kv_ids.0,
+            "create_table must reassign resource_attributes key field ID"
+        );
+        assert_ne!(
+            source_kv_ids.1, target_kv_ids.1,
+            "create_table must reassign resource_attributes value field ID"
+        );
+
+        let attr_index = base_batch
+            .schema()
+            .index_of(COL_RESOURCE_ATTRIBUTES)
+            .expect("resource_attributes column index");
+        let attr_field = base_batch.schema().field(attr_index).clone();
+        let DataType::Map(entry_field, _) = attr_field.data_type() else {
+            panic!("resource_attributes must be a Map");
+        };
+        let DataType::Struct(kv_fields) = entry_field.data_type() else {
+            panic!("map entry must be a Struct");
+        };
+        let mut map_builder = MapBuilder::new(
+            Some(MapFieldNames {
+                entry: entry_field.name().clone(),
+                key: kv_fields[0].name().clone(),
+                value: kv_fields[1].name().clone(),
+            }),
+            StringBuilder::new(),
+            StringBuilder::new(),
+        )
+        .with_keys_field(Arc::clone(&kv_fields[0]))
+        .with_values_field(Arc::clone(&kv_fields[1]));
+        for row in 0..base_batch.num_rows() {
+            map_builder.keys().append_value("service.name");
+            map_builder.values().append_value(format!("checkout-{row}"));
+            map_builder.append(true).expect("append map row");
+        }
+        let mut columns = base_batch.columns().to_vec();
+        columns[attr_index] = Arc::new(map_builder.finish());
+        let static_batch = RecordBatch::try_new(base_batch.schema(), columns).expect("populated static spans batch");
+
+        let mut transition =
+            SchemaTransition::try_new(static_batch.schema(), Arc::clone(&table_arrow_schema)).expect("transition");
+        let transitioned = transition.apply(static_batch).expect("apply transition");
+        assert_eq!(transitioned.schema(), table_arrow_schema);
+
+        let stream = futures::stream::once(async { Ok(transitioned) }).boxed();
+        let cancel = super::CancellationToken::new();
+        let cfg = WriteConfig {
+            row_group_size: 16,
+            data_page_size_limit_bytes: 2 * 1024 * 1024,
+            max_file_size_bytes: writer_max_parquet_bytes(64 * 1024 * 1024),
+            bloom_filter_columns: SPANS_BLOOM_COLUMNS,
+            column_encodings: SPANS_COLUMN_ENCODINGS,
+        };
+        let written = write_record_batches_to_parquet(table, cfg, stream, &cancel)
+            .await
+            .expect("write transitioned spans parquet");
+        assert_eq!(written.rows_written, 4);
+        assert_eq!(written.data_files.len(), 1);
+
+        let bytes = file_io
+            .new_input(written.data_files[0].file_path())
+            .expect("open written parquet")
+            .read()
+            .await
+            .expect("read written parquet bytes");
+        let reader_builder = ParquetRecordBatchReaderBuilder::try_new(bytes).expect("parquet reader builder");
+
+        // Verify persisted Parquet physical leaf field IDs match the table's target IDs.
+        let parquet_schema = reader_builder.parquet_schema();
+        let persisted_key_id =
+            extract_parquet_leaf_field_id(parquet_schema, &[COL_RESOURCE_ATTRIBUTES, "key_value", "key"]).to_string();
+        let persisted_val_id =
+            extract_parquet_leaf_field_id(parquet_schema, &[COL_RESOURCE_ATTRIBUTES, "key_value", "value"]).to_string();
+        assert_eq!(
+            (persisted_key_id, persisted_val_id),
+            target_kv_ids,
+            "written Parquet must carry the table's reassigned nested field IDs"
+        );
+
+        let reader = reader_builder.build().expect("parquet reader");
+        let mut global_row = 0usize;
+        for batch_result in reader {
+            let batch = batch_result.expect("read batch");
+            let attrs = batch
+                .column_by_name(COL_RESOURCE_ATTRIBUTES)
+                .expect("resource_attributes in read batch")
+                .as_any()
+                .downcast_ref::<MapArray>()
+                .expect("MapArray");
+            for row in 0..batch.num_rows() {
+                assert!(attrs.is_valid(row), "row {global_row} map must be valid");
+                let row_entries = attrs.value(row);
+                assert_eq!(row_entries.len(), 1, "row {global_row} must have 1 map entry");
+                let row_keys = row_entries.column(0).as_any().downcast_ref::<StringArray>().expect("map keys");
+                let row_values = row_entries
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("map values");
+                assert_eq!(row_keys.value(0), "service.name");
+                assert!(row_values.is_valid(0), "row {global_row} map value must be valid");
+                assert_eq!(row_values.value(0), format!("checkout-{global_row}"));
+                global_row += 1;
+            }
+        }
+        assert_eq!(global_row, 4);
+    }
 }
